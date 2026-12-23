@@ -1,0 +1,1245 @@
+use crate::{
+    catalog::EngineCatalog,
+    persistence::{MemoryStore, RecoveryReport, SqliteStore, StoreError},
+    privacy::PrivateWorkspaces,
+    supervisor::{
+        ArtifactValidation, AttemptDisposition, AttemptReport, AttemptRequest, EngineCommand,
+        Supervisor, ValidatedArtifact,
+    },
+    translate::{OwnedChunk, TranslationPlan, TranslationService},
+};
+use hinomo_core::{
+    domain::{
+        Job, OomBackoffDelta, OomBackoffPolicy, OomDecision, OomParameters, OutputArtifact,
+        OutputArtifactKind, SourceMedia, Stage, SubtitleTrack, TranslationLocation,
+    },
+    ipc::{EngineErrorCode, RunSpec},
+    job::{JobBranch, JobState, JobStateMachine},
+    translation::{ResponseClassification, TranslationDecision},
+};
+use serde_json::{Map, Value};
+use std::{
+    ffi::OsString,
+    fs, io,
+    num::NonZeroU32,
+    path::{Component, Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+};
+use thiserror::Error;
+use tokio::{
+    sync::Notify,
+    task::{JoinHandle, JoinSet},
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+#[derive(Debug, Error)]
+pub enum SchedulerError {
+    #[error("invalid Job configuration")]
+    InvalidJob,
+    #[error("general and Private Mode workspaces must be disjoint")]
+    OverlappingWorkspaces,
+    #[error("Job cancelled")]
+    Cancelled,
+    #[error("Engine Stage failed")]
+    StageFailed,
+    #[error("GPU ownership could not be safely released")]
+    GpuUnavailable,
+    #[error("Job state transition rejected")]
+    State,
+    #[error("Job storage failed: {0}")]
+    Store(#[from] StoreError),
+    #[error("Job workspace I/O failed")]
+    Io(#[from] io::Error),
+    #[error("Job worker failed")]
+    Worker,
+}
+
+#[derive(Clone)]
+pub struct VideoStage {
+    pub stage: Stage,
+    pub stage_id: String,
+    pub engine_id: String,
+    pub command: EngineCommand,
+    pub artifact_name: PathBuf,
+    pub params: Map<String, Value>,
+    pub backoff: OomBackoffPolicy,
+    pub required_vram_mb: u64,
+    pub validation: ArtifactValidation,
+}
+
+pub struct JobRequest {
+    pub job: Job,
+    pub stages: Vec<VideoStage>,
+    pub translation: Option<TranslationPlan>,
+    pub priority: i32,
+}
+
+pub struct JobResult {
+    pub job_id: String,
+    pub state: JobState,
+    pub outputs: Vec<OutputArtifact>,
+    pub subtitle_track: Option<SubtitleTrack>,
+    pub untranslated_count: usize,
+    pub attempts: Vec<AttemptReport>,
+    pub failure: Option<String>,
+}
+
+impl JobResult {
+    pub fn untranslated_warning(&self) -> Option<usize> {
+        (self.untranslated_count > 0).then_some(self.untranslated_count)
+    }
+    pub fn oom_backoffs(&self) -> impl Iterator<Item = &OomBackoffDelta> {
+        self.attempts
+            .iter()
+            .filter_map(|attempt| attempt.oom_backoff.as_ref())
+    }
+}
+
+pub trait CompletionHook: Send + Sync {
+    fn completed(&self, job_id: &str);
+}
+pub struct NoCompletionHook;
+impl CompletionHook for NoCompletionHook {
+    fn completed(&self, _job_id: &str) {}
+}
+
+pub struct JobHandle {
+    cancel: CancellationToken,
+    worker: JoinHandle<Result<JobResult, SchedulerError>>,
+}
+impl JobHandle {
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+    pub async fn wait(self) -> Result<JobResult, SchedulerError> {
+        self.worker.await.map_err(|_| SchedulerError::Worker)?
+    }
+    pub fn is_finished(&self) -> bool {
+        self.worker.is_finished()
+    }
+}
+
+#[derive(Clone)]
+pub struct Scheduler {
+    inner: Arc<SchedulerInner>,
+}
+struct SchedulerInner {
+    supervisor: Supervisor,
+    translation: TranslationService,
+    sqlite: Arc<SqliteStore>,
+    memory: MemoryStore,
+    work_root: PathBuf,
+    private: PrivateWorkspaces,
+    gpu: Arc<GpuGate>,
+    hook: Arc<dyn CompletionHook>,
+    recovery: RecoveryReport,
+    catalog: EngineCatalog,
+    _lock: fs::File,
+}
+
+impl Scheduler {
+    pub fn new(
+        supervisor: Supervisor,
+        translation: TranslationService,
+        sqlite: Arc<SqliteStore>,
+        work_root: &Path,
+        private_root: &Path,
+        hook: Arc<dyn CompletionHook>,
+    ) -> Result<Self, SchedulerError> {
+        fs::create_dir_all(work_root)?;
+        let work_root = work_root.canonicalize()?;
+        let private = PrivateWorkspaces::new(private_root)?;
+        if workspace_roots_overlap(&work_root, private.root()) {
+            return Err(SchedulerError::OverlappingWorkspaces);
+        }
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(work_root.join(".scheduler-lock"))?;
+        fs2::FileExt::try_lock_exclusive(&lock)?;
+        private.cleanup_orphans()?;
+        let recovery = sqlite.reconcile_workspaces(&work_root)?;
+        let catalog = EngineCatalog::builtin().map_err(|_| SchedulerError::InvalidJob)?;
+        Ok(Self {
+            inner: Arc::new(SchedulerInner {
+                supervisor,
+                translation,
+                sqlite,
+                memory: MemoryStore::default(),
+                work_root,
+                private,
+                gpu: Arc::new(GpuGate::default()),
+                hook,
+                recovery,
+                catalog,
+                _lock: lock,
+            }),
+        })
+    }
+
+    pub fn pause(&self) {
+        self.inner.gpu.set_paused(true);
+    }
+    /// After a local HTTP timeout, the caller confirms the provider has stopped inference.
+    /// The next GPU operation must still pass its own VRAM check before execution.
+    pub fn resume(&self) {
+        self.inner.gpu.resume();
+    }
+    pub fn private_jobs(&self) -> Result<usize, StoreError> {
+        self.inner.memory.job_count()
+    }
+
+    pub fn startup_recovery(&self) -> &RecoveryReport {
+        &self.inner.recovery
+    }
+
+    pub fn submit(&self, request: JobRequest) -> JobHandle {
+        let cancel = CancellationToken::new();
+        let inner = self.inner.clone();
+        let token = cancel.clone();
+        let worker = tokio::spawn(async move { inner.run(request, token).await });
+        JobHandle { cancel, worker }
+    }
+}
+
+fn workspace_roots_overlap(general: &Path, private: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        // Windows paths can refer to the same directory with different casing.
+        let general = PathBuf::from(general.to_string_lossy().to_lowercase());
+        let private = PathBuf::from(private.to_string_lossy().to_lowercase());
+        general.starts_with(&private) || private.starts_with(&general)
+    }
+    #[cfg(not(windows))]
+    {
+        general.starts_with(private) || private.starts_with(general)
+    }
+}
+
+fn canonicalize_if_present(path: &Path) -> io::Result<Option<PathBuf>> {
+    match path.canonicalize() {
+        Ok(path) => Ok(Some(path)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(path) {
+            Err(metadata_error) if metadata_error.kind() == io::ErrorKind::NotFound => Ok(None),
+            _ => Err(error),
+        },
+        Err(error) => Err(error),
+    }
+}
+
+fn normalize_job_path(path: &Path) -> io::Result<PathBuf> {
+    let mut prefix = std::path::absolute(path)?;
+    let mut missing: Vec<OsString> = Vec::new();
+    let mut resolved = loop {
+        if let Some(existing) = canonicalize_if_present(&prefix)? {
+            break existing;
+        }
+        match prefix.components().next_back() {
+            Some(Component::Normal(name)) => missing.push(name.to_os_string()),
+            Some(Component::ParentDir) => missing.push("..".into()),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unresolvable path",
+                ))
+            }
+        }
+        if !prefix.pop() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unresolvable path",
+            ));
+        }
+    };
+    for component in missing.into_iter().rev() {
+        if component == ".." {
+            resolved.pop();
+        } else {
+            resolved.push(component);
+        }
+        if let Some(existing) = canonicalize_if_present(&resolved)? {
+            resolved = existing;
+        }
+    }
+    Ok(resolved)
+}
+
+struct VideoResult {
+    artifact: Option<ValidatedArtifact>,
+    attempts: Vec<AttemptReport>,
+    failure: Option<SchedulerError>,
+}
+struct SubtitleResult {
+    track: Option<SubtitleTrack>,
+    untranslated: usize,
+}
+type Machine = Arc<Mutex<JobStateMachine>>;
+
+struct LocalBranch<'a> {
+    machine: &'a Machine,
+    cancel: &'a CancellationToken,
+    video_finished: &'a Arc<AtomicBool>,
+}
+
+impl SchedulerInner {
+    fn validate_job_path(&self, path: &Path) -> Result<PathBuf, SchedulerError> {
+        let path = normalize_job_path(path).map_err(|_| SchedulerError::InvalidJob)?;
+        if workspace_roots_overlap(&path, &self.work_root)
+            || workspace_roots_overlap(&path, self.private.root())
+        {
+            return Err(SchedulerError::InvalidJob);
+        }
+        Ok(path)
+    }
+
+    fn prepare_output_directory(&self, path: &Path) -> Result<PathBuf, SchedulerError> {
+        let directory = self.validate_job_path(path)?;
+        fs::create_dir_all(&directory)?;
+        self.validate_job_path(&directory)
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        mut request: JobRequest,
+        user_cancel: CancellationToken,
+    ) -> Result<JobResult, SchedulerError> {
+        let source_path = self.validate_job_path(request.job.source_media.path())?;
+        let output_directory = self.validate_job_path(&request.job.output_directory)?;
+        for stage in &mut request.stages {
+            stage.required_vram_mb = self
+                .catalog
+                .gpu_requirement(&stage.engine_id, Some(stage.stage), stage.required_vram_mb)
+                .map_err(|_| SchedulerError::InvalidJob)?;
+            let defaults = self
+                .catalog
+                .get(&stage.engine_id)
+                .map(|entry| serde_json::to_value(&entry.default_params))
+                .transpose()
+                .map_err(|_| SchedulerError::InvalidJob)?;
+            let empty = Map::new();
+            let defaults = defaults
+                .as_ref()
+                .and_then(Value::as_object)
+                .unwrap_or(&empty);
+            stage.params = OomBackoffPolicy::effective_params(defaults, &stage.params);
+            stage.params.remove("backoff");
+            stage.backoff = stage
+                .backoff
+                .with_effective_constraint(defaults)
+                .with_effective_constraint(&stage.params);
+        }
+        let job = &request.job;
+        if job.id.is_empty()
+            || request
+                .stages
+                .iter()
+                .map(|stage| stage.stage)
+                .collect::<Vec<_>>()
+                != job.stage_order.stages()
+            || request.stages.iter().any(|stage| stage.stage_id.is_empty())
+        {
+            return Err(SchedulerError::InvalidJob);
+        }
+        let distinct: std::collections::HashSet<_> =
+            request.stages.iter().map(|stage| &stage.stage_id).collect();
+        if distinct.len() != request.stages.len() {
+            return Err(SchedulerError::InvalidJob);
+        }
+        let mut state =
+            JobStateMachine::new(!request.stages.is_empty(), request.translation.is_some())
+                .map_err(|_| SchedulerError::InvalidJob)?;
+        state.start().map_err(|_| SchedulerError::State)?;
+        let machine = Arc::new(Mutex::new(state));
+        let mut private_workspace = if job.private_mode.0 {
+            Some(self.private.create()?)
+        } else {
+            None
+        };
+        let workspace = if let Some(private) = &private_workspace {
+            self.memory.begin(&job.id)?;
+            private.path().to_path_buf()
+        } else {
+            let proposed = self.work_root.join(Uuid::new_v4().to_string());
+            fs::create_dir(&proposed)?;
+            let plan = serde_json::to_string(&request.stages.iter().map(|stage| serde_json::json!({"stage":stage.stage,"stage_id":stage.stage_id,"engine_id":stage.engine_id,"program":stage.command.program,"args":stage.command.args,"artifact_name":stage.artifact_name,"params":stage.params,"validation":stage.validation,"backoff":format!("{:?}",stage.backoff.batch_constraint),"required_vram_mb":stage.required_vram_mb})).collect::<Vec<_>>()).map_err(|_| SchedulerError::InvalidJob)?;
+            let sqlite = self.sqlite.clone();
+            let registered_job = job.clone();
+            let proposed_workspace = proposed.clone();
+            let registration = tokio::task::spawn_blocking(move || {
+                sqlite.begin_with_plan(&registered_job, &proposed_workspace, &plan)
+            })
+            .await
+            .map_err(|_| SchedulerError::Worker)?;
+            let workspace = match registration {
+                Ok(path) => path,
+                Err(error) => {
+                    let _ = fs::remove_dir(&proposed);
+                    return Err(error.into());
+                }
+            };
+            if workspace != proposed {
+                fs::remove_dir(&proposed)?;
+            }
+            let workspace = workspace.canonicalize()?;
+            if !workspace.starts_with(&self.work_root) || workspace == self.work_root {
+                return Err(SchedulerError::InvalidJob);
+            }
+            workspace
+        };
+        let work_cancel = user_cancel.child_token();
+        let video_finished = Arc::new(AtomicBool::new(request.stages.is_empty()));
+        let video = async {
+            let result = self
+                .run_video(
+                    &request,
+                    &workspace,
+                    &source_path,
+                    &machine,
+                    &work_cancel,
+                    &video_finished,
+                )
+                .await;
+            if result.failure.is_some() {
+                work_cancel.cancel();
+            }
+            result
+        };
+        let subtitles = async {
+            let result = self
+                .run_subtitles(&request, &machine, &work_cancel, &video_finished)
+                .await;
+            if result.is_err() {
+                work_cancel.cancel();
+            }
+            result
+        };
+        let (video, subtitles) = tokio::join!(video, subtitles);
+        let mut failure = video.failure.or_else(|| {
+            subtitles
+                .as_ref()
+                .err()
+                .map(|_| SchedulerError::StageFailed)
+        });
+        let subtitles = subtitles.unwrap_or(SubtitleResult {
+            track: None,
+            untranslated: 0,
+        });
+        let mut state = if user_cancel.is_cancelled() {
+            JobState::Cancelled
+        } else if failure.is_some() {
+            JobState::Failed
+        } else {
+            machine.lock().unwrap().state()
+        };
+        if state == JobState::Running || state == JobState::Queued {
+            state = JobState::Failed;
+            failure = Some(SchedulerError::State);
+        }
+        if state != JobState::Completed {
+            let mut core = machine.lock().unwrap();
+            if core.state() == JobState::Running {
+                if state == JobState::Cancelled {
+                    let _ = core.cancel();
+                } else {
+                    let _ = core.fail();
+                }
+            }
+        }
+        let mut outputs = Vec::new();
+        if state == JobState::Completed && !job.private_mode.0 {
+            if let Err(error) = self.verify_job_source(job).await {
+                state = JobState::Failed;
+                failure = Some(error);
+            }
+        }
+        if state == JobState::Completed {
+            let published =
+                self.prepare_output_directory(&output_directory)
+                    .and_then(|directory| {
+                        publish_outputs(
+                            &directory,
+                            video.artifact.as_ref(),
+                            subtitles.track.as_ref(),
+                        )
+                    });
+            match published {
+                Ok(published) => outputs = published,
+                Err(error) => {
+                    state = JobState::Failed;
+                    failure = Some(error);
+                }
+            }
+        }
+        let stored = if job.private_mode.0 {
+            self.memory.finish(&job.id)
+        } else {
+            self.sqlite
+                .finish(&job.id, state, &outputs, subtitles.untranslated)
+        };
+        if let Err(error) = stored {
+            for output in &outputs {
+                let _ = fs::remove_file(&output.path);
+            }
+            return Err(error.into());
+        }
+        if let Some(private) = &mut private_workspace {
+            private.cleanup()?;
+        } else if matches!(state, JobState::Completed | JobState::Cancelled) {
+            let _ = self
+                .sqlite
+                .cleanup_finished_workspace(&job.id, &self.work_root);
+        }
+        if state == JobState::Completed {
+            self.hook.completed(&job.id);
+        }
+        Ok(JobResult {
+            job_id: job.id.clone(),
+            state,
+            outputs,
+            subtitle_track: subtitles.track,
+            untranslated_count: subtitles.untranslated,
+            attempts: video.attempts,
+            failure: failure.map(|error| error.to_string()),
+        })
+    }
+
+    async fn verify_job_source(&self, job: &Job) -> Result<(), SchedulerError> {
+        let sqlite = self.sqlite.clone();
+        let job = job.clone();
+        tokio::task::spawn_blocking(move || sqlite.verify_source(&job))
+            .await
+            .map_err(|_| SchedulerError::Worker)??;
+        Ok(())
+    }
+
+    async fn run_video(
+        &self,
+        request: &JobRequest,
+        workspace: &Path,
+        source_path: &Path,
+        machine: &Machine,
+        cancel: &CancellationToken,
+        video_finished: &AtomicBool,
+    ) -> VideoResult {
+        let mut artifact = None;
+        let mut attempts = Vec::new();
+        let result: Result<(), SchedulerError> = async {
+            if request.stages.is_empty() {
+                return Ok(());
+            }
+            let checkpoints = if request.job.private_mode.0 {
+                Vec::new()
+            } else {
+                self.sqlite.checkpoints(&request.job.id)?
+            };
+            let mut resumable = true;
+            for (index, stage) in request.stages.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Err(SchedulerError::Cancelled);
+                }
+                if resumable {
+                    if let Some(previous) = checkpoints
+                        .iter()
+                        .find(|entry| entry.stage_id == stage.stage_id)
+                        .and_then(|entry| {
+                            ValidatedArtifact::from_existing(workspace, &entry.path).ok()
+                        })
+                    {
+                        if previous
+                            .verify_media(&stage.validation, std::time::Duration::from_secs(5))
+                            .await
+                            .is_ok()
+                        {
+                            artifact = Some(previous);
+                            continue;
+                        }
+                    }
+                    resumable = false;
+                }
+                let source = match &artifact {
+                    Some(artifact) => {
+                        SourceMedia::new(artifact.path()).map_err(|_| SchedulerError::InvalidJob)?
+                    }
+                    None => SourceMedia::new(self.validate_job_path(source_path)?)
+                        .map_err(|_| SchedulerError::InvalidJob)?,
+                };
+                let clip_range = if artifact.is_some() {
+                    None
+                } else {
+                    request.job.clip_range
+                };
+                let mut lease = self.gpu.acquire(false, request.priority, cancel).await?;
+                let mut params = stage.params.clone();
+                let mut attempt = 1;
+                let mut backoff_delta = None;
+                loop {
+                    let spec = RunSpec {
+                        engine_id: stage.engine_id.clone(),
+                        attempt: NonZeroU32::new(attempt).unwrap(),
+                        source_media: source.clone(),
+                        output_path: stage.artifact_name.clone(),
+                        clip_range,
+                        private_mode: request.job.private_mode,
+                        params: params.clone(),
+                    };
+                    let report = self
+                        .supervisor
+                        .execute(
+                            AttemptRequest {
+                                command: stage.command.clone(),
+                                job_id: request.job.id.clone(),
+                                stage_id: stage.stage_id.clone(),
+                                spec,
+                                work_root: workspace.into(),
+                                required_vram_mb: if lease.recovering {
+                                    stage.required_vram_mb.max(1)
+                                } else {
+                                    stage.required_vram_mb
+                                },
+                                validation: stage.validation.clone(),
+                            },
+                            cancel.clone(),
+                        )
+                        .await;
+                    let mut report = self.gpu.accept_attempt(report)?;
+                    if report.available_before_mb.is_some() {
+                        lease.confirm_recovered();
+                    }
+                    report.oom_backoff = backoff_delta;
+                    let disposition = report.disposition.clone();
+                    attempts.push(report);
+                    match disposition {
+                        AttemptDisposition::Completed(verified) => {
+                            if artifact.is_none() && !request.job.private_mode.0 {
+                                self.verify_job_source(&request.job).await?;
+                            }
+                            if request.job.private_mode.0 {
+                                self.memory.commit_checkpoint(
+                                    &request.job.id,
+                                    &stage.stage_id,
+                                    &verified,
+                                )?;
+                            } else {
+                                self.sqlite.commit_checkpoint(
+                                    &request.job.id,
+                                    &stage.stage_id,
+                                    &verified,
+                                )?;
+                            }
+                            artifact = Some(verified);
+                            break;
+                        }
+                        AttemptDisposition::Failed {
+                            code: EngineErrorCode::Oom,
+                            ..
+                        } => {
+                            let current: OomParameters =
+                                serde_json::from_value(Value::Object(params.clone()))
+                                    .map_err(|_| SchedulerError::InvalidJob)?;
+                            match stage.backoff.after_oom(attempt, current) {
+                                OomDecision::Retry(delta) => {
+                                    let reduced = serde_json::to_value(delta.after)
+                                        .map_err(|_| SchedulerError::InvalidJob)?;
+                                    for (key, value) in reduced.as_object().unwrap() {
+                                        if !value.is_null() {
+                                            params.insert(key.clone(), value.clone());
+                                        }
+                                    }
+                                    params.insert(
+                                        "backoff".into(),
+                                        serde_json::to_value(delta)
+                                            .map_err(|_| SchedulerError::InvalidJob)?,
+                                    );
+                                    backoff_delta = Some(delta);
+                                    attempt += 1;
+                                }
+                                OomDecision::Fail => return Err(SchedulerError::StageFailed),
+                            }
+                        }
+                        AttemptDisposition::Cancelled => return Err(SchedulerError::Cancelled),
+                        _ => return Err(SchedulerError::StageFailed),
+                    }
+                }
+                if index + 1 == request.stages.len() {
+                    self.finish_video(machine, video_finished)?;
+                    return Ok(());
+                }
+            }
+            self.finish_video(machine, video_finished)?;
+            Ok(())
+        }
+        .await;
+        VideoResult {
+            artifact,
+            attempts,
+            failure: result.err(),
+        }
+    }
+
+    fn finish_video(
+        &self,
+        machine: &Machine,
+        video_finished: &AtomicBool,
+    ) -> Result<(), SchedulerError> {
+        machine
+            .lock()
+            .unwrap()
+            .finish_branch(JobBranch::Video)
+            .map_err(|_| SchedulerError::State)?;
+        video_finished.store(true, Ordering::Release);
+        self.gpu.notify.notify_waiters();
+        Ok(())
+    }
+
+    async fn run_subtitles(
+        &self,
+        request: &JobRequest,
+        machine: &Machine,
+        cancel: &CancellationToken,
+        video_finished: &Arc<AtomicBool>,
+    ) -> Result<SubtitleResult, SchedulerError> {
+        let Some(plan) = &request.translation else {
+            return Ok(SubtitleResult {
+                track: None,
+                untranslated: 0,
+            });
+        };
+        let policy = plan
+            .policy(&request.job.id, request.job.private_mode)
+            .map_err(|_| SchedulerError::InvalidJob)?;
+        let mut track = plan.track.clone();
+        let mut untranslated = 0;
+        let mut remote = JoinSet::new();
+        let mut local = JoinSet::new();
+        let plan = Arc::new(plan.clone());
+        let branch = LocalBranch {
+            machine,
+            cancel,
+            video_finished,
+        };
+        let orchestration: Result<(), SchedulerError> = async {
+        for chunk in plan.chunks() {
+            match policy.initial_route(chunk.lines.len()) {
+                TranslationDecision::Use(TranslationLocation::Remote) => {
+                    let service = self.translation.clone();
+                    let plan = plan.clone();
+                    let id = request.job.id.clone();
+                    let private = request.job.private_mode;
+                    let cancel = cancel.clone();
+                    let gpu = self.gpu.clone();
+                    remote.spawn(async move {
+                        gpu.wait_unpaused(&cancel).await?;
+                        let response = tokio::select! { _ = cancel.cancelled() => return Err(SchedulerError::Cancelled), response = service.translate_chunk(&id, private, &plan, TranslationLocation::Remote, &chunk) => response };
+                        Ok::<_, SchedulerError>((chunk, response))
+                    });
+                }
+                TranslationDecision::Use(TranslationLocation::Local) => {
+                    self.queue_local(&mut local, request, &branch, plan.clone(), chunk)?
+                }
+                TranslationDecision::KeepOriginal { untranslated_count } => {
+                    untranslated += untranslated_count
+                }
+                TranslationDecision::Accept => return Err(SchedulerError::State),
+            }
+        }
+        while let Some(result) = remote.join_next().await {
+            let (chunk, response) = result.map_err(|_| SchedulerError::Worker)??;
+            let decision = match &response {
+                Ok(classification) => policy.after_response(
+                    TranslationLocation::Remote,
+                    classification,
+                    chunk.lines.len(),
+                ),
+                Err(_) => policy.after_failure(TranslationLocation::Remote, chunk.lines.len()),
+            };
+            match decision {
+                TranslationDecision::Accept => {
+                    apply_translation(&mut track, &chunk, response.ok().unwrap())?
+                }
+                TranslationDecision::Use(TranslationLocation::Local) => {
+                    self.queue_local(&mut local, request, &branch, plan.clone(), chunk)?
+                }
+                TranslationDecision::KeepOriginal { untranslated_count } => {
+                    untranslated += untranslated_count
+                }
+                _ => return Err(SchedulerError::State),
+            }
+        }
+        machine
+            .lock()
+            .unwrap()
+            .finish_branch(JobBranch::Subtitles)
+            .map_err(|_| SchedulerError::State)?;
+        while let Some(result) = local.join_next().await {
+            let (chunk, response) = result.map_err(|_| SchedulerError::Worker)??;
+            let decision = match &response {
+                Ok(classification) => policy.after_response(
+                    TranslationLocation::Local,
+                    classification,
+                    chunk.lines.len(),
+                ),
+                Err(_) => policy.after_failure(TranslationLocation::Local, chunk.lines.len()),
+            };
+            match decision {
+                TranslationDecision::Accept => {
+                    apply_translation(&mut track, &chunk, response.ok().unwrap())?
+                }
+                TranslationDecision::KeepOriginal { untranslated_count } => {
+                    untranslated += untranslated_count
+                }
+                _ => return Err(SchedulerError::State),
+            }
+            machine
+                .lock()
+                .unwrap()
+                .finish_local_fallback()
+                .map_err(|_| SchedulerError::State)?;
+        }
+        Ok(())
+        }.await;
+        if orchestration.is_err() {
+            cancel.cancel();
+            remote.abort_all();
+            while remote.join_next().await.is_some() {}
+            while local.join_next().await.is_some() {}
+        }
+        orchestration?;
+        if untranslated < track.cues.len() {
+            track.language = plan.target_language.clone();
+        }
+        Ok(SubtitleResult {
+            track: Some(track),
+            untranslated,
+        })
+    }
+
+    fn queue_local(
+        &self,
+        local: &mut JoinSet<LocalResult>,
+        request: &JobRequest,
+        branch: &LocalBranch<'_>,
+        plan: Arc<TranslationPlan>,
+        chunk: OwnedChunk,
+    ) -> Result<(), SchedulerError> {
+        branch
+            .machine
+            .lock()
+            .unwrap()
+            .enqueue_local_fallback(1)
+            .map_err(|_| SchedulerError::State)?;
+        let service = self.translation.clone();
+        let supervisor = self.supervisor.clone();
+        let gpu = self.gpu.clone();
+        let cancel = branch.cancel.clone();
+        let video_finished = branch.video_finished.clone();
+        let id = request.job.id.clone();
+        let private = request.job.private_mode;
+        let priority = request.priority;
+        local.spawn(async move {
+            let mut lease = match gpu.acquire_after_video(priority, &cancel, video_finished).await {
+                Ok(lease) => lease,
+                Err(SchedulerError::GpuUnavailable) => {
+                    return Ok((chunk, Err(crate::translate::TranslateError::Transport)))
+                }
+                Err(error) => return Err(error),
+            };
+            if cancel.is_cancelled() {
+                return Err(SchedulerError::Cancelled);
+            }
+            let ready = tokio::select! { _ = cancel.cancelled() => return Err(SchedulerError::Cancelled), result = supervisor.check_available(plan.local_required_vram_mb) => result };
+            match ready {
+                Ok(Some(_)) => lease.confirm_recovered(),
+                _ => return Ok((chunk, Err(crate::translate::TranslateError::Transport))),
+            }
+            let response = service
+                .translate_chunk(&id, private, &plan, TranslationLocation::Local, &chunk)
+                .await;
+            if matches!(response, Err(crate::translate::TranslateError::Timeout)) {
+                gpu.block_local_timeout();
+            }
+            if cancel.is_cancelled() {
+                return Err(SchedulerError::Cancelled);
+            }
+            Ok((chunk, response))
+        });
+        Ok(())
+    }
+}
+
+type LocalResult = Result<
+    (
+        OwnedChunk,
+        Result<ResponseClassification, crate::translate::TranslateError>,
+    ),
+    SchedulerError,
+>;
+
+fn apply_translation(
+    track: &mut SubtitleTrack,
+    chunk: &OwnedChunk,
+    classification: ResponseClassification,
+) -> Result<(), SchedulerError> {
+    let ResponseClassification::Valid(lines) = classification else {
+        return Err(SchedulerError::State);
+    };
+    if lines.len() != chunk.lines.len() {
+        return Err(SchedulerError::State);
+    }
+    for (cue, text) in track.cues[chunk.start_index..chunk.start_index + lines.len()]
+        .iter_mut()
+        .zip(lines)
+    {
+        cue.text = text;
+    }
+    Ok(())
+}
+
+fn publish_outputs(
+    directory: &Path,
+    video: Option<&ValidatedArtifact>,
+    subtitles: Option<&SubtitleTrack>,
+) -> Result<Vec<OutputArtifact>, SchedulerError> {
+    let mut outputs: Vec<OutputArtifact> = Vec::new();
+    let result: Result<(), SchedulerError> = (|| {
+        if let Some(video) = video {
+            let extension = video
+                .path()
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("mkv");
+            let destination = directory.join(format!("video-{}.{}", Uuid::new_v4(), extension));
+            let mut output = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&destination)?;
+            outputs.push(OutputArtifact {
+                kind: OutputArtifactKind::Video,
+                path: destination,
+            });
+            io::copy(&mut fs::File::open(video.path())?, &mut output)?;
+            output.sync_all()?;
+        }
+        if let Some(track) = subtitles {
+            use std::io::Write;
+            let destination = directory.join(format!("subtitles-{}.srt", Uuid::new_v4()));
+            let mut output = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&destination)?;
+            outputs.push(OutputArtifact {
+                kind: OutputArtifactKind::SubtitleTrack,
+                path: destination,
+            });
+            for (index, cue) in track.cues.iter().enumerate() {
+                writeln!(
+                    output,
+                    "{}\n{} --> {}\n{}\n",
+                    index + 1,
+                    srt_time(cue.range.start_ms()),
+                    srt_time(cue.range.end_ms()),
+                    cue.text
+                )?;
+            }
+            output.sync_all()?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        for output in &outputs {
+            let _ = fs::remove_file(&output.path);
+        }
+        return Err(error);
+    }
+    Ok(outputs)
+}
+
+fn srt_time(ms: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02},{:03}",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1000 % 60,
+        ms % 1000
+    )
+}
+
+#[derive(Default)]
+struct GpuGate {
+    state: Mutex<GateState>,
+    notify: Notify,
+}
+#[derive(Default)]
+struct GateState {
+    active: bool,
+    paused: bool,
+    blocked: GpuBlock,
+    next: u64,
+    waiting: Vec<Waiter>,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum GpuBlock {
+    #[default]
+    Ready,
+    LocalTimeout {
+        resume_requested: bool,
+    },
+    TreeUnconfirmed,
+}
+struct Waiter {
+    id: u64,
+    local: bool,
+    priority: i32,
+    video_finished: Option<Arc<AtomicBool>>,
+}
+struct Registration {
+    gate: Arc<GpuGate>,
+    id: u64,
+}
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.gate
+            .state
+            .lock()
+            .unwrap()
+            .waiting
+            .retain(|waiter| waiter.id != self.id);
+        self.gate.notify.notify_waiters();
+    }
+}
+struct GpuLease {
+    gate: Arc<GpuGate>,
+    recovering: bool,
+}
+impl GpuLease {
+    fn confirm_recovered(&mut self) {
+        if self.recovering {
+            let mut state = self.gate.state.lock().unwrap();
+            if matches!(state.blocked, GpuBlock::LocalTimeout { .. }) {
+                state.blocked = GpuBlock::Ready;
+            }
+            self.recovering = false;
+        }
+    }
+}
+impl Drop for GpuLease {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap();
+        if self.recovering && matches!(state.blocked, GpuBlock::LocalTimeout { .. }) {
+            state.blocked = GpuBlock::LocalTimeout {
+                resume_requested: false,
+            };
+        }
+        state.active = false;
+        drop(state);
+        self.gate.notify.notify_waiters();
+    }
+}
+
+impl GpuGate {
+    fn accept_attempt(
+        &self,
+        report: Result<AttemptReport, crate::supervisor::SupervisorError>,
+    ) -> Result<AttemptReport, SchedulerError> {
+        match report {
+            Ok(report) => Ok(report),
+            Err(crate::supervisor::SupervisorError::TreeTermination) => {
+                self.block_tree();
+                Err(SchedulerError::GpuUnavailable)
+            }
+            Err(_) => Err(SchedulerError::StageFailed),
+        }
+    }
+
+    fn block_tree(&self) {
+        self.state.lock().unwrap().blocked = GpuBlock::TreeUnconfirmed;
+        self.notify.notify_waiters();
+    }
+    fn block_local_timeout(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.blocked != GpuBlock::TreeUnconfirmed {
+            state.blocked = GpuBlock::LocalTimeout {
+                resume_requested: false,
+            };
+        }
+        drop(state);
+        self.notify.notify_waiters();
+    }
+    fn resume(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.paused = false;
+        if matches!(state.blocked, GpuBlock::LocalTimeout { .. }) {
+            state.blocked = GpuBlock::LocalTimeout {
+                resume_requested: true,
+            };
+        }
+        drop(state);
+        self.notify.notify_waiters();
+    }
+    fn set_paused(&self, paused: bool) {
+        self.state.lock().unwrap().paused = paused;
+        self.notify.notify_waiters();
+    }
+    async fn wait_unpaused(&self, cancel: &CancellationToken) -> Result<(), SchedulerError> {
+        loop {
+            let notification = self.notify.notified();
+            tokio::pin!(notification);
+            notification.as_mut().enable();
+            if cancel.is_cancelled() {
+                return Err(SchedulerError::Cancelled);
+            }
+            if !self.state.lock().unwrap().paused {
+                return Ok(());
+            }
+            tokio::select! { _ = cancel.cancelled() => return Err(SchedulerError::Cancelled), _ = &mut notification => {} }
+        }
+    }
+    async fn acquire(
+        self: &Arc<Self>,
+        local: bool,
+        priority: i32,
+        cancel: &CancellationToken,
+    ) -> Result<GpuLease, SchedulerError> {
+        self.acquire_when(local, priority, cancel, None).await
+    }
+
+    async fn acquire_after_video(
+        self: &Arc<Self>,
+        priority: i32,
+        cancel: &CancellationToken,
+        video_finished: Arc<AtomicBool>,
+    ) -> Result<GpuLease, SchedulerError> {
+        self.acquire_when(true, priority, cancel, Some(video_finished))
+            .await
+    }
+
+    async fn acquire_when(
+        self: &Arc<Self>,
+        local: bool,
+        priority: i32,
+        cancel: &CancellationToken,
+        video_finished: Option<Arc<AtomicBool>>,
+    ) -> Result<GpuLease, SchedulerError> {
+        let id = {
+            let mut state = self.state.lock().unwrap();
+            let id = state.next;
+            state.next += 1;
+            state.waiting.push(Waiter {
+                id,
+                local,
+                priority,
+                video_finished,
+            });
+            id
+        };
+        let registration = Registration {
+            gate: self.clone(),
+            id,
+        };
+        self.notify.notify_waiters();
+        loop {
+            let notification = self.notify.notified();
+            tokio::pin!(notification);
+            notification.as_mut().enable();
+            if cancel.is_cancelled() {
+                return Err(SchedulerError::Cancelled);
+            }
+            let granted = {
+                let mut state = self.state.lock().unwrap();
+                if matches!(
+                    state.blocked,
+                    GpuBlock::TreeUnconfirmed
+                        | GpuBlock::LocalTimeout {
+                            resume_requested: false
+                        }
+                ) {
+                    return Err(SchedulerError::GpuUnavailable);
+                }
+                let next = state
+                    .waiting
+                    .iter()
+                    .filter(|waiter| {
+                        waiter
+                            .video_finished
+                            .as_ref()
+                            .is_none_or(|finished| finished.load(Ordering::Acquire))
+                    })
+                    .max_by_key(|waiter| {
+                        (
+                            waiter.local,
+                            if waiter.local { 0 } else { waiter.priority },
+                            std::cmp::Reverse(waiter.id),
+                        )
+                    })
+                    .map(|waiter| waiter.id);
+                if !state.active && !state.paused && next == Some(id) {
+                    state.active = true;
+                    Some(matches!(
+                        state.blocked,
+                        GpuBlock::LocalTimeout {
+                            resume_requested: true
+                        }
+                    ))
+                } else {
+                    None
+                }
+            };
+            if let Some(recovering) = granted {
+                drop(registration);
+                return Ok(GpuLease {
+                    gate: self.clone(),
+                    recovering,
+                });
+            }
+            tokio::select! { _ = cancel.cancelled() => return Err(SchedulerError::Cancelled), _ = &mut notification => {} }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn final_major_02_forced_wait_io_error_blocks_gpu() {
+        let gate = Arc::new(GpuGate::default());
+        let waited = crate::supervisor::wait_child(
+            async { Err(io::Error::other("synthetic child wait I/O failure")) },
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+        assert!(
+            matches!(
+                &waited,
+                Err(crate::supervisor::SupervisorError::TreeTermination)
+            ),
+            "a forced child wait I/O error was not classified as TreeTermination"
+        );
+        let report = waited.map(|_| unreachable!("injected wait must fail"));
+        assert!(matches!(
+            gate.accept_attempt(report),
+            Err(SchedulerError::GpuUnavailable)
+        ));
+        gate.resume();
+        assert!(matches!(
+            gate.acquire(false, 0, &CancellationToken::new()).await,
+            Err(SchedulerError::GpuUnavailable)
+        ));
+    }
+
+    #[tokio::test]
+    async fn major_m3_resume_does_not_release_unconfirmed_engine_tree() {
+        let gate = Arc::new(GpuGate::default());
+        gate.block_tree();
+        gate.resume();
+        assert!(matches!(
+            gate.acquire(false, 0, &CancellationToken::new()).await,
+            Err(SchedulerError::GpuUnavailable)
+        ));
+    }
+}

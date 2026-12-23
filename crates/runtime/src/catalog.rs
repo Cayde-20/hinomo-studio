@@ -1,0 +1,270 @@
+use hinomo_core::domain::{Engine, Stage};
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashSet};
+use thiserror::Error;
+
+pub const BUILTIN_CATALOG: &str = include_str!("../../../catalog/engines.toml");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceKind {
+    Gpu,
+    Io,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogEntry {
+    pub id: String,
+    pub stage: Stage,
+    pub display_name: String,
+    pub license: String,
+    pub non_commercial: bool,
+    pub byob: bool,
+    pub resource_kind: ResourceKind,
+    pub min_vram_mb: u64,
+    pub pytorch_index: String,
+    pub default_params: BTreeMap<String, toml::Value>,
+}
+
+impl CatalogEntry {
+    pub fn engine(&self) -> Engine {
+        Engine {
+            id: self.id.clone(),
+            stage: self.stage,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineCatalog {
+    engines: Vec<CatalogEntry>,
+}
+
+#[derive(Debug, Error)]
+pub enum CatalogError {
+    #[error("invalid Engine catalog: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("Engine catalog is empty")]
+    Empty,
+    #[error("duplicate Engine ID: {0}")]
+    Duplicate(String),
+    #[error("invalid Engine {id}: {reason}")]
+    Invalid { id: String, reason: &'static str },
+}
+
+impl EngineCatalog {
+    pub fn parse(toml_text: &str) -> Result<Self, CatalogError> {
+        let catalog: Self = toml::from_str(toml_text)?;
+        if catalog.engines.is_empty() {
+            return Err(CatalogError::Empty);
+        }
+        let mut ids = HashSet::new();
+        for entry in &catalog.engines {
+            let invalid = |reason| CatalogError::Invalid {
+                id: entry.id.clone(),
+                reason,
+            };
+            if !ids.insert(entry.id.as_str()) {
+                return Err(CatalogError::Duplicate(entry.id.clone()));
+            }
+            let prefix = match entry.stage {
+                Stage::WatermarkRemoval => "watermark-",
+                Stage::MosaicRestoration => "mosaic-",
+                Stage::Upscaling => "upscale-",
+                Stage::SpeechRecognition => "stt-",
+                Stage::SubtitleTranslation => "translate-",
+            };
+            if !entry.id.starts_with(prefix)
+                || entry.id.len() == prefix.len()
+                || !entry
+                    .id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            {
+                return Err(invalid(
+                    "ID must match its Stage and use lowercase slug syntax",
+                ));
+            }
+            if entry.display_name.trim().is_empty() || entry.license.trim().is_empty() {
+                return Err(invalid("display name and license are required"));
+            }
+            if (entry.resource_kind == ResourceKind::Gpu) != (entry.min_vram_mb > 0) {
+                return Err(invalid(
+                    "GPU Engines require a positive VRAM limit; I/O Engines require zero",
+                ));
+            }
+            if !entry.pytorch_index.is_empty()
+                && !entry
+                    .pytorch_index
+                    .starts_with("https://download.pytorch.org/whl/")
+            {
+                return Err(invalid(
+                    "PyTorch index must be an official HTTPS wheel index",
+                ));
+            }
+            if entry.byob && !entry.pytorch_index.is_empty() {
+                return Err(invalid(
+                    "BYOB Engines are not provisioned through a PyTorch index",
+                ));
+            }
+        }
+        Ok(catalog)
+    }
+
+    pub fn builtin() -> Result<Self, CatalogError> {
+        Self::parse(BUILTIN_CATALOG)
+    }
+
+    pub fn entries(&self) -> &[CatalogEntry] {
+        &self.engines
+    }
+
+    pub fn get(&self, id: &str) -> Option<&CatalogEntry> {
+        self.engines.iter().find(|entry| entry.id == id)
+    }
+
+    pub fn gpu_requirement(
+        &self,
+        id: &str,
+        stage: Option<Stage>,
+        requested_mb: u64,
+    ) -> Result<u64, CatalogError> {
+        let invalid = |reason| CatalogError::Invalid {
+            id: id.into(),
+            reason,
+        };
+        if id.trim().is_empty() {
+            return Err(invalid("Engine ID is required"));
+        }
+        let required = if let Some(entry) = self.get(id) {
+            if stage.is_some_and(|expected| expected != entry.stage) {
+                return Err(invalid("Engine does not match the requested Stage"));
+            }
+            if entry.resource_kind != ResourceKind::Gpu {
+                return Err(invalid("GPU execution requires a GPU Engine"));
+            }
+            entry.min_vram_mb.max(requested_mb)
+        } else {
+            requested_mb
+        };
+        if required == 0 {
+            return Err(invalid("GPU execution requires positive VRAM"));
+        }
+        Ok(required)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_catalog_contains_all_thirteen_v1_engines() {
+        let catalog = EngineCatalog::builtin().unwrap();
+        let expected = [
+            "watermark-lama",
+            "watermark-propainterx",
+            "watermark-diffueraser",
+            "mosaic-kukkiri-kiyo-v4",
+            "mosaic-kukkiri-kiyo-ltx-v12",
+            "mosaic-lada-basicvsrpp",
+            "upscale-tspan",
+            "upscale-flashvsr-plus",
+            "upscale-seedvr2-3b",
+            "upscale-seedvr2-7b",
+            "upscale-rtx-byob",
+            "stt-kotoba-whisper",
+            "stt-whisperx",
+        ];
+        assert_eq!(catalog.entries().len(), expected.len());
+        for id in expected {
+            assert!(catalog.get(id).is_some(), "missing {id}");
+        }
+        assert!(catalog.get("watermark-propainterx").unwrap().non_commercial);
+        assert!(catalog.get("upscale-rtx-byob").unwrap().byob);
+        let seed = catalog.get("upscale-seedvr2-3b").unwrap();
+        for (key, expected) in [
+            ("vae_encode_tile_size", 512),
+            ("vae_decode_tile_size", 512),
+            ("batch_size", 5),
+            ("blocks_to_swap", 0),
+        ] {
+            assert_eq!(seed.default_params[key].as_integer(), Some(expected));
+        }
+        let ltx = catalog.get("mosaic-kukkiri-kiyo-ltx-v12").unwrap();
+        assert_eq!(
+            ltx.default_params["weights_download_gb"].as_integer(),
+            Some(17)
+        );
+        assert_eq!(ltx.default_params["staged_passes"].as_integer(), Some(3));
+    }
+
+    #[test]
+    fn rejects_duplicate_invalid_and_incomplete_entries() {
+        let duplicate = BUILTIN_CATALOG.replace("watermark-diffueraser", "watermark-lama");
+        assert!(matches!(
+            EngineCatalog::parse(&duplicate),
+            Err(CatalogError::Duplicate(_))
+        ));
+        let invalid = BUILTIN_CATALOG.replacen("min_vram_mb = 4096", "min_vram_mb = 0", 1);
+        assert!(matches!(
+            EngineCatalog::parse(&invalid),
+            Err(CatalogError::Invalid { .. })
+        ));
+        assert!(EngineCatalog::parse("[[engines]]\nid = 'watermark-lama'").is_err());
+    }
+
+    #[test]
+    fn rejects_blank_engine_id_before_gpu_execution() {
+        let catalog = EngineCatalog::builtin().unwrap();
+        for id in ["", " \t\n"] {
+            assert!(matches!(
+                catalog.gpu_requirement(id, None, 1024),
+                Err(CatalogError::Invalid { .. })
+            ));
+        }
+        assert_eq!(catalog.gpu_requirement("mock", None, 1024).unwrap(), 1024);
+    }
+
+    #[test]
+    fn gpu_requirement_validates_resource_kind_and_positive_minimum() {
+        let catalog = EngineCatalog::builtin().unwrap();
+        assert_eq!(
+            catalog
+                .gpu_requirement("upscale-seedvr2-3b", Some(Stage::Upscaling), 0)
+                .unwrap(),
+            8192
+        );
+        assert_eq!(
+            catalog
+                .gpu_requirement("upscale-seedvr2-3b", Some(Stage::Upscaling), 12000)
+                .unwrap(),
+            12000
+        );
+        assert!(catalog
+            .gpu_requirement("upscale-seedvr2-3b", Some(Stage::WatermarkRemoval), 8192)
+            .is_err());
+        assert!(catalog.gpu_requirement("mock", None, 0).is_err());
+        let io_catalog = EngineCatalog::parse(
+            r#"
+[[engines]]
+id = "upscale-io"
+stage = "upscaling"
+display_name = "IO fixture"
+license = "Apache-2.0"
+non_commercial = false
+byob = false
+resource_kind = "io"
+min_vram_mb = 0
+pytorch_index = ""
+default_params = {}
+"#,
+        )
+        .unwrap();
+        assert!(io_catalog
+            .gpu_requirement("upscale-io", Some(Stage::Upscaling), 1)
+            .is_err());
+    }
+}

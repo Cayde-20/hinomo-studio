@@ -1,0 +1,424 @@
+use hinomo_core::domain::{ClipRange, PreviewSample, SourceMedia};
+use serde::Deserialize;
+use std::{
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum MediaError {
+    #[error("invalid ffprobe JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("media has no usable video stream")]
+    MissingVideo,
+    #[error("media duration or frame rate is invalid")]
+    InvalidTiming,
+    #[error("Source Media and destination must be distinct and nonempty")]
+    InvalidDestination,
+    #[error("invalid Output Artifact: {0}")]
+    InvalidArtifact(&'static str),
+    #[error("media tool failed with exit code {0:?}")]
+    ToolFailed(Option<i32>),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRate {
+    pub numerator: u32,
+    pub denominator: u32,
+}
+
+impl FrameRate {
+    fn parse(value: &str) -> Option<Self> {
+        let (numerator, denominator) = value.split_once('/')?;
+        let rate = Self {
+            numerator: numerator.parse().ok()?,
+            denominator: denominator.parse().ok()?,
+        };
+        (rate.numerator > 0 && rate.denominator > 0).then_some(rate)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaInfo {
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: FrameRate,
+    pub duration_seconds: f64,
+    pub video_codec: String,
+    pub audio_codecs: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ProbeResponse {
+    streams: Vec<ProbeStream>,
+    format: Option<ProbeFormat>,
+}
+
+#[derive(Deserialize)]
+struct ProbeFormat {
+    duration: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ProbeStream {
+    codec_type: String,
+    codec_name: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    avg_frame_rate: Option<String>,
+    r_frame_rate: Option<String>,
+    duration: Option<String>,
+}
+
+fn valid_duration(value: Option<&str>) -> Option<f64> {
+    value
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+}
+
+pub fn parse_ffprobe(json: &[u8]) -> Result<MediaInfo, MediaError> {
+    let response: ProbeResponse = serde_json::from_slice(json)?;
+    let video = response
+        .streams
+        .iter()
+        .find(|stream| stream.codec_type == "video")
+        .ok_or(MediaError::MissingVideo)?;
+    let width = video
+        .width
+        .filter(|width| *width > 0)
+        .ok_or(MediaError::MissingVideo)?;
+    let height = video
+        .height
+        .filter(|height| *height > 0)
+        .ok_or(MediaError::MissingVideo)?;
+    let frame_rate = video
+        .avg_frame_rate
+        .as_deref()
+        .and_then(FrameRate::parse)
+        .or_else(|| video.r_frame_rate.as_deref().and_then(FrameRate::parse))
+        .ok_or(MediaError::InvalidTiming)?;
+    let duration_seconds = valid_duration(
+        response
+            .format
+            .as_ref()
+            .and_then(|format| format.duration.as_deref()),
+    )
+    .or_else(|| valid_duration(video.duration.as_deref()))
+    .ok_or(MediaError::InvalidTiming)?;
+    let video_codec = video
+        .codec_name
+        .clone()
+        .filter(|codec| !codec.is_empty())
+        .ok_or(MediaError::MissingVideo)?;
+    let audio_codecs = response
+        .streams
+        .into_iter()
+        .filter(|stream| stream.codec_type == "audio")
+        .map(|stream| {
+            stream
+                .codec_name
+                .filter(|codec| !codec.is_empty())
+                .ok_or(MediaError::InvalidArtifact("audio codec missing"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(MediaInfo {
+        width,
+        height,
+        frame_rate,
+        duration_seconds,
+        video_codec,
+        audio_codecs,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaCommand {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+}
+
+impl MediaCommand {
+    pub fn output(&self) -> Result<Output, MediaError> {
+        let output = Command::new(&self.program).args(&self.args).output()?;
+        if !output.status.success() {
+            return Err(MediaError::ToolFailed(output.status.code()));
+        }
+        Ok(output)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NvencCodec {
+    #[default]
+    Hevc,
+    Av1,
+    H264,
+}
+
+impl NvencCodec {
+    pub fn encoder(self) -> &'static str {
+        match self {
+            Self::Hevc => "hevc_nvenc",
+            Self::Av1 => "av1_nvenc",
+            Self::H264 => "h264_nvenc",
+        }
+    }
+
+    pub fn codec_name(self) -> &'static str {
+        match self {
+            Self::Hevc => "hevc",
+            Self::Av1 => "av1",
+            Self::H264 => "h264",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaTools {
+    ffmpeg: PathBuf,
+    ffprobe: PathBuf,
+}
+
+impl Default for MediaTools {
+    fn default() -> Self {
+        Self::new("ffmpeg", "ffprobe")
+    }
+}
+
+impl MediaTools {
+    pub fn new(ffmpeg: impl Into<PathBuf>, ffprobe: impl Into<PathBuf>) -> Self {
+        Self {
+            ffmpeg: ffmpeg.into(),
+            ffprobe: ffprobe.into(),
+        }
+    }
+
+    pub fn probe_command(&self, path: &Path) -> MediaCommand {
+        let mut args = strings([
+            "-v",
+            "error",
+            "-show_streams",
+            "-show_format",
+            "-of",
+            "json",
+        ]);
+        args.push(path.as_os_str().into());
+        MediaCommand {
+            program: self.ffprobe.clone(),
+            args,
+        }
+    }
+
+    pub fn clip_range_command(
+        &self,
+        source: &SourceMedia,
+        range: ClipRange,
+        destination: &Path,
+    ) -> Result<MediaCommand, MediaError> {
+        self.encode_command(source.path(), destination, Some(range), "ffv1")
+    }
+
+    pub fn checkpoint_command(
+        &self,
+        source: &Path,
+        destination: &Path,
+    ) -> Result<MediaCommand, MediaError> {
+        self.encode_command(source, destination, None, "ffv1")
+    }
+
+    pub fn preview_command(
+        &self,
+        source: &SourceMedia,
+        sample: PreviewSample,
+        destination: &Path,
+    ) -> Result<MediaCommand, MediaError> {
+        self.clip_range_command(source, sample.range(), destination)
+    }
+
+    pub fn final_encode_command(
+        &self,
+        source: &Path,
+        destination: &Path,
+        codec: NvencCodec,
+    ) -> Result<MediaCommand, MediaError> {
+        self.encode_command(source, destination, None, codec.encoder())
+    }
+
+    fn encode_command(
+        &self,
+        source: &Path,
+        destination: &Path,
+        range: Option<ClipRange>,
+        encoder: &str,
+    ) -> Result<MediaCommand, MediaError> {
+        if source == destination
+            || source.as_os_str().is_empty()
+            || destination.as_os_str().is_empty()
+        {
+            return Err(MediaError::InvalidDestination);
+        }
+        let mut args = strings(["-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-i"]);
+        args.push(source.as_os_str().into());
+        if let Some(range) = range {
+            args.extend(strings([
+                "-ss",
+                &seconds(range.start_ms()),
+                "-t",
+                &seconds(range.duration_ms()),
+            ]));
+        }
+        args.extend(strings([
+            "-map", "0:v:0", "-map", "0:a?", "-c:v", encoder, "-c:a", "copy",
+        ]));
+        if encoder == "ffv1" {
+            args.extend(strings(["-level", "3", "-g", "1", "-slicecrc", "1"]));
+        }
+        args.push(destination.as_os_str().into());
+        Ok(MediaCommand {
+            program: self.ffmpeg.clone(),
+            args,
+        })
+    }
+
+    pub fn verify_artifact(
+        &self,
+        path: &Path,
+        expected: &ArtifactExpectation,
+    ) -> Result<MediaInfo, MediaError> {
+        let metadata = fs::metadata(path)?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(MediaError::InvalidArtifact("not a nonempty file"));
+        }
+        let info = parse_ffprobe(&self.probe_command(path).output()?.stdout)?;
+        expected.validate(&info)?;
+        Ok(info)
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ArtifactExpectation {
+    pub dimensions: Option<(u32, u32)>,
+    pub video_codec: Option<String>,
+    pub audio_codecs: Option<Vec<String>>,
+    pub duration_ms: Option<(u64, u64)>,
+}
+
+impl ArtifactExpectation {
+    pub fn validate(&self, info: &MediaInfo) -> Result<(), MediaError> {
+        if self
+            .dimensions
+            .is_some_and(|dimensions| dimensions != (info.width, info.height))
+        {
+            return Err(MediaError::InvalidArtifact("unexpected dimensions"));
+        }
+        if self
+            .video_codec
+            .as_ref()
+            .is_some_and(|codec| codec != &info.video_codec)
+        {
+            return Err(MediaError::InvalidArtifact("unexpected video codec"));
+        }
+        if self
+            .audio_codecs
+            .as_ref()
+            .is_some_and(|codecs| codecs != &info.audio_codecs)
+        {
+            return Err(MediaError::InvalidArtifact("unexpected audio codecs"));
+        }
+        if let Some((duration_ms, tolerance_ms)) = self.duration_ms {
+            if (info.duration_seconds * 1000.0 - duration_ms as f64).abs() > tolerance_ms as f64 {
+                return Err(MediaError::InvalidArtifact("unexpected duration"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn seconds(ms: u64) -> String {
+    format!("{}.{:03}", ms / 1000, ms % 1000)
+}
+
+fn strings<const N: usize>(values: [&str; N]) -> Vec<OsString> {
+    values.into_iter().map(OsString::from).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROBE: &[u8] = br#"{"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080,"avg_frame_rate":"30000/1001"},{"codec_type":"audio","codec_name":"aac"}],"format":{"duration":"2.002"}}"#;
+
+    #[test]
+    fn ffprobe_parser_preserves_fractional_fps_and_audio() {
+        let info = parse_ffprobe(PROBE).unwrap();
+        assert_eq!((info.width, info.height), (1920, 1080));
+        assert_eq!(
+            info.frame_rate,
+            FrameRate {
+                numerator: 30000,
+                denominator: 1001
+            }
+        );
+        assert_eq!(info.duration_seconds, 2.002);
+        assert_eq!(info.audio_codecs, ["aac"]);
+        assert!(parse_ffprobe(br#"{"streams":[],"format":{}}"#).is_err());
+    }
+
+    #[test]
+    fn clip_checkpoint_and_preview_use_lossless_encoding_without_overwriting() {
+        let tools = MediaTools::default();
+        let source = SourceMedia::new("source media.mp4").unwrap();
+        let range = ClipRange::new(1500, 3500).unwrap();
+        let clip = tools
+            .clip_range_command(&source, range, Path::new("checkpoint.mkv"))
+            .unwrap();
+        let args: Vec<_> = clip.args.iter().map(|arg| arg.to_str().unwrap()).collect();
+        assert!(args.windows(2).any(|pair| pair == ["-ss", "1.500"]));
+        assert!(args.windows(2).any(|pair| pair == ["-t", "2.000"]));
+        assert!(args.windows(2).any(|pair| pair == ["-c:v", "ffv1"]));
+        assert!(args.windows(2).any(|pair| pair == ["-c:a", "copy"]));
+        assert!(args.contains(&"-n"));
+        assert!(args.contains(&"source media.mp4"));
+        assert!(tools
+            .checkpoint_command(source.path(), source.path())
+            .is_err());
+        let checkpoint = tools
+            .checkpoint_command(source.path(), Path::new("checkpoint.mkv"))
+            .unwrap();
+        assert!(!checkpoint.args.contains(&OsString::from("-ss")));
+        assert_eq!(
+            tools
+                .preview_command(
+                    &source,
+                    PreviewSample::new(range).unwrap(),
+                    Path::new("checkpoint.mkv")
+                )
+                .unwrap(),
+            clip
+        );
+    }
+
+    #[test]
+    fn final_encode_uses_the_selected_nvenc_codec_and_audio_passthrough() {
+        for codec in [NvencCodec::Hevc, NvencCodec::Av1, NvencCodec::H264] {
+            let command = MediaTools::default()
+                .final_encode_command(Path::new("checkpoint.mkv"), Path::new("output.mp4"), codec)
+                .unwrap();
+            let args: Vec<_> = command
+                .args
+                .iter()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            assert!(args
+                .windows(2)
+                .any(|pair| pair == ["-c:v", codec.encoder()]));
+            assert!(args.windows(2).any(|pair| pair == ["-c:a", "copy"]));
+        }
+        assert_eq!(NvencCodec::default(), NvencCodec::Hevc);
+    }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "hinomo-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hinomo-core.workspace = true
+hinomo-media.workspace = true
+hinomo-runtime.workspace = true

@@ -1,0 +1,843 @@
+use crate::catalog::EngineCatalog;
+use async_trait::async_trait;
+use hinomo_core::domain::OomBackoffDelta;
+use hinomo_core::ipc::{
+    stage_completion_gate, AttemptEventFilter, CommandBody, EngineErrorCode, EventBody, IpcCommand,
+    IpcEvent, IpcHeader, ProtocolVersion, RunSpec,
+};
+use hinomo_media::{ArtifactExpectation, MediaTools};
+use std::{
+    collections::VecDeque,
+    ffi::OsString,
+    io,
+    num::NonZeroU64,
+    path::{Component, Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+use thiserror::Error;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::{ChildStdin, Command},
+    sync::{broadcast, watch},
+    time::{self, Instant},
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RecoveryError {
+    #[error("GPU memory query failed")]
+    QueryFailed,
+    #[error("GPU memory recovery timed out")]
+    Timeout,
+}
+
+#[async_trait]
+pub trait GpuMonitor: Send + Sync {
+    async fn available_vram_mb(&self) -> Result<u64, RecoveryError>;
+}
+
+pub struct NvidiaSmi {
+    pub executable: PathBuf,
+    pub gpu_index: u32,
+}
+
+impl Default for NvidiaSmi {
+    fn default() -> Self {
+        Self {
+            executable: "nvidia-smi".into(),
+            gpu_index: 0,
+        }
+    }
+}
+
+#[async_trait]
+impl GpuMonitor for NvidiaSmi {
+    async fn available_vram_mb(&self) -> Result<u64, RecoveryError> {
+        let output = Command::new(&self.executable)
+            .arg(format!("--id={}", self.gpu_index))
+            .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|_| RecoveryError::QueryFailed)?;
+        if !output.status.success() {
+            return Err(RecoveryError::QueryFailed);
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .map_err(|_| RecoveryError::QueryFailed)
+    }
+}
+
+pub async fn wait_for_vram(
+    monitor: &dyn GpuMonitor,
+    required_mb: u64,
+    limit: Duration,
+    interval: Duration,
+) -> Result<u64, RecoveryError> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let available = time::timeout_at(deadline, monitor.available_vram_mb())
+            .await
+            .map_err(|_| RecoveryError::Timeout)??;
+        if available >= required_mb {
+            return Ok(available);
+        }
+        if Instant::now() >= deadline {
+            return Err(RecoveryError::Timeout);
+        }
+        time::sleep_until((Instant::now() + interval).min(deadline)).await;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineCommand {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub enum ArtifactValidation {
+    #[default]
+    NonEmptyFile,
+    Media(ArtifactExpectation),
+}
+
+#[derive(Debug, Clone)]
+pub struct AttemptRequest {
+    pub command: EngineCommand,
+    pub job_id: String,
+    pub stage_id: String,
+    pub spec: RunSpec,
+    pub work_root: PathBuf,
+    pub required_vram_mb: u64,
+    pub validation: ArtifactValidation,
+}
+
+#[derive(Debug, Clone)]
+pub struct SupervisorConfig {
+    pub cancel_grace: Duration,
+    pub io_timeout: Duration,
+    pub recovery_timeout: Duration,
+    pub recovery_interval: Duration,
+    pub attempt_timeout: Option<Duration>,
+    pub stderr_capacity: usize,
+}
+
+impl Default for SupervisorConfig {
+    fn default() -> Self {
+        Self {
+            cancel_grace: Duration::from_secs(2),
+            io_timeout: Duration::from_secs(5),
+            recovery_timeout: Duration::from_secs(10),
+            recovery_interval: Duration::from_millis(100),
+            attempt_timeout: None,
+            stderr_capacity: 64 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedArtifact {
+    path: PathBuf,
+}
+
+impl ValidatedArtifact {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub(crate) fn from_existing(root: &Path, path: &Path) -> io::Result<Self> {
+        let root = root.canonicalize()?;
+        let metadata = std::fs::symlink_metadata(path)?;
+        let path = path.canonicalize()?;
+        if is_link(&metadata)
+            || !path.starts_with(&root)
+            || !metadata.is_file()
+            || metadata.len() == 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid artifact",
+            ));
+        }
+        Ok(Self { path })
+    }
+
+    pub(crate) async fn verify_media(
+        &self,
+        validation: &ArtifactValidation,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        if let ArtifactValidation::Media(expectation) = validation {
+            let probe = MediaTools::default().probe_command(&self.path);
+            let output = time::timeout(
+                timeout,
+                Command::new(probe.program)
+                    .args(probe.args)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "artifact probe timed out"))??;
+            if !output.status.success() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "artifact probe failed",
+                ));
+            }
+            let info = hinomo_media::parse_ffprobe(&output.stdout).map_err(io::Error::other)?;
+            expectation.validate(&info).map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttemptDisposition {
+    Completed(ValidatedArtifact),
+    Failed {
+        code: EngineErrorCode,
+        message: String,
+    },
+    Cancelled,
+}
+
+#[derive(Debug)]
+pub struct AttemptReport {
+    pub attempt_id: String,
+    pub disposition: AttemptDisposition,
+    pub events: Vec<IpcEvent>,
+    pub stale_events: usize,
+    pub stderr_tail: Vec<u8>,
+    pub stderr_bytes: u64,
+    pub tree_terminated: bool,
+    pub available_before_mb: Option<u64>,
+    pub oom_backoff: Option<OomBackoffDelta>,
+    pub started_at: std::time::Instant,
+    pub finished_at: std::time::Instant,
+}
+
+#[derive(Debug, Error)]
+pub enum SupervisorError {
+    #[error("invalid attempt configuration")]
+    InvalidRequest,
+    #[error("Engine process I/O failed")]
+    Io(#[from] io::Error),
+    #[error("GPU unavailable before Stage: {0}")]
+    Gpu(#[from] RecoveryError),
+    #[error("Engine process tree could not be confirmed terminated")]
+    TreeTermination,
+}
+
+#[derive(Clone)]
+pub struct Supervisor {
+    monitor: Arc<dyn GpuMonitor>,
+    config: SupervisorConfig,
+}
+
+impl Supervisor {
+    pub fn new(monitor: Arc<dyn GpuMonitor>, config: SupervisorConfig) -> Self {
+        Self { monitor, config }
+    }
+
+    pub async fn check_available(&self, required_mb: u64) -> Result<Option<u64>, RecoveryError> {
+        wait_for_vram(
+            self.monitor.as_ref(),
+            required_mb.max(1),
+            self.config.recovery_timeout,
+            self.config.recovery_interval,
+        )
+        .await
+        .map(Some)
+    }
+
+    pub async fn execute(
+        &self,
+        request: AttemptRequest,
+        cancel: CancellationToken,
+    ) -> Result<AttemptReport, SupervisorError> {
+        self.execute_with_events(request, cancel, None).await
+    }
+
+    pub async fn execute_with_events(
+        &self,
+        mut request: AttemptRequest,
+        cancel: CancellationToken,
+        observer: Option<broadcast::Sender<IpcEvent>>,
+    ) -> Result<AttemptReport, SupervisorError> {
+        if request.job_id.is_empty()
+            || request.stage_id.is_empty()
+            || !matches!(
+                request
+                    .spec
+                    .output_path
+                    .components()
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                [Component::Normal(_)]
+            )
+        {
+            return Err(SupervisorError::InvalidRequest);
+        }
+        request.required_vram_mb = EngineCatalog::builtin()
+            .and_then(|catalog| {
+                catalog.gpu_requirement(&request.spec.engine_id, None, request.required_vram_mb)
+            })
+            .map_err(|_| SupervisorError::InvalidRequest)?;
+        let attempt_id = Uuid::new_v4().to_string();
+        let available_before_mb = tokio::select! {
+            result = self.check_available(request.required_vram_mb) => result?,
+            _ = cancel.cancelled() => return Ok(cancelled_before_spawn(attempt_id)),
+        };
+        if cancel.is_cancelled() {
+            return Ok(cancelled_before_spawn(attempt_id));
+        }
+        let root = request.work_root.canonicalize()?;
+        let work = root.join(&attempt_id);
+        std::fs::create_dir(&work)?;
+        request.spec.source_media =
+            hinomo_core::domain::SourceMedia::new(request.spec.source_media.path().canonicalize()?)
+                .map_err(|_| SupervisorError::InvalidRequest)?;
+        request.spec.output_path = work.join(&request.spec.output_path);
+        let private = request.spec.private_mode.0;
+        let expected_path = request.spec.output_path.clone();
+        let header = IpcHeader {
+            protocol_version: ProtocolVersion::V1,
+            job_id: request.job_id,
+            stage_id: request.stage_id,
+            attempt_id: attempt_id.clone(),
+            sequence: NonZeroU64::MIN,
+        };
+        let mut command = Command::new(&request.command.program);
+        command
+            .args(&request.command.args)
+            .current_dir(&work)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        let started_at = std::time::Instant::now();
+        let mut child = command.spawn()?;
+        let pid = child.id().ok_or(SupervisorError::TreeTermination)?;
+        let tree = match ProcessTree::new(pid) {
+            Ok(tree) => tree,
+            Err(_) => {
+                let _ = child.kill().await;
+                return Err(SupervisorError::TreeTermination);
+            }
+        };
+        let (invalid_tx, mut invalid_rx) = watch::channel(false);
+        let stdout = child.stdout.take().ok_or(SupervisorError::InvalidRequest)?;
+        let stderr = child.stderr.take().ok_or(SupervisorError::InvalidRequest)?;
+        let mut stdin = child.stdin.take().ok_or(SupervisorError::InvalidRequest)?;
+        let event_header = header.clone();
+        let mut event_task = tokio::spawn(read_events(
+            stdout,
+            event_header,
+            private,
+            invalid_tx,
+            observer,
+        ));
+        let mut stderr_task = tokio::spawn(drain_stderr(
+            stderr,
+            if private {
+                0
+            } else {
+                self.config.stderr_capacity
+            },
+        ));
+        let run = IpcCommand {
+            header: header.clone(),
+            body: CommandBody::Run { spec: request.spec },
+        };
+        let sent = time::timeout(self.config.io_timeout, send_command(&mut stdin, &run))
+            .await
+            .is_ok_and(|result| result.is_ok());
+        let mut cancelled = false;
+        let mut forced = !sent;
+        let deadline = async {
+            if let Some(duration) = self.config.attempt_timeout {
+                time::sleep(duration).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let invalid = async {
+            if invalid_rx.wait_for(|invalid| *invalid).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        let status = if sent {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    cancelled = true;
+                    let mut cancel_header = header;
+                    cancel_header.sequence = NonZeroU64::new(2).unwrap();
+                    let message = IpcCommand { header: cancel_header, body: CommandBody::Cancel };
+                    let _ = time::timeout(self.config.io_timeout, send_command(&mut stdin, &message)).await;
+                    time::timeout(self.config.cancel_grace, child.wait()).await.ok().and_then(Result::ok)
+                }
+                result = child.wait() => result.ok(),
+                _ = invalid => { forced = true; None },
+                _ = deadline => { forced = true; None },
+            }
+        } else {
+            None
+        };
+        drop(stdin);
+        let status = match status {
+            Some(status) => status,
+            None => {
+                tree.force(pid, self.config.io_timeout).await;
+                wait_child(child.wait(), self.config.io_timeout).await?
+            }
+        };
+        if tree
+            .active()
+            .map_err(|_| SupervisorError::TreeTermination)?
+        {
+            tree.terminate_remaining();
+        }
+        let tree_deadline = Instant::now() + self.config.io_timeout;
+        while tree
+            .active()
+            .map_err(|_| SupervisorError::TreeTermination)?
+        {
+            if Instant::now() >= tree_deadline {
+                return Err(SupervisorError::TreeTermination);
+            }
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        tree.disarm();
+        let finished_at = std::time::Instant::now();
+        let events = match time::timeout(self.config.io_timeout, &mut event_task).await {
+            Ok(Ok(summary)) => summary,
+            _ => {
+                event_task.abort();
+                EventSummary {
+                    malformed: true,
+                    ..Default::default()
+                }
+            }
+        };
+        let (stderr_tail, stderr_bytes) =
+            match time::timeout(self.config.io_timeout, &mut stderr_task).await {
+                Ok(Ok(summary)) => summary,
+                _ => {
+                    stderr_task.abort();
+                    (Vec::new(), 0)
+                }
+            };
+        let candidate = events
+            .result
+            .as_deref()
+            .and_then(|path| validate_result(&work, &expected_path, path).ok());
+        let result = match candidate {
+            Some(artifact)
+                if artifact
+                    .verify_media(&request.validation, self.config.io_timeout)
+                    .await
+                    .is_ok() =>
+            {
+                Some(artifact)
+            }
+            _ => None,
+        };
+        let disposition = if cancelled || cancel.is_cancelled() {
+            AttemptDisposition::Cancelled
+        } else if forced || events.malformed {
+            failed("invalid or interrupted IPC stream")
+        } else if let Some((code, message)) = events.error {
+            AttemptDisposition::Failed { code, message }
+        } else if stage_completion_gate(events.result.is_some(), status.success(), result.is_some())
+        {
+            AttemptDisposition::Completed(result.unwrap())
+        } else {
+            failed("Stage completion gate rejected the attempt")
+        };
+        Ok(AttemptReport {
+            attempt_id,
+            disposition,
+            events: events.recent.into(),
+            stale_events: events.stale,
+            stderr_tail,
+            stderr_bytes,
+            tree_terminated: true,
+            available_before_mb,
+            oom_backoff: None,
+            started_at,
+            finished_at,
+        })
+    }
+}
+
+fn cancelled_before_spawn(attempt_id: String) -> AttemptReport {
+    let now = std::time::Instant::now();
+    AttemptReport {
+        attempt_id,
+        disposition: AttemptDisposition::Cancelled,
+        events: Vec::new(),
+        stale_events: 0,
+        stderr_tail: Vec::new(),
+        stderr_bytes: 0,
+        tree_terminated: true,
+        available_before_mb: None,
+        oom_backoff: None,
+        started_at: now,
+        finished_at: now,
+    }
+}
+fn failed(message: &str) -> AttemptDisposition {
+    AttemptDisposition::Failed {
+        code: EngineErrorCode::EngineCrash,
+        message: message.into(),
+    }
+}
+
+async fn send_command(stdin: &mut ChildStdin, command: &IpcCommand) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(command).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    stdin.write_all(&bytes).await?;
+    stdin.flush().await
+}
+
+pub(crate) async fn wait_child(
+    wait: impl std::future::Future<Output = io::Result<std::process::ExitStatus>>,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus, SupervisorError> {
+    time::timeout(timeout, wait)
+        .await
+        .map_err(|_| SupervisorError::TreeTermination)?
+        .map_err(|_| SupervisorError::TreeTermination)
+}
+
+fn validate_result(
+    work: &Path,
+    expected: &Path,
+    announced: &Path,
+) -> io::Result<ValidatedArtifact> {
+    let announced = if announced.is_absolute() {
+        announced.to_path_buf()
+    } else {
+        work.join(announced)
+    };
+    if is_link(&std::fs::symlink_metadata(work)?)
+        || work.canonicalize()? != work
+        || is_link(&std::fs::symlink_metadata(expected)?)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "linked artifact path",
+        ));
+    }
+    if announced.canonicalize()? != expected.canonicalize()? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "artifact path mismatch",
+        ));
+    }
+    ValidatedArtifact::from_existing(work, &announced)
+}
+
+pub(crate) fn is_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+#[derive(Default)]
+struct EventSummary {
+    result: Option<PathBuf>,
+    error: Option<(EngineErrorCode, String)>,
+    cancelled: bool,
+    malformed: bool,
+    stale: usize,
+    recent: VecDeque<IpcEvent>,
+}
+
+async fn read_events(
+    mut stdout: impl AsyncRead + Unpin,
+    header: IpcHeader,
+    private: bool,
+    invalid: watch::Sender<bool>,
+    observer: Option<broadcast::Sender<IpcEvent>>,
+) -> EventSummary {
+    let mut summary = EventSummary::default();
+    let mut filter = AttemptEventFilter::new(header);
+    let mut line = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let count = match stdout.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(_) => {
+                summary.malformed = true;
+                break;
+            }
+        };
+        for &byte in &buffer[..count] {
+            if summary.malformed {
+                continue;
+            }
+            if byte == b'\n' {
+                match serde_json::from_slice::<IpcEvent>(&line) {
+                    Ok(mut event) if filter.accept(&event) => {
+                        if summary.result.is_some() || summary.error.is_some() || summary.cancelled
+                        {
+                            summary.malformed = true;
+                        } else {
+                            match &mut event.body {
+                                EventBody::Result { artifact_path } => {
+                                    summary.result = Some(artifact_path.clone());
+                                    if private {
+                                        *artifact_path = "[private]".into();
+                                    }
+                                }
+                                EventBody::Error { code, message } => {
+                                    if private {
+                                        *message = "[private]".into();
+                                    }
+                                    summary.error = Some((*code, message.clone()));
+                                }
+                                EventBody::Cancelled => summary.cancelled = true,
+                                EventBody::Warning { message } if private => {
+                                    *message = "[private]".into()
+                                }
+                                EventBody::Progress { report } if private => {
+                                    *report = hinomo_core::ipc::ProgressReport::new(
+                                        report.completed(),
+                                        report.total(),
+                                        None,
+                                    )
+                                    .unwrap();
+                                }
+                                _ => {}
+                            }
+                            if summary.recent.len() == 256 {
+                                summary.recent.pop_front();
+                            }
+                            if let Some(observer) = &observer {
+                                let _ = observer.send(event.clone());
+                            }
+                            summary.recent.push_back(event);
+                        }
+                    }
+                    Ok(_) => summary.stale += 1,
+                    Err(_) => summary.malformed = true,
+                }
+                line.clear();
+            } else if line.len() >= 1024 * 1024 {
+                summary.malformed = true;
+            } else {
+                line.push(byte);
+            }
+            if summary.malformed {
+                let _ = invalid.send(true);
+            }
+        }
+    }
+    summary.malformed |= !line.is_empty();
+    if summary.malformed {
+        let _ = invalid.send(true);
+    }
+    summary
+}
+
+async fn drain_stderr(mut stderr: impl AsyncRead + Unpin, capacity: usize) -> (Vec<u8>, u64) {
+    let mut tail = VecDeque::with_capacity(capacity);
+    let mut total = 0u64;
+    let mut buffer = [0u8; 8192];
+    while let Ok(count) = stderr.read(&mut buffer).await {
+        if count == 0 {
+            break;
+        }
+        total = total.saturating_add(count as u64);
+        if capacity == 0 {
+            continue;
+        }
+        let chunk = &buffer[count.saturating_sub(capacity)..count];
+        let remove = (tail.len() + chunk.len()).saturating_sub(capacity);
+        tail.drain(..remove);
+        tail.extend(chunk);
+    }
+    (tail.into(), total)
+}
+
+#[cfg(windows)]
+struct ProcessTree(usize);
+
+#[cfg(windows)]
+impl ProcessTree {
+    fn new(pid: u32) -> io::Result<Self> {
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::{
+                JobObjects::*,
+                Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE},
+            },
+        };
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let tree = Self(job as usize);
+            let mut settings: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            settings.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &settings as *const _ as _,
+                std::mem::size_of_val(&settings) as u32,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if process.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let assigned = AssignProcessToJobObject(job, process);
+            let error = io::Error::last_os_error();
+            CloseHandle(process);
+            if assigned == 0 {
+                return Err(error);
+            }
+            Ok(tree)
+        }
+    }
+
+    fn active(&self) -> io::Result<bool> {
+        use windows_sys::Win32::System::JobObjects::*;
+        unsafe {
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+            if QueryInformationJobObject(
+                self.0 as _,
+                JobObjectBasicAccountingInformation,
+                &mut info as *mut _ as _,
+                std::mem::size_of_val(&info) as u32,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(info.ActiveProcesses > 0)
+        }
+    }
+
+    async fn force(&self, pid: u32, timeout: Duration) {
+        let _ = time::timeout(
+            timeout,
+            Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        self.terminate_remaining();
+    }
+
+    fn terminate_remaining(&self) {
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0 as _, 1);
+        }
+    }
+    fn disarm(&self) {}
+}
+
+#[cfg(windows)]
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0 as _);
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ProcessTree {
+    pid: u32,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(unix)]
+impl ProcessTree {
+    fn new(pid: u32) -> io::Result<Self> {
+        Ok(Self {
+            pid,
+            armed: std::sync::atomic::AtomicBool::new(true),
+        })
+    }
+    fn active(&self) -> io::Result<bool> {
+        if unsafe { libc::kill(-(self.pid as i32), 0) } == 0 {
+            #[cfg(target_os = "linux")]
+            {
+                // A terminated orphan may remain a zombie until its new parent reaps it.
+                for entry in std::fs::read_dir("/proc")? {
+                    let entry = entry?;
+                    if entry.file_name().to_string_lossy().parse::<u32>().is_err() {
+                        continue;
+                    }
+                    let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                        continue;
+                    };
+                    let Some((_, fields)) = stat.rsplit_once(") ") else {
+                        continue;
+                    };
+                    let fields: Vec<_> = fields.split_whitespace().take(3).collect();
+                    if fields.len() == 3
+                        && !matches!(fields[0], "Z" | "X")
+                        && fields[2].parse::<u32>().ok() == Some(self.pid)
+                    {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+            #[cfg(not(target_os = "linux"))]
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    }
+    async fn force(&self, _pid: u32, _timeout: Duration) {
+        self.terminate_remaining();
+    }
+    fn terminate_remaining(&self) {
+        unsafe {
+            libc::kill(-(self.pid as i32), libc::SIGKILL);
+        }
+    }
+    fn disarm(&self) {
+        self.armed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        if self.armed.load(std::sync::atomic::Ordering::Relaxed) && self.active().unwrap_or(true) {
+            unsafe {
+                libc::kill(-(self.pid as i32), libc::SIGKILL);
+            }
+        }
+    }
+}

@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hinomo Studio IPC v1 NDJSON message",
+  "type": "object",
+  "required": ["protocol_version", "job_id", "stage_id", "attempt_id", "sequence", "type"],
+  "properties": {
+    "protocol_version": { "const": "1" },
+    "job_id": { "$ref": "#/$defs/id" },
+    "stage_id": { "$ref": "#/$defs/id" },
+    "attempt_id": { "$ref": "#/$defs/id" },
+    "sequence": { "type": "integer", "minimum": 1, "maximum": 18446744073709551615 },
+    "type": { "enum": ["run", "cancel", "ready", "progress", "heartbeat", "warning", "result", "error", "cancelled"] }
+  },
+  "oneOf": [
+    {
+      "properties": { "type": { "const": "run" }, "spec": { "$ref": "#/$defs/runSpec" } },
+      "required": ["spec"]
+    },
+    { "properties": { "type": { "const": "cancel" } } },
+    { "properties": { "type": { "const": "ready" } } },
+    {
+      "properties": { "type": { "const": "progress" }, "report": { "$ref": "#/$defs/progressReport" } },
+      "required": ["report"]
+    },
+    { "properties": { "type": { "const": "heartbeat" } } },
+    {
+      "properties": { "type": { "const": "warning" }, "message": { "type": "string" } },
+      "required": ["message"]
+    },
+    {
+      "properties": { "type": { "const": "result" }, "artifact_path": { "$ref": "#/$defs/path" } },
+      "required": ["artifact_path"]
+    },
+    {
+      "properties": {
+        "type": { "const": "error" },
+        "code": { "enum": ["OOM", "INVALID_INPUT", "MODEL_MISSING", "UNSUPPORTED", "ENGINE_CRASH"] },
+        "message": { "type": "string" }
+      },
+      "required": ["code", "message"]
+    },
+    { "properties": { "type": { "const": "cancelled" } } }
+  ],
+  "unevaluatedProperties": false,
+  "$defs": {
+    "id": { "type": "string", "minLength": 1 },
+    "path": { "type": "string", "minLength": 1 },
+    "clipRange": {
+      "type": "object",
+      "properties": {
+        "start_ms": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+        "end_ms": { "type": "integer", "minimum": 1, "maximum": 18446744073709551615 }
+      },
+      "required": ["start_ms", "end_ms"],
+      "additionalProperties": false
+    },
+    "runSpec": {
+      "type": "object",
+      "properties": {
+        "engine_id": { "$ref": "#/$defs/id" },
+        "attempt": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "source_media": { "$ref": "#/$defs/path" },
+        "output_path": { "$ref": "#/$defs/path" },
+        "clip_range": { "anyOf": [{ "$ref": "#/$defs/clipRange" }, { "type": "null" }] },
+        "private_mode": { "type": "boolean" },
+        "params": { "type": "object" }
+      },
+      "required": ["engine_id", "attempt", "source_media", "output_path", "private_mode", "params"],
+      "additionalProperties": false
+    },
+    "progressReport": {
+      "type": "object",
+      "properties": {
+        "completed": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+        "total": { "type": "integer", "minimum": 1, "maximum": 18446744073709551615 },
+        "message": { "type": ["string", "null"] }
+      },
+      "required": ["completed", "total"],
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,156 @@
+# Initial provisioning limits are conservative configuration values; only the M0 report records measured performance.
+[[engines]]
+id = "watermark-lama"
+stage = "watermark_removal"
+display_name = "LaMa"
+license = "Apache-2.0"
+non_commercial = false
+byob = false
+resource_kind = "gpu"
+min_vram_mb = 4096
+pytorch_index = "https://download.pytorch.org/whl/cu128"
+default_params = { }
+
+[[engines]]
+id = "watermark-propainterx"
+stage = "watermark_removal"
+display_name = "ProPainterX"
+license = "S-Lab License 1.0"
+non_commercial = true
+byob = false
+resource_kind = "gpu"
+min_vram_mb = 8192
+pytorch_index = "https://download.pytorch.org/whl/cu128"
+default_params = { }
+
+[[engines]]
+id = "watermark-diffueraser"
+stage = "watermark_removal"
+display_name = "DiffuEraser"
+license = "Apache-2.0"
+non_commercial = false
+byob = false
+resource_kind = "gpu"
+min_vram_mb = 12288
+pytorch_index = "https://download.pytorch.org/whl/cu128"
+default_params = { }
+
+[[engines]]
+id = "mosaic-kukkiri-kiyo-v4"
+stage = "mosaic_restoration"
+display_name = "kukkiri kiyo-v4"
+license = "GPL-3.0-only AND Apache-2.0"
+non_commercial = false
+byob = false
+resource_kind = "gpu"
+min_vram_mb = 6000
+pytorch_index = "https://download.pytorch.org/whl/cu130"
+default_params = { model = "kiyo-v4", sensitivity = "high" }
+
+[[engines]]
+id = "mosaic-kukkiri-kiyo-ltx-v12"
+stage = "mosaic_restoration"
+display_name = "kukkiri kiyo-ltx-v1.2 (LTX-2.5)"
+license = "GPL-3.0-only AND Apache-2.0; weights: LTX-2.x Community License"
+non_commercial = false
+byob = false
+resource_kind = "gpu"
+min_vram_mb = 7680
+pytorch_index = "https://download.pytorch.org/whl/cu132"
+default_params = { model = "kiyo-ltx-v1.2", weights_download_gb = 17, staged_passes = 3, staged_mode = "auto", recommended_ram_gb = 32, min_free_vram_mb = 7680 }
+
+[[engines]]
+id = "mosaic-lada-basicvsrpp"
+stage = "mosaic_restoration"
+display_name = "lada BasicVSR++"
+license = "AGPL-3.0"
+non_commercial = false
+byob = false
+resource_kind = "gpu"
+min_vram_mb = 6144
+pytorch_index = "https://download.pytorch.org/whl/cu128"
+default_params = { }
+
+[[engines]]
+id = "upscale-tspan"
+stage = "upscaling"
+display_name = "TSPAN"
+license = "MIT"
+non_commercial = false
+byob = false
+resource_kind = "gpu"
+min_vram_mb = 4096
+pytorch_index = "https://download.pytorch.org/whl/cu128"
+default_params = { }
+
+[[engines]]
+id = "upscale-flashvsr-plus"
+stage = "upscaling"
+display_name = "FlashVSR+"
+license = "Apache-2.0"
+non_commercial = false
+byob = false
+resource_kind = "gpu"
+min_vram_mb = 8192
+pytorch_index = "https://download.pytorch.org/whl/cu128"
+default_params = { attention = "sdpa" }
+
+[[engines]]
+id = "upscale-seedvr2-3b"
+stage = "upscaling"
+display_name = "SeedVR2 3B FP8"
+license = "Apache-2.0"
+non_commercial = false
+byob = false
+resource_kind = "gpu"
+min_vram_mb = 8192
+pytorch_index = "https://download.pytorch.org/whl/cu128"
+default_params = { hardware_tier_gb = 16, precision = "fp8", vae_encode_tile_size = 512, vae_decode_tile_size = 512, vae_overlap = 64, batch_size = 5, blocks_to_swap = 0, batch_constraint = "4n+1", attention = "sdpa" }
+
+[[engines]]
+id = "upscale-seedvr2-7b"
+stage = "upscaling"
+display_name = "SeedVR2 7B"
+license = "Apache-2.0"
+non_commercial = false
+byob = false
+resource_kind = "gpu"
+min_vram_mb = 16384
+pytorch_index = "https://download.pytorch.org/whl/cu128"
+default_params = { precision = "fp8", batch_constraint = "4n+1", attention = "sdpa" }
+
+[[engines]]
+id = "upscale-rtx-byob"
+stage = "upscaling"
+display_name = "NVIDIA RTX Video SDK (BYOB)"
+license = "NVIDIA proprietary SDK license"
+non_commercial = false
+byob = true
+resource_kind = "gpu"
+min_vram_mb = 4096
+pytorch_index = ""
+default_params = { platform = "windows" }
+
+[[engines]]
+id = "stt-kotoba-whisper"
+stage = "speech_recognition"
+display_name = "Kotoba-Whisper (faster-whisper)"
+license = "MIT (faster-whisper); model terms apply"
+non_commercial = false
+byob = false
+resource_kind = "gpu"
+min_vram_mb = 4096
+pytorch_index = ""
+default_params = { device = "cuda", compute_type = "float16" }
+
+[[engines]]
+id = "stt-whisperx"
+stage = "speech_recognition"
+display_name = "WhisperX"
+license = "BSD-2-Clause; model terms apply"
+non_commercial = false
+byob = false
+resource_kind = "gpu"
+min_vram_mb = 6144
+pytorch_index = "https://download.pytorch.org/whl/cu128"
+default_params = { vad_method = "silero", diarize = false }

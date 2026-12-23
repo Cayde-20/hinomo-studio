@@ -5,7 +5,7 @@
 ## 1. Repository Layout (Cargo Workspace + Isolated Engines)
 
 ```text
-C:/Projects/Hinomo/
+Hinomo/
 ├── GLOSSARY.md                     # 도메인 용어집 (구현 세목 제외)
 ├── Cargo.toml                      # Rust Workspace (총 4크레이트)
 ├── apps/
