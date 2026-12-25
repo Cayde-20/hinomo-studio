@@ -1,18 +1,18 @@
 use hinomo_core::domain::{Engine, Stage};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use thiserror::Error;
 
 pub const BUILTIN_CATALOG: &str = include_str!("../../../catalog/engines.toml");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResourceKind {
     Gpu,
     Io,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogEntry {
     pub id: String,
@@ -24,6 +24,8 @@ pub struct CatalogEntry {
     pub resource_kind: ResourceKind,
     pub min_vram_mb: u64,
     pub pytorch_index: String,
+    #[serde(default)]
+    pub entrypoint: Option<String>,
     pub default_params: BTreeMap<String, toml::Value>,
 }
 
@@ -108,6 +110,11 @@ impl EngineCatalog {
                 return Err(invalid(
                     "BYOB Engines are not provisioned through a PyTorch index",
                 ));
+            }
+            if entry.entrypoint.as_ref().is_some_and(|path| {
+                entry.byob || path != &format!("engines/{}/entrypoint.py", entry.id)
+            }) {
+                return Err(invalid("invalid Engine entrypoint"));
             }
         }
         Ok(catalog)

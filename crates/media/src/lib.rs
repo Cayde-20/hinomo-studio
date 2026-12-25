@@ -1,5 +1,5 @@
 use hinomo_core::domain::{ClipRange, PreviewSample, SourceMedia};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     fs,
@@ -26,7 +26,7 @@ pub enum MediaError {
     Io(#[from] std::io::Error),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrameRate {
     pub numerator: u32,
     pub denominator: u32,
@@ -43,7 +43,7 @@ impl FrameRate {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaInfo {
     pub width: u32,
     pub height: u32,
@@ -152,7 +152,8 @@ impl MediaCommand {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NvencCodec {
     #[default]
     Hevc,
@@ -174,6 +175,12 @@ impl NvencCodec {
             Self::Hevc => "hevc",
             Self::Av1 => "av1",
             Self::H264 => "h264",
+        }
+    }
+
+    pub fn file_extension(self) -> &'static str {
+        match self {
+            Self::Hevc | Self::Av1 | Self::H264 => "mp4",
         }
     }
 }
@@ -214,6 +221,95 @@ impl MediaTools {
         }
     }
 
+    pub fn probe(&self, path: &Path) -> Result<MediaInfo, MediaError> {
+        if path.as_os_str().is_empty() {
+            return Err(MediaError::InvalidDestination);
+        }
+        let output = self.probe_command(path).output()?;
+        parse_ffprobe(&output.stdout)
+    }
+
+    pub fn extract_frame_command(
+        &self,
+        source: &Path,
+        timestamp_ms: u64,
+        destination: &Path,
+    ) -> Result<MediaCommand, MediaError> {
+        if source == destination
+            || source.as_os_str().is_empty()
+            || destination.as_os_str().is_empty()
+        {
+            return Err(MediaError::InvalidDestination);
+        }
+        let mut args = strings(["-hide_banner", "-loglevel", "error", "-nostdin", "-n"]);
+        if timestamp_ms > 0 {
+            args.extend(strings(["-ss", &seconds(timestamp_ms)]));
+        }
+        args.push("-i".into());
+        args.push(source.as_os_str().into());
+        args.extend(strings(["-frames:v", "1", "-c:v", "png"]));
+        args.push(destination.as_os_str().into());
+        Ok(MediaCommand {
+            program: self.ffmpeg.clone(),
+            args,
+        })
+    }
+
+    pub fn extract_frame_png(
+        &self,
+        source: &Path,
+        timestamp_ms: u64,
+    ) -> Result<Vec<u8>, MediaError> {
+        const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+        if source.as_os_str().is_empty() {
+            return Err(MediaError::InvalidDestination);
+        }
+        let run = |seek_ms: u64| -> Result<Vec<u8>, MediaError> {
+            let mut args = strings(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+            if seek_ms > 0 {
+                args.extend(strings(["-ss", &seconds(seek_ms)]));
+            }
+            args.push("-i".into());
+            args.push(source.as_os_str().into());
+            args.extend(strings([
+                "-frames:v",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "png",
+                "-",
+            ]));
+            let output = MediaCommand {
+                program: self.ffmpeg.clone(),
+                args,
+            }
+            .output()?;
+            Ok(output.stdout)
+        };
+        let bytes = run(timestamp_ms)?;
+        let bytes = if bytes.is_empty() && timestamp_ms > 0 {
+            run(0)?
+        } else {
+            bytes
+        };
+        if !bytes.starts_with(PNG_SIGNATURE) {
+            return Err(MediaError::InvalidArtifact("extracted frame is not a PNG"));
+        }
+        Ok(bytes)
+    }
+
+    pub fn extract_preview_clip(
+        &self,
+        source: &SourceMedia,
+        sample: PreviewSample,
+        destination: &Path,
+    ) -> Result<MediaInfo, MediaError> {
+        self.preview_command(source, sample, destination)?
+            .output()?;
+        self.probe(destination)
+    }
+
     pub fn clip_range_command(
         &self,
         source: &SourceMedia,
@@ -247,6 +343,53 @@ impl MediaTools {
         codec: NvencCodec,
     ) -> Result<MediaCommand, MediaError> {
         self.encode_command(source, destination, None, codec.encoder())
+    }
+
+    pub fn final_encode_with_audio_command(
+        &self,
+        video_source: &Path,
+        audio_source: &Path,
+        clip_range: Option<ClipRange>,
+        destination: &Path,
+        codec: NvencCodec,
+    ) -> Result<MediaCommand, MediaError> {
+        if video_source == destination
+            || audio_source == destination
+            || video_source.as_os_str().is_empty()
+            || audio_source.as_os_str().is_empty()
+            || destination.as_os_str().is_empty()
+        {
+            return Err(MediaError::InvalidDestination);
+        }
+        let mut args = strings(["-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-i"]);
+        args.push(video_source.as_os_str().into());
+        if let Some(range) = clip_range {
+            args.extend(strings([
+                "-ss",
+                &seconds(range.start_ms()),
+                "-t",
+                &seconds(range.duration_ms()),
+            ]));
+        }
+        args.push("-i".into());
+        args.push(audio_source.as_os_str().into());
+        args.extend(strings([
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a?",
+            "-c:v",
+            codec.encoder(),
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "copy",
+        ]));
+        args.push(destination.as_os_str().into());
+        Ok(MediaCommand {
+            program: self.ffmpeg.clone(),
+            args,
+        })
     }
 
     fn encode_command(
@@ -420,5 +563,41 @@ mod tests {
             assert!(args.windows(2).any(|pair| pair == ["-c:a", "copy"]));
         }
         assert_eq!(NvencCodec::default(), NvencCodec::Hevc);
+    }
+
+    #[test]
+    fn final_encode_with_audio_and_frame_extract_commands_protect_sources() {
+        let tools = MediaTools::default();
+        let video = Path::new("processed.mkv");
+        let audio = Path::new("source.mp4");
+        let dest = Path::new("final.mp4");
+        let range = ClipRange::new(1000, 3500).unwrap();
+
+        assert!(tools
+            .final_encode_with_audio_command(video, audio, Some(range), audio, NvencCodec::Hevc)
+            .is_err());
+        assert!(tools
+            .final_encode_with_audio_command(video, audio, Some(range), video, NvencCodec::Hevc)
+            .is_err());
+
+        let cmd = tools
+            .final_encode_with_audio_command(video, audio, Some(range), dest, NvencCodec::Hevc)
+            .unwrap();
+        let args: Vec<_> = cmd.args.iter().map(|arg| arg.to_str().unwrap()).collect();
+        assert!(args.windows(2).any(|pair| pair == ["-ss", "1.000"]));
+        assert!(args.windows(2).any(|pair| pair == ["-t", "2.500"]));
+        assert!(args.windows(2).any(|pair| pair == ["-map", "0:v:0"]));
+        assert!(args.windows(2).any(|pair| pair == ["-map", "1:a?"]));
+        assert!(args.windows(2).any(|pair| pair == ["-c:v", "hevc_nvenc"]));
+        assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "yuv420p"]));
+        assert!(args.windows(2).any(|pair| pair == ["-c:a", "copy"]));
+
+        let frame = tools
+            .extract_frame_command(audio, 1250, Path::new("frame.png"))
+            .unwrap();
+        let frame_args: Vec<_> = frame.args.iter().map(|arg| arg.to_str().unwrap()).collect();
+        assert!(frame_args.windows(2).any(|pair| pair == ["-ss", "1.250"]));
+        assert!(frame_args.windows(2).any(|pair| pair == ["-frames:v", "1"]));
+        assert!(tools.extract_frame_command(audio, 0, audio).is_err());
     }
 }

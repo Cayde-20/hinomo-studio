@@ -8,6 +8,13 @@ import threading
 
 
 sys.stdout.flush()
+_command_fd = os.dup(0)
+_devnull_fd = os.open(os.devnull, os.O_RDONLY)
+try:
+    os.dup2(_devnull_fd, 0)
+finally:
+    os.close(_devnull_fd)
+
 _event_fd = os.dup(1)
 os.dup2(2, 1)
 sys.stdout = sys.stderr
@@ -20,9 +27,11 @@ if os.name == "nt":
     _set_std_handle = ctypes.WinDLL("kernel32", use_last_error=True).SetStdHandle
     _set_std_handle.argtypes = (wintypes.DWORD, wintypes.HANDLE)
     _set_std_handle.restype = wintypes.BOOL
+    if not _set_std_handle(0xFFFFFFF6, msvcrt.get_osfhandle(0)):
+        raise ctypes.WinError(ctypes.get_last_error())
     if not _set_std_handle(0xFFFFFFF5, msvcrt.get_osfhandle(1)):
         raise ctypes.WinError(ctypes.get_last_error())
-    msvcrt.setmode(0, os.O_BINARY)
+    msvcrt.setmode(_command_fd, os.O_BINARY)
 
 _event_stream = os.fdopen(_event_fd, "w", encoding="utf-8", newline="\n", buffering=1)
 _EVENT_TYPES = {"ready", "progress", "heartbeat", "warning", "result", "error", "cancelled"}
@@ -69,7 +78,7 @@ def _validate_command(command):
 
 def _stdin_lines():
     pending = bytearray()
-    while data := os.read(0, 65536):
+    while data := os.read(_command_fd, 65536):
         pending.extend(data)
         while (end := pending.find(b"\n")) >= 0:
             yield bytes(pending[:end])

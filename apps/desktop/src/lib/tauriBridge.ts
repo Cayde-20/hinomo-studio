@@ -1,0 +1,429 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import type {
+  EngineCatalogItem,
+  EngineInstallProgressEvent,
+  EngineInstallStatus,
+  FrameRate,
+  FrameResponse,
+  JobProgressEvent,
+  JobSummary,
+  PreviewSampleInput,
+  PreviewSampleResponse,
+  ProbeMediaResponse,
+  Stage,
+  SubmitJobInput,
+} from "./types";
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: unknown;
+  }
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+const FALLBACK_ENGINES: EngineCatalogItem[] = [
+  {
+    id: "watermark-lama",
+    stage: "watermark_removal",
+    display_name: "LaMa",
+    license: "Apache-2.0",
+    non_commercial: false,
+    byob: false,
+    resource_kind: "gpu",
+    min_vram_mb: 4096,
+    entrypoint: "engines/watermark-lama/entrypoint.py",
+    installable: true,
+    installed: false,
+    disk_bytes: 0,
+    venv_path: null,
+    byob_path: null,
+  },
+  {
+    id: "watermark-propainterx",
+    stage: "watermark_removal",
+    display_name: "ProPainterX",
+    license: "S-Lab License 1.0",
+    non_commercial: true,
+    byob: false,
+    resource_kind: "gpu",
+    min_vram_mb: 8192,
+    entrypoint: null,
+    installable: false,
+    installed: false,
+    disk_bytes: 0,
+    venv_path: null,
+    byob_path: null,
+  },
+  {
+    id: "watermark-diffueraser",
+    stage: "watermark_removal",
+    display_name: "DiffuEraser",
+    license: "Apache-2.0",
+    non_commercial: false,
+    byob: false,
+    resource_kind: "gpu",
+    min_vram_mb: 12288,
+    entrypoint: null,
+    installable: false,
+    installed: false,
+    disk_bytes: 0,
+    venv_path: null,
+    byob_path: null,
+  },
+  {
+    id: "mosaic-kukkiri-kiyo-v4",
+    stage: "mosaic_restoration",
+    display_name: "kukkiri kiyo-v4",
+    license: "GPL-3.0-only AND Apache-2.0",
+    non_commercial: false,
+    byob: false,
+    resource_kind: "gpu",
+    min_vram_mb: 6000,
+    entrypoint: null,
+    installable: false,
+    installed: false,
+    disk_bytes: 0,
+    venv_path: null,
+    byob_path: null,
+  },
+  {
+    id: "mosaic-kukkiri-kiyo-ltx-v12",
+    stage: "mosaic_restoration",
+    display_name: "kukkiri kiyo-ltx-v1.2 (LTX-2.5)",
+    license: "GPL-3.0-only AND Apache-2.0; weights: LTX-2.x Community License",
+    non_commercial: false,
+    byob: false,
+    resource_kind: "gpu",
+    min_vram_mb: 7680,
+    entrypoint: null,
+    installable: false,
+    installed: false,
+    disk_bytes: 0,
+    venv_path: null,
+    byob_path: null,
+  },
+  {
+    id: "mosaic-lada-basicvsrpp",
+    stage: "mosaic_restoration",
+    display_name: "lada BasicVSR++",
+    license: "AGPL-3.0",
+    non_commercial: false,
+    byob: false,
+    resource_kind: "gpu",
+    min_vram_mb: 6144,
+    entrypoint: null,
+    installable: false,
+    installed: false,
+    disk_bytes: 0,
+    venv_path: null,
+    byob_path: null,
+  },
+  {
+    id: "upscale-tspan",
+    stage: "upscaling",
+    display_name: "TSPAN",
+    license: "MIT",
+    non_commercial: false,
+    byob: false,
+    resource_kind: "gpu",
+    min_vram_mb: 4096,
+    entrypoint: null,
+    installable: false,
+    installed: false,
+    disk_bytes: 0,
+    venv_path: null,
+    byob_path: null,
+  },
+  {
+    id: "upscale-flashvsr-plus",
+    stage: "upscaling",
+    display_name: "FlashVSR+",
+    license: "Apache-2.0",
+    non_commercial: false,
+    byob: false,
+    resource_kind: "gpu",
+    min_vram_mb: 8192,
+    entrypoint: null,
+    installable: false,
+    installed: false,
+    disk_bytes: 0,
+    venv_path: null,
+    byob_path: null,
+  },
+  {
+    id: "upscale-seedvr2-3b",
+    stage: "upscaling",
+    display_name: "SeedVR2 3B FP8",
+    license: "Apache-2.0",
+    non_commercial: false,
+    byob: false,
+    resource_kind: "gpu",
+    min_vram_mb: 8192,
+    entrypoint: null,
+    installable: false,
+    installed: false,
+    disk_bytes: 0,
+    venv_path: null,
+    byob_path: null,
+  },
+  {
+    id: "upscale-seedvr2-7b",
+    stage: "upscaling",
+    display_name: "SeedVR2 7B",
+    license: "Apache-2.0",
+    non_commercial: false,
+    byob: false,
+    resource_kind: "gpu",
+    min_vram_mb: 16384,
+    entrypoint: null,
+    installable: false,
+    installed: false,
+    disk_bytes: 0,
+    venv_path: null,
+    byob_path: null,
+  },
+  {
+    id: "upscale-rtx-byob",
+    stage: "upscaling",
+    display_name: "NVIDIA RTX Video SDK (BYOB)",
+    license: "NVIDIA proprietary SDK license",
+    non_commercial: false,
+    byob: true,
+    resource_kind: "gpu",
+    min_vram_mb: 4096,
+    entrypoint: null,
+    installable: false,
+    installed: false,
+    disk_bytes: 0,
+    venv_path: null,
+    byob_path: null,
+  },
+  {
+    id: "stt-kotoba-whisper",
+    stage: "speech_recognition",
+    display_name: "Kotoba-Whisper (faster-whisper)",
+    license: "MIT (faster-whisper); model terms apply",
+    non_commercial: false,
+    byob: false,
+    resource_kind: "gpu",
+    min_vram_mb: 4096,
+    entrypoint: null,
+    installable: false,
+    installed: false,
+    disk_bytes: 0,
+    venv_path: null,
+    byob_path: null,
+  },
+  {
+    id: "stt-whisperx",
+    stage: "speech_recognition",
+    display_name: "WhisperX",
+    license: "BSD-2-Clause; model terms apply",
+    non_commercial: false,
+    byob: false,
+    resource_kind: "gpu",
+    min_vram_mb: 6144,
+    entrypoint: null,
+    installable: false,
+    installed: false,
+    disk_bytes: 0,
+    venv_path: null,
+    byob_path: null,
+  },
+];
+
+function requireTauri(action: string): never {
+  throw new Error(
+    `${action} requires the Hinomo Studio desktop runtime (Tauri). Launch via the desktop app to execute local media and Engine pipelines.`
+  );
+}
+
+export async function pickVideoFile(): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  const selected = await openDialog({
+    multiple: false,
+    directory: false,
+    filters: [
+      {
+        name: "Video",
+        extensions: ["mp4", "mkv", "mov", "webm", "avi", "ts", "m2ts"],
+      },
+    ],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function pickDirectory(title?: string): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  const selected = await openDialog({
+    multiple: false,
+    directory: true,
+    title,
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function probeMedia(path: string): Promise<ProbeMediaResponse> {
+  if (!isTauriRuntime()) {
+    requireTauri("Media probing");
+  }
+  return invoke<ProbeMediaResponse>("probe_media", { path });
+}
+
+export async function extractPreviewFrame(
+  path: string,
+  timestampMs: number
+): Promise<FrameResponse> {
+  if (!isTauriRuntime()) {
+    requireTauri("Frame extraction");
+  }
+  return invoke<FrameResponse>("extract_preview_frame", {
+    path,
+    timestampMs,
+  });
+}
+
+export async function listEngines(): Promise<EngineCatalogItem[]> {
+  if (!isTauriRuntime()) {
+    return FALLBACK_ENGINES;
+  }
+  return invoke<EngineCatalogItem[]>("list_engines");
+}
+
+export async function installEngine(
+  engineId: string,
+  acceptedLicense: boolean
+): Promise<EngineInstallStatus> {
+  if (!isTauriRuntime()) {
+    requireTauri("Engine installation");
+  }
+  return invoke<EngineInstallStatus>("install_engine", {
+    engineId,
+    acceptedLicense,
+  });
+}
+
+export async function uninstallEngine(engineId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    requireTauri("Engine removal");
+  }
+  await invoke<void>("uninstall_engine", { engineId });
+}
+
+export async function registerByobEngine(
+  engineId: string,
+  sdkPath: string,
+  acceptedLicense: boolean
+): Promise<EngineInstallStatus> {
+  if (!isTauriRuntime()) {
+    requireTauri("BYOB SDK registration");
+  }
+  return invoke<EngineInstallStatus>("register_byob_engine", {
+    engineId,
+    sdkPath,
+    acceptedLicense,
+  });
+}
+
+export async function runPreviewSample(
+  request: PreviewSampleInput
+): Promise<PreviewSampleResponse> {
+  if (!isTauriRuntime()) {
+    requireTauri("Preview Sample execution");
+  }
+  return invoke<PreviewSampleResponse>("run_preview_sample", { request });
+}
+
+export async function submitJob(request: SubmitJobInput): Promise<JobSummary> {
+  if (!isTauriRuntime()) {
+    requireTauri("Job submission");
+  }
+  return invoke<JobSummary>("submit_job", { request });
+}
+
+export async function cancelJob(jobId: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    return false;
+  }
+  return invoke<boolean>("cancel_job", { jobId });
+}
+
+export async function listJobs(): Promise<JobSummary[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<JobSummary[]>("list_jobs");
+}
+
+export async function subscribeInstallProgress(
+  handler: (event: EngineInstallProgressEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<EngineInstallProgressEvent>("engine-install-progress", (e) =>
+    handler(e.payload)
+  );
+}
+
+export async function subscribeJobProgress(
+  handler: (event: JobProgressEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<JobProgressEvent>("job-progress", (e) => handler(e.payload));
+}
+
+export function formatDurationMs(ms: number): string {
+  const safe = Math.max(0, Math.round(ms));
+  const totalSeconds = Math.floor(safe / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  const remainder = safe % 1000;
+  return `${minutes}:${String(seconds).padStart(2, "0")}.${String(
+    Math.floor(remainder / 10)
+  ).padStart(2, "0")}`;
+}
+
+export function formatFps(rate: FrameRate): string {
+  if (rate.denominator === 0) return "0 fps";
+  const value = rate.numerator / rate.denominator;
+  return `${Number.isInteger(value) ? value.toFixed(0) : value.toFixed(2)} fps`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let size = bytes;
+  let index = 0;
+  while (size >= 1024 && index < units.length - 1) {
+    size /= 1024;
+    index += 1;
+  }
+  return `${size >= 10 || index === 0 ? size.toFixed(0) : size.toFixed(1)} ${units[index]}`;
+}
+
+export function stageLabel(stage: Stage): string {
+  switch (stage) {
+    case "watermark_removal":
+      return "Watermark Removal";
+    case "mosaic_restoration":
+      return "Mosaic Restoration";
+    case "upscaling":
+      return "Upscaling";
+    case "speech_recognition":
+      return "Speech Recognition";
+    case "subtitle_translation":
+      return "Subtitle Translation";
+  }
+}

@@ -1,100 +1,1375 @@
-use crate::catalog::CatalogEntry;
-use crate::supervisor::EngineCommand;
+use crate::{
+    catalog::{CatalogEntry, EngineCatalog},
+    supervisor::{is_link, EngineCommand},
+};
+use async_trait::async_trait;
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
+    fs::{self, File},
+    io,
     path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
+use tokio::process::Command;
+use uuid::Uuid;
+
+const ENGINE_PYTHON: &str = "3.12";
+const VENV_DIR: &str = ".venv";
+const MARKER_FILE: &str = ".hinomo-installed.json";
+const STDERR_TAIL_BYTES: usize = 2048;
+const MAX_UV_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
+const UV_RELEASE_BASE: &str = "https://github.com/astral-sh/uv/releases/latest/download";
 
 #[derive(Debug, Error)]
 pub enum InstallerError {
-    #[error("Engine must use its own environment or a user-supplied SDK")]
-    InvalidEngine,
-    #[error("Engine environment or SDK was not found")]
-    Missing,
+    #[error("Engine ID is required")]
+    EmptyEngineId,
+    #[error("Engine is not registered in the catalog: {0}")]
+    UnknownEngine(String),
+    #[error("the Engine license must be accepted before installation")]
+    LicenseNotAccepted,
+    #[error("BYOB Engines are registered from a local SDK folder instead of being installed")]
+    ByobRequiresRegistration,
+    #[error("BYOB Engines have no Python environment")]
+    ByobNotPython,
+    #[error("Engine does not use a user-supplied SDK")]
+    NotByob,
+    #[error("invalid BYOB SDK folder: {0}")]
+    InvalidByobPath(&'static str),
+    #[error("Engine is already installed")]
+    AlreadyInstalled,
+    #[error("Engine is not installed")]
+    NotInstalled,
+    #[error("another install or uninstall of this Engine is in progress")]
+    Busy,
+    #[error("path is not an installer-owned directory")]
+    PathEscape,
+    #[error("Engine source is unusable: {0}")]
+    EngineSourceMissing(&'static str),
+    #[error("Engine has no entrypoint")]
+    EntrypointMissing,
+    #[error("no uv release is published for this platform")]
+    UnsupportedPlatform,
+    #[error("uv download failed: {0}")]
+    Download(String),
+    #[error("uv {step} failed (exit {code:?}): {stderr_tail}")]
+    UvFailed {
+        step: &'static str,
+        code: Option<i32>,
+        stderr_tail: String,
+    },
+    #[error("installation failed ({cause}) and rollback was incomplete")]
+    RollbackFailed { cause: String },
+    #[error("installer I/O failed: {0}")]
+    Io(#[from] io::Error),
+    #[error("installer metadata is invalid: {0}")]
+    Metadata(#[from] serde_json::Error),
 }
 
-pub struct InstallationLayout {
-    root: PathBuf,
-    uv: PathBuf,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EngineInstallStatus {
+    pub engine_id: String,
+    pub installed: bool,
+    pub venv_path: Option<PathBuf>,
+    pub disk_bytes: u64,
+    pub license: String,
+    pub non_commercial: bool,
+    pub byob: bool,
+    pub byob_path: Option<PathBuf>,
 }
 
-pub struct ProvisionCommand {
-    pub command: EngineCommand,
-    pub environment: PathBuf,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallPhase {
+    PreparingUv,
+    CreatingEnvironment,
+    InstallingPackages,
+    Finalizing,
 }
 
-impl ProvisionCommand {
-    pub async fn run(&self) -> std::io::Result<std::process::ExitStatus> {
-        tokio::process::Command::new(&self.command.program)
-            .args(&self.command.args)
-            .env("UV_PROJECT_ENVIRONMENT", &self.environment)
-            .kill_on_drop(true)
-            .status()
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InstallProgress {
+    pub phase: InstallPhase,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct InstallMarker {
+    engine_id: String,
+    version: String,
+    installed_at_unix_secs: u64,
+    python_relative: String,
+    python_absolute: PathBuf,
+    accepted_license: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ByobRegistration {
+    engine_id: String,
+    sdk_path: PathBuf,
+    registered_at_unix_secs: u64,
+    accepted_license: bool,
+}
+
+#[async_trait]
+pub trait UvProvider: Send + Sync {
+    fn find_on_path(&self) -> Option<PathBuf>;
+    async fn download(&self, destination: &Path) -> Result<(), InstallerError>;
+}
+
+pub struct GithubUvProvider {
+    client: reqwest::Client,
+}
+
+impl GithubUvProvider {
+    pub fn new() -> Result<Self, InstallerError> {
+        let client = reqwest::Client::builder()
+            .user_agent("hinomo-studio-installer")
+            .timeout(Duration::from_secs(300))
+            .build()
+            .map_err(|error| InstallerError::Download(error.to_string()))?;
+        Ok(Self { client })
+    }
+
+    async fn fetch(&self, url: &str) -> Result<Vec<u8>, InstallerError> {
+        let fail = |error: reqwest::Error| InstallerError::Download(error.to_string());
+        let response = self
+            .client
+            .get(url)
+            .send()
             .await
+            .map_err(fail)?
+            .error_for_status()
+            .map_err(fail)?;
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_UV_ARCHIVE_BYTES as u64)
+        {
+            return Err(InstallerError::Download("uv archive is too large".into()));
+        }
+        let body = response.bytes().await.map_err(fail)?;
+        if body.len() > MAX_UV_ARCHIVE_BYTES {
+            return Err(InstallerError::Download("uv archive is too large".into()));
+        }
+        Ok(body.to_vec())
     }
 }
 
-impl InstallationLayout {
-    pub fn new(root: impl Into<PathBuf>, uv: impl Into<PathBuf>) -> Self {
+#[async_trait]
+impl UvProvider for GithubUvProvider {
+    fn find_on_path(&self) -> Option<PathBuf> {
+        find_uv_on_path()
+    }
+
+    async fn download(&self, destination: &Path) -> Result<(), InstallerError> {
+        let asset = uv_asset_name(std::env::consts::OS, std::env::consts::ARCH)?;
+        let url = format!("{UV_RELEASE_BASE}/{asset}");
+        let archive = self.fetch(&url).await?;
+        let checksum = self.fetch(&format!("{url}.sha256")).await?;
+        let expected = parse_sha256(&String::from_utf8_lossy(&checksum))
+            .ok_or_else(|| InstallerError::Download("malformed uv checksum".into()))?;
+        if sha256_hex(&archive) != expected {
+            return Err(InstallerError::Download("uv checksum mismatch".into()));
+        }
+        let staging = destination
+            .parent()
+            .ok_or(InstallerError::PathEscape)?
+            .join(format!(".uv-extract-{}", Uuid::new_v4()));
+        let extracted = extract_uv(&staging, &asset, &archive, destination).await;
+        let _ = fs::remove_dir_all(&staging);
+        extracted
+    }
+}
+
+async fn extract_uv(
+    staging: &Path,
+    asset: &str,
+    archive: &[u8],
+    destination: &Path,
+) -> Result<(), InstallerError> {
+    let output_dir = staging.join("out");
+    fs::create_dir_all(&output_dir)?;
+    let archive_path = staging.join(asset);
+    fs::write(&archive_path, archive)?;
+    let tar = if cfg!(windows) {
+        // Windows ships bsdtar, the only stock extractor for .zip without PowerShell.
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+            .join("System32")
+            .join("tar.exe")
+    } else {
+        PathBuf::from("tar")
+    };
+    let output = Command::new(tar)
+        .arg("-xf")
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(&output_dir)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    if !output.status.success() {
+        return Err(InstallerError::Download(format!(
+            "archive extraction failed: {}",
+            tail_text(&output.stderr)
+        )));
+    }
+    let binary = find_file(&output_dir, uv_binary_name())?
+        .ok_or_else(|| InstallerError::Download("uv binary missing from archive".into()))?;
+    fs::copy(binary, destination)?;
+    Ok(())
+}
+
+fn find_file(root: &Path, name: &str) -> io::Result<Option<PathBuf>> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if is_link(&metadata) {
+                continue;
+            }
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else if entry.file_name() == name {
+                return Ok(Some(entry.path()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn uv_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "uv.exe"
+    } else {
+        "uv"
+    }
+}
+
+fn find_uv_on_path() -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|directory| directory.join(uv_binary_name()))
+        .find(|candidate| candidate.is_file())
+}
+
+pub(crate) fn uv_asset_name(os: &str, arch: &str) -> Result<String, InstallerError> {
+    let triple = match (os, arch) {
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        ("windows", "aarch64") => "aarch64-pc-windows-msvc",
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        _ => return Err(InstallerError::UnsupportedPlatform),
+    };
+    let extension = if os == "windows" { "zip" } else { "tar.gz" };
+    Ok(format!("uv-{triple}.{extension}"))
+}
+
+fn parse_sha256(text: &str) -> Option<String> {
+    let token = text.split_whitespace().next()?.to_ascii_lowercase();
+    (token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(token)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn tail_text(bytes: &[u8]) -> String {
+    let start = bytes.len().saturating_sub(STDERR_TAIL_BYTES);
+    String::from_utf8_lossy(&bytes[start..]).trim().to_owned()
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn venv_python(venv: &Path) -> PathBuf {
+    if cfg!(windows) {
+        venv.join("Scripts").join("python.exe")
+    } else {
+        venv.join("bin").join("python")
+    }
+}
+
+fn relative_python() -> &'static str {
+    if cfg!(windows) {
+        ".venv/Scripts/python.exe"
+    } else {
+        ".venv/bin/python"
+    }
+}
+
+fn simplified(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            if !rest.starts_with("UNC\\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+fn directory_bytes(root: &Path) -> io::Result<u64> {
+    let mut total = 0;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if is_link(&metadata) {
+                continue;
+            }
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else {
+                total += metadata.len();
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn project_version(pyproject: &Path) -> Result<String, InstallerError> {
+    let document: toml::Value = fs::read_to_string(pyproject)?
+        .parse()
+        .map_err(|_| InstallerError::EngineSourceMissing("pyproject.toml is not valid TOML"))?;
+    document
+        .get("project")
+        .and_then(|project| project.get("version"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+        .ok_or(InstallerError::EngineSourceMissing(
+            "pyproject.toml has no project.version",
+        ))
+}
+
+fn write_json_atomically<T: Serialize>(path: &Path, value: &T) -> Result<(), InstallerError> {
+    let staging = path.with_extension("json.tmp");
+    fs::write(&staging, serde_json::to_vec_pretty(value)?)?;
+    fs::rename(&staging, path).inspect_err(|_| {
+        let _ = fs::remove_file(&staging);
+    })?;
+    Ok(())
+}
+
+fn read_regular_file(path: &Path) -> Option<Vec<u8>> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if is_link(&metadata) || !metadata.is_file() {
+        return None;
+    }
+    fs::read(path).ok()
+}
+
+pub struct EngineInstaller {
+    data_root: PathBuf,
+    engines_root: PathBuf,
+    catalog: EngineCatalog,
+    uv_provider: Arc<dyn UvProvider>,
+}
+
+impl EngineInstaller {
+    pub fn new(
+        data_root: impl Into<PathBuf>,
+        engines_root: impl Into<PathBuf>,
+        catalog: EngineCatalog,
+        uv_provider: Arc<dyn UvProvider>,
+    ) -> Self {
         Self {
-            root: root.into(),
-            uv: uv.into(),
+            data_root: data_root.into(),
+            engines_root: engines_root.into(),
+            catalog,
+            uv_provider,
         }
     }
-    pub fn engine_directory(&self, engine: &CatalogEntry) -> Result<PathBuf, InstallerError> {
-        if engine.byob
-            || engine.id.is_empty()
-            || !engine
-                .id
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+
+    fn envs_root(&self) -> PathBuf {
+        self.data_root.join("envs")
+    }
+
+    fn byob_config(&self, engine_id: &str) -> PathBuf {
+        self.data_root
+            .join("byob")
+            .join(format!("{engine_id}.json"))
+    }
+
+    fn entry(&self, engine_id: &str) -> Result<&CatalogEntry, InstallerError> {
+        if engine_id.trim().is_empty() {
+            return Err(InstallerError::EmptyEngineId);
+        }
+        self.catalog
+            .get(engine_id)
+            .ok_or_else(|| InstallerError::UnknownEngine(engine_id.to_owned()))
+    }
+
+    fn verify_owned(&self, directory: &Path) -> Result<(), InstallerError> {
+        let envs = self.envs_root();
+        let envs_metadata = fs::symlink_metadata(&envs)?;
+        if is_link(&envs_metadata) || !envs_metadata.is_dir() {
+            return Err(InstallerError::PathEscape);
+        }
+        let metadata = fs::symlink_metadata(directory)?;
+        if is_link(&metadata) || !metadata.is_dir() {
+            return Err(InstallerError::PathEscape);
+        }
+        let canonical = directory.canonicalize()?;
+        if canonical.parent() != Some(envs.canonicalize()?.as_path())
+            || canonical.file_name() != directory.file_name()
         {
-            return Err(InstallerError::InvalidEngine);
+            return Err(InstallerError::PathEscape);
         }
-        Ok(self.root.join(&engine.id))
+        Ok(())
     }
-    pub fn provision_command(
-        &self,
-        engine: &CatalogEntry,
-        adapter_dir: &Path,
-    ) -> Result<ProvisionCommand, InstallerError> {
-        let directory = self.engine_directory(engine)?;
-        let lock = adapter_dir.join("uv.lock");
-        if !lock.is_file() || !adapter_dir.join("pyproject.toml").is_file() {
-            return Err(InstallerError::Missing);
+
+    fn remove_owned_directory(&self, directory: &Path) -> Result<(), InstallerError> {
+        match fs::symlink_metadata(directory) {
+            Ok(_) => {
+                self.verify_owned(directory)?;
+                fs::remove_dir_all(directory)?;
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
         }
-        let args = vec![
-            OsString::from("sync"),
-            "--frozen".into(),
-            "--project".into(),
-            adapter_dir.as_os_str().into(),
-        ];
-        Ok(ProvisionCommand {
-            command: EngineCommand {
-                program: self.uv.clone(),
-                args,
+    }
+
+    fn lock_engine(&self, engine_id: &str) -> Result<File, InstallerError> {
+        if let Ok(metadata) = fs::symlink_metadata(&self.data_root) {
+            if is_link(&metadata) || !metadata.is_dir() {
+                return Err(InstallerError::PathEscape);
+            }
+        }
+        let envs = self.envs_root();
+        match fs::symlink_metadata(&envs) {
+            Ok(metadata) => {
+                if is_link(&metadata) || !metadata.is_dir() {
+                    return Err(InstallerError::PathEscape);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(&envs)?;
+                let metadata = fs::symlink_metadata(&envs)?;
+                if is_link(&metadata) || !metadata.is_dir() {
+                    return Err(InstallerError::PathEscape);
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let lock_path = envs.join(format!(".{engine_id}.lock"));
+        if let Ok(metadata) = fs::symlink_metadata(&lock_path) {
+            if is_link(&metadata) || !metadata.is_file() {
+                return Err(InstallerError::PathEscape);
+            }
+        }
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock.try_lock_exclusive()
+            .map_err(|_| InstallerError::Busy)?;
+        Ok(lock)
+    }
+
+    fn load_marker(&self, directory: &Path, engine_id: &str) -> Option<InstallMarker> {
+        let marker: InstallMarker =
+            serde_json::from_slice(&read_regular_file(&directory.join(MARKER_FILE))?).ok()?;
+        (marker.engine_id == engine_id && marker.accepted_license).then_some(marker)
+    }
+
+    fn is_installed(&self, directory: &Path, engine_id: &str) -> bool {
+        self.load_marker(directory, engine_id).is_some()
+            && venv_python(&directory.join(VENV_DIR)).is_file()
+    }
+
+    pub async fn ensure_uv(&self) -> Result<PathBuf, InstallerError> {
+        if let Some(path) = self.uv_provider.find_on_path() {
+            return Ok(path);
+        }
+        let bin = self.data_root.join("bin");
+        let target = bin.join(uv_binary_name());
+        if target.is_file() {
+            return Ok(target);
+        }
+        fs::create_dir_all(&bin)?;
+        let staging = bin.join(format!(".uv-download-{}", Uuid::new_v4()));
+        let placed = async {
+            self.uv_provider.download(&staging).await?;
+            if !staging.is_file() {
+                return Err(InstallerError::Download(
+                    "provider produced no uv binary".into(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&staging, fs::Permissions::from_mode(0o755))?;
+            }
+            fs::rename(&staging, &target)?;
+            Ok(())
+        }
+        .await;
+        if placed.is_err() {
+            let _ = fs::remove_file(&staging);
+        }
+        placed.map(|()| target)
+    }
+
+    pub fn status(&self, engine_id: &str) -> Result<EngineInstallStatus, InstallerError> {
+        let entry = self.entry(engine_id)?;
+        let mut status = EngineInstallStatus {
+            engine_id: entry.id.clone(),
+            installed: false,
+            venv_path: None,
+            disk_bytes: 0,
+            license: entry.license.clone(),
+            non_commercial: entry.non_commercial,
+            byob: entry.byob,
+            byob_path: None,
+        };
+        if entry.byob {
+            let registration = read_regular_file(&self.byob_config(&entry.id))
+                .and_then(|bytes| serde_json::from_slice::<ByobRegistration>(&bytes).ok())
+                .filter(|registration| {
+                    registration.engine_id == entry.id && registration.accepted_license
+                });
+            if let Some(registration) = registration {
+                status.installed = registration.sdk_path.is_dir();
+                status.byob_path = Some(registration.sdk_path);
+            }
+            return Ok(status);
+        }
+        let directory = self.envs_root().join(&entry.id);
+        match fs::symlink_metadata(&directory) {
+            Ok(_) => {
+                self.verify_owned(&directory)?;
+                status.disk_bytes = directory_bytes(&directory)?;
+                if self.is_installed(&directory, &entry.id) {
+                    status.installed = true;
+                    status.venv_path = Some(directory.join(VENV_DIR));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(status)
+    }
+
+    pub fn register_byob_path(
+        &self,
+        engine_id: &str,
+        sdk_dir: &Path,
+        accepted_license: bool,
+    ) -> Result<EngineInstallStatus, InstallerError> {
+        let entry = self.entry(engine_id)?;
+        if !accepted_license {
+            return Err(InstallerError::LicenseNotAccepted);
+        }
+        if !entry.byob {
+            return Err(InstallerError::NotByob);
+        }
+        let sdk = sdk_dir
+            .canonicalize()
+            .map_err(|_| InstallerError::InvalidByobPath("folder does not exist"))?;
+        if !sdk.is_dir() {
+            return Err(InstallerError::InvalidByobPath("path is not a folder"));
+        }
+        let mut contents = fs::read_dir(&sdk)
+            .map_err(|_| InstallerError::InvalidByobPath("folder is not readable"))?;
+        if contents.next().is_none() {
+            return Err(InstallerError::InvalidByobPath("folder is empty"));
+        }
+        let config = self.byob_config(&entry.id);
+        let directory = config.parent().ok_or(InstallerError::PathEscape)?;
+        fs::create_dir_all(directory)?;
+        if is_link(&fs::symlink_metadata(directory)?) {
+            return Err(InstallerError::PathEscape);
+        }
+        write_json_atomically(
+            &config,
+            &ByobRegistration {
+                engine_id: entry.id.clone(),
+                sdk_path: simplified(sdk),
+                registered_at_unix_secs: unix_seconds(),
+                accepted_license: true,
             },
-            environment: directory.join(".venv"),
+        )?;
+        self.status(engine_id)
+    }
+
+    pub async fn install(
+        &self,
+        engine_id: &str,
+        accepted_license: bool,
+        mut on_progress: impl FnMut(InstallProgress) + Send,
+    ) -> Result<EngineInstallStatus, InstallerError> {
+        let entry = self.entry(engine_id)?;
+        if !accepted_license {
+            return Err(InstallerError::LicenseNotAccepted);
+        }
+        if entry.byob {
+            return Err(InstallerError::ByobRequiresRegistration);
+        }
+        let source = self.engines_root.join(&entry.id);
+        let pyproject = source.join("pyproject.toml");
+        if !pyproject.is_file() {
+            return Err(InstallerError::EngineSourceMissing(
+                "pyproject.toml not found",
+            ));
+        }
+        let version = project_version(&pyproject)?;
+        let _lock = self.lock_engine(&entry.id)?;
+        let envs = self.envs_root();
+        if is_link(&fs::symlink_metadata(&envs)?) {
+            return Err(InstallerError::PathEscape);
+        }
+        let directory = envs.join(&entry.id);
+        if fs::symlink_metadata(&directory).is_ok() {
+            self.verify_owned(&directory)?;
+            if self.is_installed(&directory, &entry.id) {
+                return Err(InstallerError::AlreadyInstalled);
+            }
+            self.remove_owned_directory(&directory)?;
+        }
+
+        on_progress(InstallProgress {
+            phase: InstallPhase::PreparingUv,
+            message: "locating uv".into(),
+        });
+        let uv = self.ensure_uv().await?;
+        fs::create_dir(&directory)?;
+        let provisioned = self
+            .provision(entry, &uv, &source, &directory, &version, &mut on_progress)
+            .await;
+        match provisioned {
+            Ok(()) => self.status(&entry.id),
+            Err(cause) => Err(match self.remove_owned_directory(&directory) {
+                Ok(()) => cause,
+                Err(_) => InstallerError::RollbackFailed {
+                    cause: cause.to_string(),
+                },
+            }),
+        }
+    }
+
+    async fn provision(
+        &self,
+        entry: &CatalogEntry,
+        uv: &Path,
+        source: &Path,
+        directory: &Path,
+        version: &str,
+        on_progress: &mut (impl FnMut(InstallProgress) + Send),
+    ) -> Result<(), InstallerError> {
+        let venv = directory.join(VENV_DIR);
+        let python = venv_python(&venv);
+        let cache = self.data_root.join("uv-cache");
+        let environment = [
+            ("UV_CACHE_DIR", cache.as_os_str()),
+            ("UV_PROJECT_ENVIRONMENT", venv.as_os_str()),
+        ];
+
+        on_progress(InstallProgress {
+            phase: InstallPhase::CreatingEnvironment,
+            message: format!("creating isolated Python {ENGINE_PYTHON} environment"),
+        });
+        let args: Vec<OsString> = vec![
+            "venv".into(),
+            "--python".into(),
+            ENGINE_PYTHON.into(),
+            venv.clone().into_os_string(),
+        ];
+        run_uv(uv, "venv", &args, &environment).await?;
+
+        on_progress(InstallProgress {
+            phase: InstallPhase::InstallingPackages,
+            message: "installing Engine dependencies".into(),
+        });
+        let index = (!entry.pytorch_index.is_empty()).then_some(entry.pytorch_index.as_str());
+        let (step, args) = if source.join("uv.lock").is_file() {
+            let mut args: Vec<OsString> = vec![
+                "sync".into(),
+                "--frozen".into(),
+                "--no-install-project".into(),
+                "--project".into(),
+                source.as_os_str().into(),
+                "--python".into(),
+                python.as_os_str().into(),
+            ];
+            if let Some(index) = index {
+                args.extend(["--index".into(), index.into()]);
+            }
+            ("sync", args)
+        } else {
+            let mut args: Vec<OsString> = vec![
+                "pip".into(),
+                "install".into(),
+                "--python".into(),
+                python.as_os_str().into(),
+                "-r".into(),
+                source.join("pyproject.toml").into_os_string(),
+            ];
+            if let Some(index) = index {
+                args.extend([
+                    "--extra-index-url".into(),
+                    index.into(),
+                    "--index-strategy".into(),
+                    "unsafe-best-match".into(),
+                ]);
+            }
+            ("pip install", args)
+        };
+        run_uv(uv, step, &args, &environment).await?;
+
+        on_progress(InstallProgress {
+            phase: InstallPhase::Finalizing,
+            message: "recording installation".into(),
+        });
+        if !python.is_file() {
+            return Err(InstallerError::EngineSourceMissing(
+                "environment has no Python interpreter",
+            ));
+        }
+        write_json_atomically(
+            &directory.join(MARKER_FILE),
+            &InstallMarker {
+                engine_id: entry.id.clone(),
+                version: version.to_owned(),
+                installed_at_unix_secs: unix_seconds(),
+                python_relative: relative_python().to_owned(),
+                python_absolute: python,
+                accepted_license: true,
+            },
+        )
+    }
+
+    pub fn uninstall(&self, engine_id: &str) -> Result<(), InstallerError> {
+        let entry = self.entry(engine_id)?;
+        if entry.byob {
+            let config = self.byob_config(&entry.id);
+            let directory = config.parent().ok_or(InstallerError::PathEscape)?;
+            return match fs::symlink_metadata(&config) {
+                Ok(metadata) => {
+                    if is_link(&metadata)
+                        || !metadata.is_file()
+                        || is_link(&fs::symlink_metadata(directory)?)
+                    {
+                        return Err(InstallerError::PathEscape);
+                    }
+                    Ok(fs::remove_file(&config)?)
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    Err(InstallerError::NotInstalled)
+                }
+                Err(error) => Err(error.into()),
+            };
+        }
+        let directory = self.envs_root().join(&entry.id);
+        match fs::symlink_metadata(&directory) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(InstallerError::NotInstalled)
+            }
+            Err(error) => return Err(error.into()),
+        }
+        self.verify_owned(&directory)?;
+        let _lock = self.lock_engine(&entry.id)?;
+        self.remove_owned_directory(&directory)
+    }
+
+    pub fn resolve_engine_command(&self, engine_id: &str) -> Result<EngineCommand, InstallerError> {
+        let entry = self.entry(engine_id)?;
+        if entry.byob {
+            return Err(InstallerError::ByobNotPython);
+        }
+        if entry.entrypoint.is_none() {
+            return Err(InstallerError::EntrypointMissing);
+        }
+        let directory = self.envs_root().join(&entry.id);
+        match fs::symlink_metadata(&directory) {
+            Ok(_) => self.verify_owned(&directory)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(InstallerError::NotInstalled)
+            }
+            Err(error) => return Err(error.into()),
+        }
+        if !self.is_installed(&directory, &entry.id) {
+            return Err(InstallerError::NotInstalled);
+        }
+        let entrypoint = self.engines_root.join(&entry.id).join("entrypoint.py");
+        if !entrypoint.is_file() {
+            return Err(InstallerError::EntrypointMissing);
+        }
+        Ok(EngineCommand {
+            program: venv_python(&directory.join(VENV_DIR)),
+            args: vec![entrypoint.into_os_string()],
         })
     }
-    pub fn environment(&self, engine: &CatalogEntry) -> Result<PathBuf, InstallerError> {
-        Ok(self.engine_directory(engine)?.join(".venv"))
+}
+
+async fn run_uv(
+    uv: &Path,
+    step: &'static str,
+    args: &[OsString],
+    environment: &[(&str, &OsStr)],
+) -> Result<(), InstallerError> {
+    let output = Command::new(uv)
+        .args(args)
+        .envs(environment.iter().copied())
+        .env_remove("VIRTUAL_ENV")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    if output.status.success() {
+        return Ok(());
     }
-    pub fn byob_path(
-        &self,
-        engine: &CatalogEntry,
-        user_path: &Path,
-    ) -> Result<PathBuf, InstallerError> {
-        if !engine.byob {
-            return Err(InstallerError::InvalidEngine);
+    Err(InstallerError::UvFailed {
+        step,
+        code: output.status.code(),
+        stderr_tail: tail_text(&output.stderr),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockUv {
+        on_path: Option<PathBuf>,
+        downloads: AtomicUsize,
+        fail_download: bool,
+    }
+
+    impl MockUv {
+        fn new(on_path: Option<PathBuf>) -> Arc<Self> {
+            Arc::new(Self {
+                on_path,
+                downloads: AtomicUsize::new(0),
+                fail_download: false,
+            })
         }
-        let path = user_path
-            .canonicalize()
-            .map_err(|_| InstallerError::Missing)?;
-        if !path.is_file() && !path.is_dir() {
-            return Err(InstallerError::Missing);
+    }
+
+    #[async_trait]
+    impl UvProvider for MockUv {
+        fn find_on_path(&self) -> Option<PathBuf> {
+            self.on_path.clone()
         }
-        Ok(path)
+        async fn download(&self, destination: &Path) -> Result<(), InstallerError> {
+            self.downloads.fetch_add(1, Ordering::SeqCst);
+            fs::write(destination, b"mock uv")?;
+            if self.fail_download {
+                return Err(InstallerError::Download("synthetic network failure".into()));
+            }
+            Ok(())
+        }
+    }
+
+    const FAKE_UV: &str = r#"
+import json, os, sys
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+args = sys.argv[1:]
+with (here / "calls.log").open("a", encoding="utf-8") as log:
+    log.write(json.dumps({"args": args, "cache": os.environ.get("UV_CACHE_DIR"),
+                          "project_env": os.environ.get("UV_PROJECT_ENVIRONMENT")}) + "\n")
+fail = here / "fail"
+if fail.exists() and fail.read_text().strip() == args[0]:
+    sys.stderr.write("synthetic uv failure")
+    sys.exit(3)
+exe = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+if args[0] == "venv":
+    venv = Path(args[-1])
+    (venv / exe).parent.mkdir(parents=True)
+    (venv / exe).write_bytes(b"fake-python")
+    (venv / "pyvenv.cfg").write_text("home = fake\n")
+else:
+    venv = Path(os.environ["UV_PROJECT_ENVIRONMENT"])
+    (venv / "payload.bin").write_bytes(bytes(4096))
+"#;
+
+    struct Fixture {
+        root: tempfile::TempDir,
+        installer: EngineInstaller,
+    }
+
+    impl Fixture {
+        fn data_root(&self) -> PathBuf {
+            self.root.path().join("data")
+        }
+        fn engines_root(&self) -> PathBuf {
+            self.root.path().join("engines")
+        }
+        fn fake_dir(&self) -> PathBuf {
+            self.root.path().join("fake-uv")
+        }
+        fn calls(&self) -> Vec<serde_json::Value> {
+            fs::read_to_string(self.fake_dir().join("calls.log"))
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+    }
+
+    fn fake_uv(directory: &Path) -> PathBuf {
+        fs::create_dir_all(directory).unwrap();
+        fs::write(directory.join("uv_fake.py"), FAKE_UV).unwrap();
+        let python = std::env::var("HINOMO_PYTHON").unwrap_or_else(|_| "python".into());
+        let script = directory.join("uv_fake.py");
+        if cfg!(windows) {
+            let wrapper = directory.join("uv.cmd");
+            fs::write(
+                &wrapper,
+                format!("@echo off\r\n\"{python}\" \"{}\" %*\r\n", script.display()),
+            )
+            .unwrap();
+            wrapper
+        } else {
+            let wrapper = directory.join("uv");
+            fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\nexec \"{python}\" \"{}\" \"$@\"\n",
+                    script.display()
+                ),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            wrapper
+        }
+    }
+
+    fn fixture(with_lock: bool) -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        let engines = root.path().join("engines").join("watermark-lama");
+        fs::create_dir_all(&engines).unwrap();
+        fs::write(
+            engines.join("pyproject.toml"),
+            "[project]\nname = \"fixture\"\nversion = \"1.2.3\"\n",
+        )
+        .unwrap();
+        fs::write(engines.join("entrypoint.py"), "").unwrap();
+        if with_lock {
+            fs::write(engines.join("uv.lock"), "version = 1\n").unwrap();
+        }
+        let uv = fake_uv(&root.path().join("fake-uv"));
+        let provider = MockUv::new(Some(uv));
+        let installer = EngineInstaller::new(
+            root.path().join("data"),
+            root.path().join("engines"),
+            EngineCatalog::builtin().unwrap(),
+            provider,
+        );
+        Fixture { root, installer }
+    }
+
+    fn make_directory_link(link: &Path, target: &Path) {
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_unaccepted_license_and_invalid_ids_before_any_side_effect() {
+        let fixture = fixture(true);
+        let installer = &fixture.installer;
+        assert!(matches!(
+            installer.install("watermark-lama", false, |_| {}).await,
+            Err(InstallerError::LicenseNotAccepted)
+        ));
+        for id in [
+            "",
+            "  ",
+            "mock",
+            "../watermark-lama",
+            "watermark-lama/..",
+            "WATERMARK-LAMA",
+        ] {
+            let error = installer.install(id, true, |_| {}).await.unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    InstallerError::EmptyEngineId | InstallerError::UnknownEngine(_)
+                ),
+                "{id}: {error:?}"
+            );
+            assert!(installer.uninstall(id).is_err());
+            assert!(installer.status(id).is_err());
+            assert!(installer.resolve_engine_command(id).is_err());
+        }
+        assert!(!fixture.data_root().exists());
+        assert!(fixture.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn byob_engines_register_a_sdk_folder_instead_of_installing_python() {
+        let fixture = fixture(true);
+        let installer = &fixture.installer;
+        let id = "upscale-rtx-byob";
+        assert!(matches!(
+            installer.install(id, true, |_| {}).await,
+            Err(InstallerError::ByobRequiresRegistration)
+        ));
+        assert!(matches!(
+            installer.resolve_engine_command(id),
+            Err(InstallerError::ByobNotPython)
+        ));
+        let sdk = fixture.root.path().join("sdk");
+        fs::create_dir(&sdk).unwrap();
+        let invalid = |result: Result<EngineInstallStatus, InstallerError>| {
+            assert!(
+                matches!(result, Err(InstallerError::InvalidByobPath(_))),
+                "{result:?}"
+            );
+        };
+        invalid(installer.register_byob_path(id, &fixture.root.path().join("missing"), true));
+        invalid(installer.register_byob_path(id, &sdk, true));
+        fs::write(sdk.join("README.txt"), "sdk").unwrap();
+        invalid(installer.register_byob_path(id, &sdk.join("README.txt"), true));
+        assert!(matches!(
+            installer.register_byob_path(id, &sdk, false),
+            Err(InstallerError::LicenseNotAccepted)
+        ));
+        assert!(matches!(
+            installer.register_byob_path("watermark-lama", &sdk, true),
+            Err(InstallerError::NotByob)
+        ));
+        assert!(!installer.status(id).unwrap().installed);
+
+        let status = installer.register_byob_path(id, &sdk, true).unwrap();
+        assert!(status.installed && status.byob && status.venv_path.is_none());
+        assert_eq!(
+            status.byob_path.unwrap(),
+            simplified(sdk.canonicalize().unwrap())
+        );
+        assert_eq!(status.license, "NVIDIA proprietary SDK license");
+        installer.uninstall(id).unwrap();
+        assert!(!installer.status(id).unwrap().installed);
+        assert!(sdk.join("README.txt").is_file());
+        assert!(matches!(
+            installer.uninstall(id),
+            Err(InstallerError::NotInstalled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn install_status_resolve_and_uninstall_with_mock_uv() {
+        let fixture = fixture(true);
+        let installer = &fixture.installer;
+        let id = "watermark-lama";
+        let before = installer.status(id).unwrap();
+        assert!(!before.installed && before.disk_bytes == 0 && before.venv_path.is_none());
+        assert!(matches!(
+            installer.resolve_engine_command(id),
+            Err(InstallerError::NotInstalled)
+        ));
+
+        let mut phases = Vec::new();
+        let status = installer
+            .install(id, true, |progress| phases.push(progress.phase))
+            .await
+            .unwrap();
+        assert_eq!(
+            phases,
+            [
+                InstallPhase::PreparingUv,
+                InstallPhase::CreatingEnvironment,
+                InstallPhase::InstallingPackages,
+                InstallPhase::Finalizing
+            ]
+        );
+        let directory = fixture.data_root().join("envs").join(id);
+        assert!(status.installed && !status.non_commercial && !status.byob);
+        assert_eq!(status.license, "Apache-2.0");
+        assert_eq!(
+            status.venv_path.as_deref(),
+            Some(directory.join(".venv").as_path())
+        );
+        assert!(status.disk_bytes >= 4096, "{}", status.disk_bytes);
+
+        let marker: serde_json::Value =
+            serde_json::from_slice(&fs::read(directory.join(MARKER_FILE)).unwrap()).unwrap();
+        assert_eq!(marker["engine_id"], id);
+        assert_eq!(marker["version"], "1.2.3");
+        assert_eq!(marker["accepted_license"], true);
+        assert_eq!(marker["python_relative"], relative_python());
+        assert!(marker["installed_at_unix_secs"].as_u64().unwrap() > 0);
+
+        let calls = fixture.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["args"][0], "venv");
+        assert_eq!(calls[1]["args"][0], "sync");
+        let sync_args: Vec<&str> = calls[1]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        assert!(sync_args.contains(&"--frozen"));
+        assert!(sync_args
+            .windows(2)
+            .any(|pair| pair == ["--index", "https://download.pytorch.org/whl/cu128"]));
+        for call in &calls {
+            assert_eq!(
+                Path::new(call["cache"].as_str().unwrap()),
+                fixture.data_root().join("uv-cache")
+            );
+        }
+        assert_eq!(
+            Path::new(calls[1]["project_env"].as_str().unwrap()),
+            directory.join(".venv")
+        );
+
+        let command = installer.resolve_engine_command(id).unwrap();
+        assert_eq!(command.program, venv_python(&directory.join(".venv")));
+        assert_eq!(
+            command.args,
+            [fixture
+                .engines_root()
+                .join(id)
+                .join("entrypoint.py")
+                .into_os_string()]
+        );
+        assert!(matches!(
+            installer.install(id, true, |_| {}).await,
+            Err(InstallerError::AlreadyInstalled)
+        ));
+
+        installer.uninstall(id).unwrap();
+        assert!(!directory.exists());
+        let after = installer.status(id).unwrap();
+        assert!(!after.installed && after.disk_bytes == 0);
+        assert!(matches!(
+            installer.resolve_engine_command(id),
+            Err(InstallerError::NotInstalled)
+        ));
+        assert!(matches!(
+            installer.uninstall(id),
+            Err(InstallerError::NotInstalled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn install_without_lock_file_uses_pyproject_and_pytorch_index() {
+        let fixture = fixture(false);
+        fixture
+            .installer
+            .install("watermark-lama", true, |_| {})
+            .await
+            .unwrap();
+        let calls = fixture.calls();
+        let args: Vec<&str> = calls[1]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        assert_eq!(&args[..2], ["pip", "install"]);
+        assert!(args.iter().any(|arg| arg.ends_with("pyproject.toml")));
+        assert!(args.windows(2).any(|pair| pair
+            == [
+                "--extra-index-url",
+                "https://download.pytorch.org/whl/cu128"
+            ]));
+    }
+
+    #[tokio::test]
+    async fn failed_install_rolls_back_and_a_stale_partial_directory_is_replaced() {
+        let fixture = fixture(true);
+        let installer = &fixture.installer;
+        let id = "watermark-lama";
+        let directory = fixture.data_root().join("envs").join(id);
+        fs::write(fixture.fake_dir().join("fail"), "sync").unwrap();
+        let error = installer.install(id, true, |_| {}).await.unwrap_err();
+        assert!(
+            matches!(&error, InstallerError::UvFailed { step: "sync", code: Some(3), stderr_tail } if stderr_tail.contains("synthetic")),
+            "{error:?}"
+        );
+        assert!(!directory.exists());
+        assert!(!installer.status(id).unwrap().installed);
+
+        fs::remove_file(fixture.fake_dir().join("fail")).unwrap();
+        fs::create_dir_all(directory.join(".venv")).unwrap();
+        fs::write(directory.join("stale.bin"), b"partial").unwrap();
+        installer.install(id, true, |_| {}).await.unwrap();
+        assert!(!directory.join("stale.bin").exists());
+        assert!(installer.status(id).unwrap().installed);
+    }
+
+    #[tokio::test]
+    async fn uninstall_refuses_links_and_leaves_their_targets_intact() {
+        let fixture = fixture(true);
+        let installer = &fixture.installer;
+        let id = "watermark-lama";
+        let envs = fixture.data_root().join("envs");
+        fs::create_dir_all(&envs).unwrap();
+        let outside = fixture.root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        make_directory_link(&envs.join(id), &outside);
+
+        assert!(matches!(
+            installer.uninstall(id),
+            Err(InstallerError::PathEscape)
+        ));
+        assert!(matches!(
+            installer.status(id),
+            Err(InstallerError::PathEscape)
+        ));
+        assert!(matches!(
+            installer.resolve_engine_command(id),
+            Err(InstallerError::PathEscape)
+        ));
+        assert!(matches!(
+            installer.install(id, true, |_| {}).await,
+            Err(InstallerError::PathEscape)
+        ));
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+        assert!(fixture.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn minor_1_linked_envs_root_refuses_lock_file_creation() {
+        let fixture = fixture(true);
+        let installer = &fixture.installer;
+        let data_root = fixture.data_root();
+        fs::create_dir_all(&data_root).unwrap();
+        let outside = fixture.root.path().join("outside-envs");
+        fs::create_dir(&outside).unwrap();
+        make_directory_link(&data_root.join("envs"), &outside);
+
+        assert!(matches!(
+            installer.install("watermark-lama", true, |_| {}).await,
+            Err(InstallerError::PathEscape)
+        ));
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn resolve_requires_an_entrypoint_in_catalog_and_on_disk() {
+        let fixture = fixture(true);
+        let installer = &fixture.installer;
+        assert!(matches!(
+            installer.resolve_engine_command("watermark-propainterx"),
+            Err(InstallerError::EntrypointMissing)
+        ));
+        installer
+            .install("watermark-lama", true, |_| {})
+            .await
+            .unwrap();
+        fs::remove_file(fixture.engines_root().join("watermark-lama/entrypoint.py")).unwrap();
+        assert!(matches!(
+            installer.resolve_engine_command("watermark-lama"),
+            Err(InstallerError::EntrypointMissing)
+        ));
+    }
+
+    #[tokio::test]
+    async fn ensure_uv_prefers_path_then_downloads_once_and_cleans_failed_downloads() {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = || EngineCatalog::builtin().unwrap();
+        let on_path = MockUv::new(Some(root.path().join("path-uv")));
+        let installer = EngineInstaller::new(
+            root.path().join("a"),
+            root.path(),
+            catalog(),
+            on_path.clone(),
+        );
+        assert_eq!(
+            installer.ensure_uv().await.unwrap(),
+            root.path().join("path-uv")
+        );
+        assert_eq!(on_path.downloads.load(Ordering::SeqCst), 0);
+
+        let provider = MockUv::new(None);
+        let data = root.path().join("b");
+        let installer = EngineInstaller::new(&data, root.path(), catalog(), provider.clone());
+        let expected = data.join("bin").join(uv_binary_name());
+        assert_eq!(installer.ensure_uv().await.unwrap(), expected);
+        assert_eq!(installer.ensure_uv().await.unwrap(), expected);
+        assert_eq!(provider.downloads.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read_dir(data.join("bin")).unwrap().count(), 1);
+
+        let failing = Arc::new(MockUv {
+            on_path: None,
+            downloads: AtomicUsize::new(0),
+            fail_download: true,
+        });
+        let data = root.path().join("c");
+        let installer = EngineInstaller::new(&data, root.path(), catalog(), failing);
+        assert!(matches!(
+            installer.ensure_uv().await,
+            Err(InstallerError::Download(_))
+        ));
+        assert_eq!(fs::read_dir(data.join("bin")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn uv_asset_names_cover_supported_platforms_only() {
+        assert_eq!(
+            uv_asset_name("windows", "x86_64").unwrap(),
+            "uv-x86_64-pc-windows-msvc.zip"
+        );
+        assert_eq!(
+            uv_asset_name("linux", "aarch64").unwrap(),
+            "uv-aarch64-unknown-linux-gnu.tar.gz"
+        );
+        assert_eq!(
+            uv_asset_name("macos", "aarch64").unwrap(),
+            "uv-aarch64-apple-darwin.tar.gz"
+        );
+        assert!(matches!(
+            uv_asset_name("freebsd", "x86_64"),
+            Err(InstallerError::UnsupportedPlatform)
+        ));
+    }
+
+    #[test]
+    fn checksum_parsing_and_hashing() {
+        let digest = sha256_hex(b"abc");
+        assert_eq!(
+            digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            parse_sha256(&format!("{} *uv-x.zip\n", digest.to_uppercase())),
+            Some(digest)
+        );
+        assert_eq!(parse_sha256("not-a-checksum"), None);
+        assert_eq!(parse_sha256(""), None);
     }
 }

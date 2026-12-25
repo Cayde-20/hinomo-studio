@@ -126,6 +126,10 @@ impl ProgressReport {
     pub fn total(&self) -> NonZeroU64 {
         self.total
     }
+
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

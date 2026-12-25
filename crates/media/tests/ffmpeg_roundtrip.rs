@@ -127,3 +127,88 @@ fn ffv1_checkpoint_and_nvenc_output_preserve_the_audio_packets() {
         .is_err());
     println!("FFV1 -> HEVC NVENC roundtrip verified; AAC packet SHA-256 preserved");
 }
+
+#[test]
+fn probe_frame_extraction_and_clip_range_audio_mux_work_end_to_end() {
+    if !available("ffmpeg") || !available("ffprobe") {
+        eprintln!("SKIP: ffmpeg and ffprobe are required for the hardware roundtrip");
+        return;
+    }
+    let dir = TestDirectory::new();
+    let source = dir.0.join("source.mkv");
+    let video_only = dir.0.join("processed_bgr0.mkv");
+    let final_clip = dir.0.join("final_clip.mp4");
+    let generated = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-n",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=48000",
+            "-t",
+            "3",
+            "-c:v",
+            "ffv1",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(generated.status.success());
+
+    let tools = MediaTools::default();
+    let info = tools.probe(&source).unwrap();
+    assert_eq!((info.width, info.height), (320, 240));
+    assert_eq!(info.audio_codecs, vec!["aac"]);
+
+    let png = tools.extract_frame_png(&source, 1000).unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(png.len() > 256);
+
+    let range = hinomo_core::domain::ClipRange::new(500, 2000).unwrap();
+    let processed = Command::new("ffmpeg")
+        .args([
+            "-v", "error", "-nostdin", "-n", "-ss", "0.500", "-t", "1.500", "-i",
+        ])
+        .arg(&source)
+        .args([
+            "-an", "-c:v", "ffv1", "-pix_fmt", "bgr0", "-level", "3", "-g", "1",
+        ])
+        .arg(&video_only)
+        .output()
+        .unwrap();
+    assert!(processed.status.success());
+
+    tools
+        .final_encode_with_audio_command(
+            &video_only,
+            &source,
+            Some(range),
+            &final_clip,
+            NvencCodec::Hevc,
+        )
+        .unwrap()
+        .output()
+        .unwrap();
+    let final_info = tools
+        .verify_artifact(
+            &final_clip,
+            &ArtifactExpectation {
+                dimensions: Some((320, 240)),
+                video_codec: Some("hevc".into()),
+                audio_codecs: Some(vec!["aac".into()]),
+                duration_ms: Some((1500, 250)),
+            },
+        )
+        .unwrap();
+    assert_eq!(final_info.video_codec, "hevc");
+    assert_eq!(final_info.audio_codecs, vec!["aac"]);
+}

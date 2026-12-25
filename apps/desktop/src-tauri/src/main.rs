@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 fn main() {
-    println!("Hinomo Studio — M1 desktop shell");
+    hinomo_desktop::run();
 }

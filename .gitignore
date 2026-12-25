@@ -1,5 +1,6 @@
-# Rust
+# Rust / Tauri
 /target/
+apps/desktop/src-tauri/gen/
 
 # Node.js
 node_modules/

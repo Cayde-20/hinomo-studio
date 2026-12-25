@@ -2,6 +2,7 @@ pub mod catalog;
 pub mod installer;
 pub mod keyring;
 pub mod persistence;
+pub mod pipeline;
 pub mod privacy;
 pub mod scheduler;
 pub mod supervisor;

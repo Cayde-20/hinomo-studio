@@ -1,4 +1,7 @@
-use crate::supervisor::{is_link, ValidatedArtifact};
+use crate::{
+    scheduler::{normalize_job_path, workspace_roots_overlap},
+    supervisor::{is_link, ValidatedArtifact},
+};
 use hinomo_core::{
     domain::{Job, MaskPreset, OutputArtifact, TermDictionary},
     job::JobState,
@@ -69,6 +72,17 @@ pub struct StoredCheckpoint {
     pub path: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StoredJobSummary {
+    pub id: String,
+    pub source_media: PathBuf,
+    pub output_directory: PathBuf,
+    pub state: String,
+    pub outputs: Vec<OutputArtifact>,
+    pub untranslated_count: usize,
+    pub private_mode: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RecoveryReport {
     pub interrupted_jobs: Vec<String>,
@@ -118,8 +132,26 @@ fn cleanup_workspace(
             for other in others {
                 let other = PathBuf::from(other?);
                 let other = other.canonicalize().unwrap_or(other);
-                if path.starts_with(&other) || other.starts_with(&path) {
+                if workspace_roots_overlap(&path, &other) {
                     return Err(StoreError::Invalid);
+                }
+            }
+            let mut query = tx.prepare("SELECT spec,outputs FROM jobs")?;
+            let jobs = query.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for job in jobs {
+                let (spec, outputs) = job?;
+                let job: Job = serde_json::from_str(&spec).map_err(|_| StoreError::Invalid)?;
+                let outputs: Vec<OutputArtifact> =
+                    serde_json::from_str(&outputs).map_err(|_| StoreError::Invalid)?;
+                let protected_paths = [job.source_media.path(), job.output_directory.as_path()]
+                    .into_iter()
+                    .chain(outputs.iter().map(|output| output.path.as_path()));
+                for protected in protected_paths {
+                    if workspace_roots_overlap(&path, &normalize_job_path(protected)?) {
+                        return Err(StoreError::Invalid);
+                    }
                 }
             }
             fs::remove_dir_all(&path)?;
@@ -376,6 +408,37 @@ impl SqliteStore {
             [],
             |row| row.get(0),
         )?)
+    }
+
+    pub fn list_jobs(&self) -> Result<Vec<StoredJobSummary>, StoreError> {
+        let db = self.db.lock().map_err(|_| StoreError::Invalid)?;
+        let mut query =
+            db.prepare("SELECT id,spec,state,outputs,untranslated FROM jobs ORDER BY rowid DESC")?;
+        let rows = query.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, usize>(4)?,
+            ))
+        })?;
+        let mut jobs = Vec::new();
+        for row in rows {
+            let (id, spec, state, outputs_json, untranslated_count) = row?;
+            let job: Job = serde_json::from_str(&spec)?;
+            let outputs: Vec<OutputArtifact> = serde_json::from_str(&outputs_json)?;
+            jobs.push(StoredJobSummary {
+                id,
+                source_media: job.source_media.path().to_path_buf(),
+                output_directory: job.output_directory,
+                state,
+                outputs,
+                untranslated_count,
+                private_mode: job.private_mode.0,
+            });
+        }
+        Ok(jobs)
     }
 
     pub fn save_mask_preset(&self, preset: &MaskPreset) -> Result<(), StoreError> {

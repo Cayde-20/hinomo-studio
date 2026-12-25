@@ -1,6 +1,10 @@
 use crate::{
     catalog::EngineCatalog,
     persistence::{MemoryStore, RecoveryReport, SqliteStore, StoreError},
+    pipeline::{
+        extract_preview_pairs, PipelineError, PreviewSampleRequest, PreviewSampleResult,
+        WATERMARK_LAMA_ENGINE_ID,
+    },
     privacy::PrivateWorkspaces,
     supervisor::{
         ArtifactValidation, AttemptDisposition, AttemptReport, AttemptRequest, EngineCommand,
@@ -13,16 +17,18 @@ use hinomo_core::{
         Job, OomBackoffDelta, OomBackoffPolicy, OomDecision, OomParameters, OutputArtifact,
         OutputArtifactKind, SourceMedia, Stage, SubtitleTrack, TranslationLocation,
     },
-    ipc::{EngineErrorCode, RunSpec},
+    ipc::{EngineErrorCode, EventBody, IpcEvent, RunSpec},
     job::{JobBranch, JobState, JobStateMachine},
     translation::{ResponseClassification, TranslationDecision},
 };
+use hinomo_media::{ArtifactExpectation, MediaTools, NvencCodec};
 use serde_json::{Map, Value};
 use std::{
     ffi::OsString,
     fs, io,
     num::NonZeroU32,
     path::{Component, Path, PathBuf},
+    process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -30,7 +36,8 @@ use std::{
 };
 use thiserror::Error;
 use tokio::{
-    sync::Notify,
+    process::Command,
+    sync::{broadcast, mpsc, Notify},
     task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
@@ -78,6 +85,28 @@ pub struct JobRequest {
     pub priority: i32,
 }
 
+#[derive(Debug, Clone)]
+pub struct FinalEncodeConfig {
+    pub codec: NvencCodec,
+    pub media_tools: MediaTools,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct JobProgressUpdate {
+    pub job_id: String,
+    pub stage_id: String,
+    pub phase: String,
+    pub completed: u64,
+    pub total: u64,
+    pub message: Option<String>,
+}
+
+#[derive(Default)]
+pub struct SubmitOptions {
+    pub final_encode: Option<FinalEncodeConfig>,
+    pub progress: Option<mpsc::UnboundedSender<JobProgressUpdate>>,
+}
+
 pub struct JobResult {
     pub job_id: String,
     pub state: JobState,
@@ -114,6 +143,9 @@ pub struct JobHandle {
 impl JobHandle {
     pub fn cancel(&self) {
         self.cancel.cancel();
+    }
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
     }
     pub async fn wait(self) -> Result<JobResult, SchedulerError> {
         self.worker.await.map_err(|_| SchedulerError::Worker)?
@@ -200,15 +232,122 @@ impl Scheduler {
     }
 
     pub fn submit(&self, request: JobRequest) -> JobHandle {
+        self.submit_with_options(request, SubmitOptions::default())
+    }
+
+    pub fn submit_with_options(&self, request: JobRequest, options: SubmitOptions) -> JobHandle {
         let cancel = CancellationToken::new();
         let inner = self.inner.clone();
         let token = cancel.clone();
-        let worker = tokio::spawn(async move { inner.run(request, token).await });
+        let worker = tokio::spawn(async move { inner.run(request, options, token).await });
         JobHandle { cancel, worker }
+    }
+
+    pub async fn run_preview_sample(
+        &self,
+        media_tools: &MediaTools,
+        request: PreviewSampleRequest,
+        cancel: CancellationToken,
+    ) -> Result<PreviewSampleResult, PipelineError> {
+        let ipc_params = request.params.to_ipc_params()?;
+        let source_path = self
+            .inner
+            .validate_job_path(request.source_media.path())
+            .map_err(|_| {
+                PipelineError::Supervisor(crate::supervisor::SupervisorError::InvalidRequest)
+            })?;
+        let source_media = SourceMedia::new(&source_path)?;
+        let range = request.sample.range();
+        let required_vram_mb = self
+            .inner
+            .catalog
+            .gpu_requirement(WATERMARK_LAMA_ENGINE_ID, Some(Stage::WatermarkRemoval), 0)
+            .map_err(|_| {
+                PipelineError::Supervisor(crate::supervisor::SupervisorError::InvalidRequest)
+            })?;
+
+        let mut lease =
+            self.inner
+                .gpu
+                .acquire(false, 0, &cancel)
+                .await
+                .map_err(|error| match error {
+                    SchedulerError::Cancelled => PipelineError::Cancelled,
+                    SchedulerError::GpuUnavailable => PipelineError::GpuUnavailable,
+                    _ => PipelineError::Supervisor(
+                        crate::supervisor::SupervisorError::InvalidRequest,
+                    ),
+                })?;
+
+        let mut workspace = self.inner.private.create()?;
+        let preview_id = format!("preview-{}", Uuid::new_v4());
+        let attempt = AttemptRequest {
+            command: request.engine_command,
+            job_id: preview_id,
+            stage_id: "preview-watermark-lama".into(),
+            spec: RunSpec {
+                engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
+                attempt: NonZeroU32::MIN,
+                source_media,
+                output_path: PathBuf::from("preview.mkv"),
+                clip_range: Some(range),
+                private_mode: request.private_mode,
+                params: ipc_params,
+            },
+            work_root: workspace.path().to_path_buf(),
+            required_vram_mb: if lease.recovering {
+                required_vram_mb.max(1)
+            } else {
+                required_vram_mb
+            },
+            validation: ArtifactValidation::Media(ArtifactExpectation {
+                video_codec: Some("ffv1".into()),
+                ..Default::default()
+            }),
+        };
+
+        let raw_report = self.inner.supervisor.execute(attempt, cancel).await;
+        let report = match self.inner.accept_preview_attempt(raw_report) {
+            Ok(report) => report,
+            Err(error) => {
+                let _ = workspace.cleanup();
+                return Err(error);
+            }
+        };
+        if report.available_before_mb.is_some() {
+            lease.confirm_recovered();
+        }
+        drop(lease);
+
+        let artifact = match report.disposition {
+            AttemptDisposition::Completed(artifact) => artifact,
+            AttemptDisposition::Cancelled => {
+                workspace.cleanup()?;
+                return Err(PipelineError::Cancelled);
+            }
+            AttemptDisposition::Failed { code, message } => {
+                workspace.cleanup()?;
+                return Err(PipelineError::EngineFailed {
+                    code: format!("{code:?}"),
+                    message,
+                });
+            }
+        };
+
+        let after_path = artifact.path().to_path_buf();
+        let tools = media_tools.clone();
+        let frame_count = request.frame_samples.clamp(1, 5);
+        let extracted = tokio::task::spawn_blocking(move || {
+            extract_preview_pairs(&tools, &source_path, &after_path, range, frame_count)
+        })
+        .await
+        .map_err(|_| PipelineError::TaskJoin)?;
+        workspace.cleanup()?;
+        extracted
     }
 }
 
-fn workspace_roots_overlap(general: &Path, private: &Path) -> bool {
+pub(crate) fn workspace_roots_overlap(general: &Path, private: &Path) -> bool {
     #[cfg(windows)]
     {
         // Windows paths can refer to the same directory with different casing.
@@ -233,7 +372,7 @@ fn canonicalize_if_present(path: &Path) -> io::Result<Option<PathBuf>> {
     }
 }
 
-fn normalize_job_path(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn normalize_job_path(path: &Path) -> io::Result<PathBuf> {
     let mut prefix = std::path::absolute(path)?;
     let mut missing: Vec<OsString> = Vec::new();
     let mut resolved = loop {
@@ -288,6 +427,20 @@ struct LocalBranch<'a> {
 }
 
 impl SchedulerInner {
+    fn accept_preview_attempt(
+        &self,
+        raw_report: Result<AttemptReport, crate::supervisor::SupervisorError>,
+    ) -> Result<AttemptReport, PipelineError> {
+        match self.gpu.accept_attempt(raw_report) {
+            Ok(report) => Ok(report),
+            Err(SchedulerError::GpuUnavailable) => Err(PipelineError::GpuUnavailable),
+            Err(_) => Err(PipelineError::EngineFailed {
+                code: "ENGINE_CRASH".into(),
+                message: "preview Engine execution failed".into(),
+            }),
+        }
+    }
+
     fn validate_job_path(&self, path: &Path) -> Result<PathBuf, SchedulerError> {
         let path = normalize_job_path(path).map_err(|_| SchedulerError::InvalidJob)?;
         if workspace_roots_overlap(&path, &self.work_root)
@@ -307,6 +460,7 @@ impl SchedulerInner {
     async fn run(
         self: Arc<Self>,
         mut request: JobRequest,
+        options: SubmitOptions,
         user_cancel: CancellationToken,
     ) -> Result<JobResult, SchedulerError> {
         let source_path = self.validate_job_path(request.job.source_media.path())?;
@@ -394,6 +548,7 @@ impl SchedulerInner {
         };
         let work_cancel = user_cancel.child_token();
         let video_finished = Arc::new(AtomicBool::new(request.stages.is_empty()));
+        let progress_tx = options.progress.clone();
         let video = async {
             let result = self
                 .run_video(
@@ -403,6 +558,7 @@ impl SchedulerInner {
                     &machine,
                     &work_cancel,
                     &video_finished,
+                    progress_tx.as_ref(),
                 )
                 .await;
             if result.failure.is_some() {
@@ -459,17 +615,70 @@ impl SchedulerInner {
             }
         }
         if state == JobState::Completed {
-            let published =
-                self.prepare_output_directory(&output_directory)
+            let published = match (options.final_encode.as_ref(), video.artifact.as_ref()) {
+                (Some(final_encode), Some(video_artifact)) => {
+                    if let Some(tx) = &options.progress {
+                        let _ = tx.send(JobProgressUpdate {
+                            job_id: job.id.clone(),
+                            stage_id: "final-encode".into(),
+                            phase: "final_encode".into(),
+                            completed: 0,
+                            total: 1,
+                            message: if job.private_mode.0 {
+                                None
+                            } else {
+                                Some(format!(
+                                    "encoding {} with audio passthrough",
+                                    final_encode.codec.encoder()
+                                ))
+                            },
+                        });
+                    }
+                    let encoded = match self.prepare_output_directory(&output_directory) {
+                        Ok(directory) => {
+                            publish_encoded_outputs(
+                                &directory,
+                                video_artifact,
+                                &source_path,
+                                job.clip_range,
+                                final_encode,
+                                subtitles.track.as_ref(),
+                                &user_cancel,
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if encoded.is_ok() {
+                        if let Some(tx) = &options.progress {
+                            let _ = tx.send(JobProgressUpdate {
+                                job_id: job.id.clone(),
+                                stage_id: "final-encode".into(),
+                                phase: "final_encode".into(),
+                                completed: 1,
+                                total: 1,
+                                message: None,
+                            });
+                        }
+                    }
+                    encoded
+                }
+                _ => self
+                    .prepare_output_directory(&output_directory)
                     .and_then(|directory| {
                         publish_outputs(
                             &directory,
                             video.artifact.as_ref(),
                             subtitles.track.as_ref(),
                         )
-                    });
+                    }),
+            };
             match published {
                 Ok(published) => outputs = published,
+                Err(SchedulerError::Cancelled) => {
+                    state = JobState::Cancelled;
+                    failure = Some(SchedulerError::Cancelled);
+                }
                 Err(error) => {
                     state = JobState::Failed;
                     failure = Some(error);
@@ -518,6 +727,7 @@ impl SchedulerInner {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_video(
         &self,
         request: &JobRequest,
@@ -526,6 +736,7 @@ impl SchedulerInner {
         machine: &Machine,
         cancel: &CancellationToken,
         video_finished: &AtomicBool,
+        progress: Option<&mpsc::UnboundedSender<JobProgressUpdate>>,
     ) -> VideoResult {
         let mut artifact = None;
         let mut attempts = Vec::new();
@@ -588,9 +799,32 @@ impl SchedulerInner {
                         private_mode: request.job.private_mode,
                         params: params.clone(),
                     };
+                    let (observer, forwarder) = if let Some(tx) = progress {
+                        let (event_tx, mut event_rx) = broadcast::channel::<IpcEvent>(128);
+                        let forward_tx = tx.clone();
+                        let job_id = request.job.id.clone();
+                        let stage_id = stage.stage_id.clone();
+                        let handle = tokio::spawn(async move {
+                            while let Ok(event) = event_rx.recv().await {
+                                if let EventBody::Progress { report } = event.body {
+                                    let _ = forward_tx.send(JobProgressUpdate {
+                                        job_id: job_id.clone(),
+                                        stage_id: stage_id.clone(),
+                                        phase: "stage".into(),
+                                        completed: report.completed(),
+                                        total: report.total().get(),
+                                        message: report.message().map(str::to_owned),
+                                    });
+                                }
+                            }
+                        });
+                        (Some(event_tx), Some(handle))
+                    } else {
+                        (None, None)
+                    };
                     let report = self
                         .supervisor
-                        .execute(
+                        .execute_with_events(
                             AttemptRequest {
                                 command: stage.command.clone(),
                                 job_id: request.job.id.clone(),
@@ -605,8 +839,12 @@ impl SchedulerInner {
                                 validation: stage.validation.clone(),
                             },
                             cancel.clone(),
+                            observer,
                         )
                         .await;
+                    if let Some(handle) = forwarder {
+                        let _ = handle.await;
+                    }
                     let mut report = self.gpu.accept_attempt(report)?;
                     if report.available_before_mb.is_some() {
                         lease.confirm_recovered();
@@ -898,6 +1136,85 @@ fn apply_translation(
         cue.text = text;
     }
     Ok(())
+}
+
+async fn publish_encoded_outputs(
+    directory: &Path,
+    video: &ValidatedArtifact,
+    source_media: &Path,
+    clip_range: Option<hinomo_core::domain::ClipRange>,
+    final_encode: &FinalEncodeConfig,
+    subtitles: Option<&SubtitleTrack>,
+    cancel: &CancellationToken,
+) -> Result<Vec<OutputArtifact>, SchedulerError> {
+    if cancel.is_cancelled() {
+        return Err(SchedulerError::Cancelled);
+    }
+    let destination = directory.join(format!(
+        "video-{}.{}",
+        Uuid::new_v4(),
+        final_encode.codec.file_extension()
+    ));
+    let command = final_encode
+        .media_tools
+        .final_encode_with_audio_command(
+            video.path(),
+            source_media,
+            clip_range,
+            &destination,
+            final_encode.codec,
+        )
+        .map_err(|_| SchedulerError::StageFailed)?;
+    let mut child = Command::new(&command.program)
+        .args(&command.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let status = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = fs::remove_file(&destination);
+            return Err(SchedulerError::Cancelled);
+        }
+        status = child.wait() => status?,
+    };
+    if !status.success() {
+        let _ = fs::remove_file(&destination);
+        return Err(SchedulerError::StageFailed);
+    }
+    let expectation = ArtifactExpectation {
+        video_codec: Some(final_encode.codec.codec_name().into()),
+        ..Default::default()
+    };
+    let verify_tools = final_encode.media_tools.clone();
+    let verify_path = destination.clone();
+    let verified = tokio::task::spawn_blocking(move || {
+        verify_tools.verify_artifact(&verify_path, &expectation)
+    })
+    .await
+    .map_err(|_| SchedulerError::Worker)?;
+    if verified.is_err() {
+        let _ = fs::remove_file(&destination);
+        return Err(SchedulerError::StageFailed);
+    }
+    let mut outputs = vec![OutputArtifact {
+        kind: OutputArtifactKind::Video,
+        path: destination.clone(),
+    }];
+    if let Some(track) = subtitles {
+        match publish_outputs(directory, None, Some(track)) {
+            Ok(mut extra) => outputs.append(&mut extra),
+            Err(error) => {
+                let _ = fs::remove_file(&destination);
+                return Err(error);
+            }
+        }
+    }
+    Ok(outputs)
 }
 
 fn publish_outputs(
@@ -1241,5 +1558,123 @@ mod tests {
             gate.acquire(false, 0, &CancellationToken::new()).await,
             Err(SchedulerError::GpuUnavailable)
         ));
+    }
+
+    struct ReadyGpuStub;
+    #[async_trait::async_trait]
+    impl crate::supervisor::GpuMonitor for ReadyGpuStub {
+        async fn available_vram_mb(&self) -> Result<u64, crate::supervisor::RecoveryError> {
+            Ok(16384)
+        }
+    }
+
+    struct UnusedTransportStub;
+    #[async_trait::async_trait]
+    impl crate::translate::TranslationTransport for UnusedTransportStub {
+        async fn complete(
+            &self,
+            _request: crate::translate::TranslationRequest<'_>,
+        ) -> Result<crate::translate::TranslationResponse, crate::translate::TranslateError>
+        {
+            Err(crate::translate::TranslateError::Transport)
+        }
+    }
+
+    fn make_test_scheduler(root: &Path) -> Scheduler {
+        let sqlite = Arc::new(SqliteStore::open(&root.join("state.sqlite")).unwrap());
+        let supervisor = Supervisor::new(
+            Arc::new(ReadyGpuStub),
+            crate::supervisor::SupervisorConfig::default(),
+        );
+        let translation = TranslationService::new(
+            Arc::new(UnusedTransportStub),
+            std::time::Duration::from_secs(5),
+        );
+        Scheduler::new(
+            supervisor,
+            translation,
+            sqlite,
+            &root.join("work"),
+            &root.join("private"),
+            Arc::new(NoCompletionHook),
+        )
+        .unwrap()
+    }
+
+    fn dummy_preview_request(source: &Path) -> PreviewSampleRequest {
+        PreviewSampleRequest {
+            source_media: SourceMedia::new(source).unwrap(),
+            sample: hinomo_core::domain::PreviewSample::new(
+                hinomo_core::domain::ClipRange::new(0, 1000).unwrap(),
+            )
+            .unwrap(),
+            engine_command: EngineCommand {
+                program: "python".into(),
+                args: Vec::new(),
+            },
+            params: crate::pipeline::WatermarkLamaParams {
+                mask_regions: vec![[0.1, 0.1, 0.2, 0.2]],
+                crop_padding: 16,
+                dry_run_inpaint: true,
+            },
+            private_mode: hinomo_core::domain::PrivateMode(true),
+            frame_samples: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn major_2_preview_sample_rejected_when_gpu_gate_blocked() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.mp4");
+        fs::write(&source, b"stub").unwrap();
+        let scheduler = make_test_scheduler(root.path());
+        scheduler.inner.gpu.block_tree();
+
+        let err = scheduler
+            .run_preview_sample(
+                &MediaTools::default(),
+                dummy_preview_request(&source),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PipelineError::GpuUnavailable), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn major_2_preview_tree_termination_blocks_scheduler_gpu_gate() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.mp4");
+        fs::write(&source, b"stub").unwrap();
+        let scheduler = make_test_scheduler(root.path());
+
+        let err = scheduler
+            .inner
+            .accept_preview_attempt(Err(crate::supervisor::SupervisorError::TreeTermination))
+            .unwrap_err();
+        assert!(matches!(err, PipelineError::GpuUnavailable), "{err:?}");
+
+        // TreeUnconfirmed must remain blocked even after resume() and block subsequent jobs & previews.
+        scheduler.resume();
+        assert!(matches!(
+            scheduler
+                .inner
+                .gpu
+                .acquire(false, 0, &CancellationToken::new())
+                .await,
+            Err(SchedulerError::GpuUnavailable)
+        ));
+        let preview_err = scheduler
+            .run_preview_sample(
+                &MediaTools::default(),
+                dummy_preview_request(&source),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(preview_err, PipelineError::GpuUnavailable),
+            "{preview_err:?}"
+        );
     }
 }

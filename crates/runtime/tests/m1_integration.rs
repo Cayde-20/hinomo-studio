@@ -770,6 +770,152 @@ async fn m1_private_mode_and_translation_fallback() {
     verify_http_redirect_policy().await;
 }
 
+fn pending_workspace_fixture(
+    root: &Path,
+    protected: impl Fn(
+        &Path,
+    ) -> (
+        hinomo_core::domain::Job,
+        Vec<hinomo_core::domain::OutputArtifact>,
+        JobState,
+    ),
+) -> (PathBuf, PathBuf, PathBuf, SqliteStore) {
+    let original_root = root.join("original-root");
+    let other_root = root.join("other-root");
+    fs::create_dir_all(&original_root).unwrap();
+    fs::create_dir_all(&other_root).unwrap();
+    let old_workspace = original_root.join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&old_workspace).unwrap();
+    fs::write(old_workspace.join("checkpoint.mkv"), b"saved").unwrap();
+    let db_path = root.join("jobs.db");
+    let db = SqliteStore::open(&db_path).unwrap();
+    let stage = || vec![video(Stage::Upscaling, "one", json!({"mode":"success"}))];
+    let old_job = job(root, "old-job", stage(), None, false, 0);
+    db.begin(&old_job.job, &old_workspace).unwrap();
+    db.finish("old-job", JobState::Completed, &[], 0).unwrap();
+
+    let (other_job, outputs, state) = protected(&old_workspace);
+    let other_workspace = other_root.join(uuid::Uuid::new_v4().to_string());
+    db.begin(&other_job, &other_workspace).unwrap();
+    if state != JobState::Running {
+        db.finish(&other_job.id, state, &outputs, 0).unwrap();
+    }
+    (original_root, old_workspace, db_path, db)
+}
+
+fn cleanup_pending(db_path: &Path, id: &str) -> bool {
+    rusqlite::Connection::open(db_path)
+        .unwrap()
+        .query_row(
+            "SELECT cleanup_pending FROM jobs WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn m2_other_job_final_output_under_old_workspace_survives_root_change() {
+    use hinomo_core::domain::{OutputArtifact, OutputArtifactKind};
+    let root = tempfile::tempdir().unwrap();
+    let final_output = std::cell::RefCell::new(PathBuf::new());
+    let (original_root, old_workspace, db_path, db) =
+        pending_workspace_fixture(root.path(), |old| {
+            *final_output.borrow_mut() = old.join("final.mkv");
+            fs::write(old.join("final.mkv"), b"final output").unwrap();
+            let request = job(
+                root.path(),
+                "other-job",
+                vec![video(Stage::Upscaling, "one", json!({"mode":"success"}))],
+                None,
+                false,
+                0,
+            );
+            let output = OutputArtifact {
+                kind: OutputArtifactKind::Video,
+                path: old.join("final.mkv"),
+            };
+            (request.job, vec![output], JobState::Completed)
+        });
+    let final_output = final_output.into_inner();
+
+    let report = db.reconcile_workspaces(&original_root).unwrap();
+    assert!(report.cleanup_pending_jobs.contains(&"old-job".to_string()));
+    assert_eq!(fs::read(&final_output).unwrap(), b"final output");
+    assert_eq!(
+        fs::read(old_workspace.join("checkpoint.mkv")).unwrap(),
+        b"saved"
+    );
+    assert!(cleanup_pending(&db_path, "old-job"));
+    drop(db);
+
+    let restarted = SqliteStore::open(&db_path).unwrap();
+    let report = restarted.reconcile_workspaces(&original_root).unwrap();
+    assert!(report.cleanup_pending_jobs.contains(&"old-job".to_string()));
+    assert!(final_output.is_file() && cleanup_pending(&db_path, "old-job"));
+    drop(restarted);
+
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute("UPDATE jobs SET outputs='[]' WHERE id='other-job'", [])
+        .unwrap();
+    let report = SqliteStore::open(&db_path)
+        .unwrap()
+        .reconcile_workspaces(&original_root)
+        .unwrap();
+    assert!(!report.cleanup_pending_jobs.contains(&"old-job".to_string()));
+    assert!(!old_workspace.exists() && !cleanup_pending(&db_path, "old-job"));
+}
+
+#[test]
+fn m2_unfinished_job_output_directory_under_old_workspace_blocks_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let (original_root, old_workspace, db_path, db) =
+        pending_workspace_fixture(root.path(), |old| {
+            let mut request = job(
+                root.path(),
+                "other-job",
+                vec![video(Stage::Upscaling, "one", json!({"mode":"success"}))],
+                None,
+                false,
+                0,
+            );
+            request.job.output_directory = old.join("exports");
+            (request.job, Vec::new(), JobState::Running)
+        });
+    let report = db.reconcile_workspaces(&original_root).unwrap();
+    assert!(report.cleanup_pending_jobs.contains(&"old-job".to_string()));
+    assert!(old_workspace.join("checkpoint.mkv").is_file());
+    assert!(cleanup_pending(&db_path, "old-job"));
+}
+
+#[test]
+fn m2_source_media_under_old_workspace_blocks_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let (original_root, old_workspace, db_path, db) =
+        pending_workspace_fixture(root.path(), |old| {
+            let mut request = job(
+                root.path(),
+                "other-job",
+                vec![video(Stage::Upscaling, "one", json!({"mode":"success"}))],
+                None,
+                false,
+                0,
+            );
+            let path = old.join("imported-source.mp4");
+            fs::write(&path, b"imported source").unwrap();
+            request.job.source_media = SourceMedia::new(path).unwrap();
+            (request.job, Vec::new(), JobState::Completed)
+        });
+    let report = db.reconcile_workspaces(&original_root).unwrap();
+    assert!(report.cleanup_pending_jobs.contains(&"old-job".to_string()));
+    assert_eq!(
+        fs::read(old_workspace.join("imported-source.mp4")).unwrap(),
+        b"imported source"
+    );
+    assert!(cleanup_pending(&db_path, "old-job"));
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn final_major_01_locked_normal_checkpoint_preserves_completion_and_recovers() {

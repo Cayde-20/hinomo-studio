@@ -50,7 +50,7 @@ Hinomo Studio는 **Stage** 시도마다 독립 **Engine** 서브프로세스를 
 
 ## 채널 격리 및 수명주기
 
-- Python SDK는 Engine 진입 즉시 OS fd 1을 `os.dup(1)`으로 복제해 전용 이벤트 스트림으로 사용한다. `os.dup2(2, 1)`와 `sys.stdout = sys.stderr`로 Python과 네이티브 라이브러리의 일반 출력은 stderr에 연결한다. Windows의 표준 출력 핸들도 stderr로 지정한다. stdin은 백그라운드 스레드가 읽는다.
+- Python SDK는 Engine 진입 즉시 OS fd 0(`stdin`)을 `os.dup(0)`으로 `_command_fd`에 복제한 뒤 fd 0(및 Windows `STD_INPUT_HANDLE`)을 `os.devnull`로 전환해 하위 라이브러리의 명령 파이프 소비를 차단한다(Windows에서는 `_command_fd`에 `os.O_BINARY` 적용). 동시에 OS fd 1을 `os.dup(1)`으로 복제해 전용 이벤트 스트림으로 사용하고 `os.dup2(2, 1)`와 `sys.stdout = sys.stderr`로 Python과 네이티브 라이브러리의 일반 출력은 stderr에 연결한다(Windows의 표준 출력 핸들도 stderr로 지정). 명령은 백그라운드 스레드가 `_command_fd`에서 읽는다.
 - Rust supervisor는 NDJSON 이벤트 파이프와 stderr를 독립적으로 상시 드레인한다. 일반 임시 파일을 이벤트 채널로 사용하지 않는다.
 - **3중 완료 게이트**는 유효한 현재 시도 `result` 수신, 프로세스 exit 0, Rust 산출물 검증이다. M1의 기본 `NonEmptyFile`은 할당 경로 내부의 비어 있지 않은 일반 파일을 검사한다. `Media` 검증을 지정한 Stage는 제한 시간 내 FFprobe 미디어 메타데이터까지 일치해야 한다. 세 조건 모두 통과해야 Checkpoint 또는 Output Artifact를 확정한다.
 - 취소 시 `cancel`을 송신하고 유예 시간을 둔다. 협조적으로 종료하지 않으면 관리 대상 자식 프로세스 트리 전체를 강제 종료한다. 트리 종료를 확인한 뒤 Stage 결과를 확정하며, 후속 GPU 작업이 실제 시작할 때 해당 작업의 요구 VRAM으로 제한 시간 내 가용 메모리를 확인한다. 등록된 GPU Engine에는 카탈로그의 `min_vram_mb`와 작업 요구량 중 큰 값을 강제 적용하고 Stage 및 자원 유형을 검증한다. 마지막 Stage의 완료 후에는 VRAM을 다시 조회하지 않는다. 늦게 도착한 폐기된 `attempt_id`의 이벤트는 무시한다.

@@ -9,7 +9,8 @@ byob = false
 resource_kind = "gpu"
 min_vram_mb = 4096
 pytorch_index = "https://download.pytorch.org/whl/cu128"
-default_params = { }
+entrypoint = "engines/watermark-lama/entrypoint.py"
+default_params = { crop_padding = 64, dry_run_inpaint = false }
 
 [[engines]]
 id = "watermark-propainterx"
