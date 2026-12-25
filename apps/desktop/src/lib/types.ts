@@ -33,28 +33,62 @@ export type MosaicSensitivity = "low" | "medium" | "high";
 
 export type TspanScale = 2 | 4;
 
+export type WatermarkEngineId = "watermark-lama" | "watermark-diffueraser";
+
+export type MosaicEngineId =
+  | "mosaic-kukkiri-kiyo-v4"
+  | "mosaic-kukkiri-kiyo-ltx-v12";
+
+export type UpscaleEngineId =
+  | "upscale-tspan"
+  | "upscale-seedvr2-3b"
+  | "upscale-seedvr2-7b";
+
+export type LtxStagedMode = "auto" | "single" | "staged";
+
+export type SeedVr2Precision = "fp8" | "bf16" | "fp16";
+
+export type SeedVr2Attention = "sdpa" | "flash_attn";
+
+export type SeedVr2ColorCorrection = "lab" | "none";
+
 export type VideoStageInput =
   | {
       stage: "watermark_removal";
-      engine_id: "watermark-lama";
+      engine_id: WatermarkEngineId;
       mask_regions: NormalizedMaskRegion[];
       crop_padding?: number;
+      chunk_frames?: number;
+      max_img_size?: number;
+      num_inference_steps?: number;
+      model_path?: string | null;
       dry_run_inpaint: boolean;
     }
   | {
       stage: "mosaic_restoration";
-      engine_id: "mosaic-kukkiri-kiyo-v4";
-      model?: "kiyo-v4";
+      engine_id: MosaicEngineId;
+      model?: "kiyo-v4" | "kiyo-ltx-v1.2";
       sensitivity?: MosaicSensitivity;
+      staged_mode?: LtxStagedMode;
+      staged_passes?: number;
+      min_free_vram_mb?: number;
       dry_run_restore: boolean;
     }
   | {
       stage: "upscaling";
-      engine_id: "upscale-tspan";
+      engine_id: UpscaleEngineId;
       scale?: TspanScale;
       tile_size?: number;
       tile_overlap?: number;
-      model_path: string | null;
+      precision?: SeedVr2Precision;
+      attention?: SeedVr2Attention;
+      color_correction?: SeedVr2ColorCorrection;
+      vae_encode_tile_size?: number;
+      vae_decode_tile_size?: number;
+      vae_overlap?: number;
+      batch_size?: number;
+      blocks_to_swap?: number;
+      model_path?: string | null;
       dry_run_upscale: boolean;
     };
 

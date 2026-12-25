@@ -375,3 +375,61 @@ fn catalog_defaults_match_kukkiri_engine() {
     assert_eq!(defaults["sensitivity"], "high");
     assert_eq!(defaults["dry_run_restore"], false);
 }
+
+#[test]
+fn ffv1_mkv_triggers_nvdec_transcode_and_prepares_h264_mp4() {
+    if !video_dependencies_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let ffv1_mkv = make_source(root.path(), 12);
+    let entry = repository_path("engines/mosaic-kukkiri-kiyo-v4/entrypoint.py");
+    let mp4_out = root.path().join("prepared.mp4");
+    let script = r#"
+import importlib.util, pathlib, sys, threading
+import av
+
+entry_path, mkv_path, mp4_path = sys.argv[1], sys.argv[2], sys.argv[3]
+spec = importlib.util.spec_from_file_location("kukkiri_v4_entry", entry_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+assert mod.needs_nvdec_transcode(mkv_path, av) is True
+
+class DummySession:
+    def __init__(self, cancelled=False):
+        self.cancelled = threading.Event()
+        if cancelled:
+            self.cancelled.set()
+
+assert mod._prepare_nvdec_input(DummySession(cancelled=False), mkv_path, mp4_path, None, av) is True
+assert pathlib.Path(mp4_path).is_file()
+assert mod.needs_nvdec_transcode(mp4_path, av) is False
+
+with av.open(mp4_path) as c:
+    st = c.streams.video[0]
+    assert st.codec_context.name == "h264", st.codec_context.name
+    assert st.codec_context.pix_fmt == "yuv420p", st.codec_context.pix_fmt
+    frames = sum(1 for _ in c.decode(st))
+assert frames == 12, frames
+
+cancelled_mp4 = pathlib.Path(mp4_path).with_name("cancelled.mp4")
+assert mod._prepare_nvdec_input(DummySession(cancelled=True), mkv_path, cancelled_mp4, None, av) is False
+"#;
+    let output = Command::new(python())
+        .args([
+            "-c",
+            script,
+            entry.to_str().unwrap(),
+            ffv1_mkv.to_str().unwrap(),
+            mp4_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "nvdec helper check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

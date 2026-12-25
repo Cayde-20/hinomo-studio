@@ -1490,6 +1490,10 @@ else:
 
     #[test]
     fn kukkiri_cuda_runtime_dll_copies_and_verifies_sha256() {
+        assert!(is_kukkiri_engine("mosaic-kukkiri-kiyo-v4"));
+        assert!(is_kukkiri_engine("mosaic-kukkiri-kiyo-ltx-v12"));
+        assert!(!is_kukkiri_engine("mosaic-lada-basicvsrpp"));
+
         let root = tempfile::tempdir().unwrap();
         let venv = root.path().join(".venv");
         let src_dir = venv

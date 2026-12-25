@@ -120,7 +120,7 @@ def valid_backoff(params):
     if not isinstance(before, dict) or not isinstance(after, dict):
         return False
     reduced = False
-    for key in ("tile_size", "vae_encode_tile_size", "vae_decode_tile_size", "batch_size"):
+    for key in ("tile_size", "vae_encode_tile_size", "vae_decode_tile_size", "batch_size", "chunk_frames", "max_img_size"):
         old, new = before.get(key), after.get(key)
         if old is None and new is None:
             continue
@@ -130,6 +130,20 @@ def valid_backoff(params):
             if new == 0:
                 return False
             reduced = True
+    old_swap, new_swap = before.get("blocks_to_swap"), after.get("blocks_to_swap")
+    if old_swap is not None or new_swap is not None:
+        if type(old_swap) is not int or type(new_swap) is not int or new_swap < old_swap or type(params.get("blocks_to_swap")) is not int or params.get("blocks_to_swap") != new_swap:
+            return False
+        if new_swap > old_swap:
+            reduced = True
+    old_mode, new_mode = before.get("staged_mode"), after.get("staged_mode")
+    if old_mode is not None or new_mode is not None:
+        if type(old_mode) is not str or type(new_mode) is not str or params.get("staged_mode") != new_mode:
+            return False
+        if old_mode in ("single", "auto") and new_mode == "staged":
+            reduced = True
+        elif old_mode != new_mode:
+            return False
     return reduced
 
 

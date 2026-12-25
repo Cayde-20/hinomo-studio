@@ -369,6 +369,7 @@ impl Scheduler {
                 let backoff = OomBackoffPolicy {
                     batch_constraint,
                     min_tile_size: stage.min_tile_size.unwrap_or(1).max(1),
+                    ..OomBackoffPolicy::for_engine(&stage.engine_id)
                 };
                 VideoStage {
                     stage: stage.stage,
@@ -1267,7 +1268,7 @@ impl SchedulerInner {
                                     .map_err(|_| SchedulerError::InvalidJob)?;
                             match stage.backoff.after_oom(attempt, current) {
                                 OomDecision::Retry(delta) => {
-                                    let reduced = serde_json::to_value(delta.after)
+                                    let reduced = serde_json::to_value(&delta.after)
                                         .map_err(|_| SchedulerError::InvalidJob)?;
                                     for (key, value) in reduced.as_object().unwrap() {
                                         if !value.is_null() {
@@ -1288,9 +1289,40 @@ impl SchedulerInner {
                                             }
                                         }
                                     }
+                                    let enc_tile = delta.after.vae_encode_tile_size.or_else(|| {
+                                        params
+                                            .get("vae_encode_tile_size")
+                                            .and_then(Value::as_u64)
+                                            .map(|v| v as u32)
+                                    });
+                                    let dec_tile = delta.after.vae_decode_tile_size.or_else(|| {
+                                        params
+                                            .get("vae_decode_tile_size")
+                                            .and_then(Value::as_u64)
+                                            .map(|v| v as u32)
+                                    });
+                                    let min_vae_tile = match (enc_tile, dec_tile) {
+                                        (Some(a), Some(b)) => Some(a.min(b)),
+                                        (Some(a), None) | (None, Some(a)) => Some(a),
+                                        (None, None) => None,
+                                    };
+                                    if let Some(min_tile) = min_vae_tile {
+                                        if let Some(overlap) =
+                                            params.get("vae_overlap").and_then(Value::as_u64)
+                                        {
+                                            let max_overlap =
+                                                u64::from((min_tile / 2).saturating_sub(1));
+                                            if overlap > max_overlap {
+                                                params.insert(
+                                                    "vae_overlap".into(),
+                                                    serde_json::json!(max_overlap),
+                                                );
+                                            }
+                                        }
+                                    }
                                     params.insert(
                                         "backoff".into(),
-                                        serde_json::to_value(delta)
+                                        serde_json::to_value(&delta)
                                             .map_err(|_| SchedulerError::InvalidJob)?,
                                     );
                                     backoff_delta = Some(delta);

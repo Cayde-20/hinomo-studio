@@ -1,0 +1,490 @@
+use async_trait::async_trait;
+use hinomo_core::{
+    domain::{ClipRange, PrivateMode, SourceMedia},
+    ipc::{EngineErrorCode, EventBody, RunSpec},
+};
+use hinomo_runtime::supervisor::{
+    ArtifactValidation, AttemptDisposition, AttemptRequest, EngineCommand, GpuMonitor,
+    RecoveryError, Supervisor, SupervisorConfig,
+};
+use serde_json::{json, Map, Value};
+use std::{
+    fs,
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{sync::broadcast, time};
+use tokio_util::sync::CancellationToken;
+
+struct ReadyGpu;
+#[async_trait]
+impl GpuMonitor for ReadyGpu {
+    async fn available_vram_mb(&self) -> Result<u64, RecoveryError> {
+        Ok(24576)
+    }
+}
+
+fn supervisor() -> Supervisor {
+    Supervisor::new(
+        Arc::new(ReadyGpu),
+        SupervisorConfig {
+            cancel_grace: Duration::from_secs(5),
+            io_timeout: Duration::from_secs(10),
+            recovery_timeout: Duration::from_millis(180),
+            recovery_interval: Duration::from_millis(20),
+            attempt_timeout: Some(Duration::from_secs(120)),
+            stderr_capacity: 16 * 1024,
+        },
+    )
+}
+
+fn python() -> PathBuf {
+    std::env::var_os("HINOMO_PYTHON")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "python".into())
+}
+
+fn repository_path(relative: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(relative)
+        .canonicalize()
+        .unwrap()
+}
+
+fn engine_command(engine_id: &str) -> EngineCommand {
+    EngineCommand {
+        program: python(),
+        args: vec![repository_path(&format!("engines/{engine_id}/entrypoint.py")).into_os_string()],
+    }
+}
+
+fn run_tool(arguments: &[&str]) -> std::process::Output {
+    Command::new(python())
+        .arg(repository_path("tests/fixtures/lama_video_tool.py"))
+        .args(arguments)
+        .output()
+        .unwrap()
+}
+
+fn video_dependencies_available() -> bool {
+    let available = Command::new(python())
+        .args(["-c", "import av, cv2, numpy"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !available {
+        eprintln!("SKIP: set HINOMO_PYTHON to an interpreter with av, opencv and numpy");
+    }
+    available
+}
+
+fn make_source(directory: &Path, frames: u32) -> PathBuf {
+    let source = directory.join("source.mkv");
+    let output = run_tool(&["make", source.to_str().unwrap(), &frames.to_string()]);
+    assert!(output.status.success(), "{output:?}");
+    source
+}
+
+fn request(
+    engine_id: &str,
+    work_root: &Path,
+    source: &Path,
+    output_name: &str,
+    clip_range: Option<ClipRange>,
+    params: Value,
+) -> AttemptRequest {
+    AttemptRequest {
+        command: engine_command(engine_id),
+        job_id: "seedvr2-job".into(),
+        stage_id: "upscaling".into(),
+        spec: RunSpec {
+            engine_id: engine_id.into(),
+            attempt: NonZeroU32::MIN,
+            source_media: SourceMedia::new(source).unwrap(),
+            output_path: output_name.into(),
+            clip_range,
+            private_mode: PrivateMode(false),
+            params: params.as_object().unwrap().clone(),
+        },
+        work_root: work_root.into(),
+        required_vram_mb: if engine_id == "upscale-seedvr2-7b" {
+            16384
+        } else {
+            8192
+        },
+        validation: ArtifactValidation::NonEmptyFile,
+    }
+}
+
+fn dry_run_params(scale: u32, batch_size: u32) -> Value {
+    json!({
+        "scale": scale,
+        "precision": "fp8",
+        "attention": "sdpa",
+        "color_correction": "lab",
+        "vae_encode_tile_size": 512,
+        "vae_decode_tile_size": 512,
+        "vae_overlap": 64,
+        "batch_size": batch_size,
+        "blocks_to_swap": 0,
+        "dry_run_upscale": true
+    })
+}
+
+fn contains_file(root: &Path, name: &str) -> bool {
+    fs::read_dir(root).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        path.file_name().is_some_and(|value| value == name)
+            || (path.is_dir() && contains_file(&path, name))
+    })
+}
+
+fn verify_upscaled_video(
+    output: &Path,
+    expected_codec: &str,
+    expected_width: u32,
+    expected_height: u32,
+    expected_frames: u32,
+) {
+    let script = r#"
+import av, sys
+path, codec, w, h, frames = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+with av.open(path) as container:
+    stream = container.streams.video[0]
+    assert stream.codec_context.name == codec, stream.codec_context.name
+    assert (stream.codec_context.width, stream.codec_context.height) == (w, h), (stream.codec_context.width, stream.codec_context.height)
+    count = sum(1 for _ in container.decode(stream))
+assert count == frames, (count, frames)
+"#;
+    let check = Command::new(python())
+        .args([
+            "-c",
+            script,
+            output.to_str().unwrap(),
+            expected_codec,
+            &expected_width.to_string(),
+            &expected_height.to_string(),
+            &expected_frames.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "verification failed: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
+#[tokio::test]
+async fn rejects_non_4n_plus_1_batch_size_and_invalid_params() {
+    let root = tempfile::tempdir().unwrap();
+    let file_source = root.path().join("not-a-video.mkv");
+    fs::write(&file_source, b"not a video").unwrap();
+    let cases: Vec<(&str, &str, PathBuf, Value)> = vec![
+        (
+            "upscale-seedvr2-3b",
+            "out.mkv",
+            file_source.clone(),
+            json!({"batch_size": 2, "dry_run_upscale": true}),
+        ),
+        (
+            "upscale-seedvr2-3b",
+            "out.mkv",
+            file_source.clone(),
+            json!({"batch_size": 4, "dry_run_upscale": true}),
+        ),
+        (
+            "upscale-seedvr2-7b",
+            "out.mkv",
+            file_source.clone(),
+            json!({"batch_size": 0, "dry_run_upscale": true}),
+        ),
+        (
+            "upscale-seedvr2-7b",
+            "out.mkv",
+            file_source.clone(),
+            json!({"batch_size": 3, "dry_run_upscale": true}),
+        ),
+        (
+            "upscale-seedvr2-3b",
+            "out.mkv",
+            file_source.clone(),
+            json!({"vae_encode_tile_size": 256, "vae_decode_tile_size": 512, "vae_overlap": 128}),
+        ),
+        (
+            "upscale-seedvr2-3b",
+            "out.mkv",
+            file_source.clone(),
+            json!({"vae_encode_tile_size": 64}),
+        ),
+        (
+            "upscale-seedvr2-3b",
+            "out.mkv",
+            file_source.clone(),
+            json!({"scale": 3}),
+        ),
+        (
+            "upscale-seedvr2-3b",
+            "out.mkv",
+            file_source.clone(),
+            json!({"precision": "int4"}),
+        ),
+        (
+            "upscale-seedvr2-3b",
+            "out.mkv",
+            file_source.clone(),
+            json!({"attention": "xformers"}),
+        ),
+        (
+            "upscale-seedvr2-3b",
+            "out.mkv",
+            file_source.clone(),
+            json!({"color_correction": "wavelet"}),
+        ),
+        (
+            "upscale-seedvr2-3b",
+            "out.avi",
+            file_source.clone(),
+            dry_run_params(2, 5),
+        ),
+        (
+            "upscale-seedvr2-3b",
+            "out.mkv",
+            root.path().to_path_buf(),
+            dry_run_params(2, 5),
+        ),
+    ];
+    for (engine_id, output, source, params) in cases {
+        let report = supervisor()
+            .execute(
+                request(
+                    engine_id,
+                    root.path(),
+                    &source,
+                    output,
+                    None,
+                    params.clone(),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                &report.disposition,
+                AttemptDisposition::Failed {
+                    code: EngineErrorCode::InvalidInput,
+                    ..
+                }
+            ),
+            "{engine_id} {params}: {:?}",
+            report.disposition
+        );
+    }
+}
+
+#[tokio::test]
+async fn dry_run_upscale_3b_and_7b_write_exact_2x_and_4x_outputs() {
+    if !video_dependencies_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    // lama_video_tool creates 160x96 @ 24fps.
+    let source = make_source(root.path(), 15);
+    for (engine_id, name, codec, scale, batch_size, expected_w, expected_h) in [
+        ("upscale-seedvr2-3b", "s3b_2x.mkv", "ffv1", 2, 5, 320, 192),
+        ("upscale-seedvr2-3b", "s3b_2x.mp4", "h264", 2, 5, 320, 192),
+        ("upscale-seedvr2-7b", "s7b_4x.mkv", "ffv1", 4, 1, 640, 384),
+        ("upscale-seedvr2-7b", "s7b_2x.mp4", "h264", 2, 5, 320, 192),
+    ] {
+        let report = supervisor()
+            .execute(
+                request(
+                    engine_id,
+                    root.path(),
+                    &source,
+                    name,
+                    None,
+                    dry_run_params(scale, batch_size),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let AttemptDisposition::Completed(artifact) = &report.disposition else {
+            panic!(
+                "{engine_id}/{name}: {:?}\n{}",
+                report.disposition,
+                String::from_utf8_lossy(&report.stderr_tail)
+            );
+        };
+        let progress: Vec<(u64, u64)> = report
+            .events
+            .iter()
+            .filter_map(|event| match &event.body {
+                EventBody::Progress { report } => Some((report.completed(), report.total().get())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(progress.last(), Some(&(15, 15)), "{progress:?}");
+        assert!(progress.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+        verify_upscaled_video(artifact.path(), codec, expected_w, expected_h, 15);
+    }
+}
+
+#[tokio::test]
+async fn dry_run_upscale_honours_clip_range() {
+    if !video_dependencies_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let source = make_source(root.path(), 24);
+    let clip = Some(ClipRange::new(250, 750).unwrap());
+    let report = supervisor()
+        .execute(
+            request(
+                "upscale-seedvr2-3b",
+                root.path(),
+                &source,
+                "clip.mkv",
+                clip,
+                dry_run_params(2, 5),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let AttemptDisposition::Completed(artifact) = &report.disposition else {
+        panic!("{:?}", report.disposition);
+    };
+    verify_upscaled_video(artifact.path(), "ffv1", 320, 192, 12);
+}
+
+#[tokio::test]
+async fn cancel_stops_batch_loop_and_removes_partial_output() {
+    if !video_dependencies_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let source = make_source(root.path(), 1500);
+    let (events, mut receiver) = broadcast::channel(256);
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let attempt = request(
+        "upscale-seedvr2-3b",
+        root.path(),
+        &source,
+        "cancelled.mkv",
+        None,
+        dry_run_params(2, 5),
+    );
+    let worker = tokio::spawn(async move {
+        supervisor()
+            .execute_with_events(attempt, token, Some(events))
+            .await
+    });
+    time::timeout(Duration::from_secs(60), async {
+        loop {
+            let event = receiver.recv().await.unwrap();
+            if let EventBody::Progress { report } = event.body {
+                if report.completed() > 0 {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    let report = time::timeout(Duration::from_secs(60), worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.disposition, AttemptDisposition::Cancelled);
+    assert!(report.tree_terminated);
+    assert!(report
+        .events
+        .iter()
+        .any(|event| matches!(event.body, EventBody::Cancelled)));
+    assert!(!contains_file(root.path(), "cancelled.mkv"));
+}
+
+#[tokio::test]
+async fn non_dry_run_reports_model_missing_or_unsupported_for_3b_and_7b() {
+    if !video_dependencies_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let source = make_source(root.path(), 4);
+    for engine_id in ["upscale-seedvr2-3b", "upscale-seedvr2-7b"] {
+        let missing = root.path().join(format!("missing-{engine_id}"));
+        let report = supervisor()
+            .execute(
+                request(
+                    engine_id,
+                    root.path(),
+                    &source,
+                    &format!("{engine_id}.mkv"),
+                    None,
+                    json!({
+                        "scale": 2,
+                        "batch_size": 1,
+                        "model_path": missing.to_str().unwrap(),
+                        "dry_run_upscale": false
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                &report.disposition,
+                AttemptDisposition::Failed {
+                    code: EngineErrorCode::ModelMissing | EngineErrorCode::Unsupported,
+                    ..
+                }
+            ),
+            "{engine_id}: {:?}",
+            report.disposition
+        );
+    }
+}
+
+#[test]
+fn catalog_defaults_match_seedvr2_3b_and_7b_engines() {
+    let catalog = hinomo_runtime::catalog::EngineCatalog::builtin().unwrap();
+    let s3b = catalog.get("upscale-seedvr2-3b").unwrap();
+    assert_eq!(
+        s3b.entrypoint.as_deref(),
+        Some("engines/upscale-seedvr2-3b/entrypoint.py")
+    );
+    let d3b: Map<String, Value> = s3b
+        .default_params
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::to_value(v).unwrap()))
+        .collect();
+    assert_eq!(d3b["batch_size"], 5);
+    assert_eq!(d3b["blocks_to_swap"], 0);
+    assert_eq!(d3b["color_correction"], "lab");
+    assert_eq!(d3b["dry_run_upscale"], false);
+
+    let s7b = catalog.get("upscale-seedvr2-7b").unwrap();
+    assert_eq!(
+        s7b.entrypoint.as_deref(),
+        Some("engines/upscale-seedvr2-7b/entrypoint.py")
+    );
+    let d7b: Map<String, Value> = s7b
+        .default_params
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::to_value(v).unwrap()))
+        .collect();
+    assert_eq!(d7b["batch_size"], 1);
+    assert_eq!(d7b["blocks_to_swap"], 16);
+    assert_eq!(d7b["color_correction"], "lab");
+    assert_eq!(d7b["dry_run_upscale"], false);
+}

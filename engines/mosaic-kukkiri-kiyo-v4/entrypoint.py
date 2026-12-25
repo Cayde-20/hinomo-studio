@@ -16,6 +16,7 @@ import time  # noqa: E402
 from fractions import Fraction  # noqa: E402
 
 CODECS = {".mkv": "ffv1", ".mp4": "libx264"}
+NVDEC_SAFE_CODECS = frozenset({"h264", "hevc", "av1", "vp9"})
 MODELS = ("kiyo-v4",)
 SENSITIVITIES = ("low", "medium", "high")
 DEVICES = ("auto", "cuda", "cpu")
@@ -202,9 +203,24 @@ def run_dry_restore(session, request, modules):
     return True
 
 
-def _trim_for_cli(session, source_path, destination, clip_range, av):
-    start_seconds = clip_range["start_ms"] / 1000.0
-    end_seconds = clip_range["end_ms"] / 1000.0
+def needs_nvdec_transcode(source_path, av):
+    path = Path(source_path)
+    if path.suffix.lower() == ".mkv":
+        return True
+    try:
+        container = av.open(str(path))
+    except (av.error.FFmpegError, OSError) as error:
+        raise EngineFailure("INVALID_INPUT", "source media cannot be opened") from error
+    with container:
+        if not container.streams.video:
+            _invalid("source media has no video stream")
+        codec_name = (container.streams.video[0].codec_context.name or "").lower()
+    return codec_name not in NVDEC_SAFE_CODECS
+
+
+def _prepare_nvdec_input(session, source_path, destination, clip_range, av):
+    start_seconds = clip_range["start_ms"] / 1000.0 if clip_range is not None else 0.0
+    end_seconds = clip_range["end_ms"] / 1000.0 if clip_range is not None else math.inf
     try:
         source = av.open(str(source_path))
     except (av.error.FFmpegError, OSError) as error:
@@ -220,7 +236,8 @@ def _trim_for_cli(session, source_path, destination, clip_range, av):
             _invalid("source frame rate is unknown")
         width = stream.codec_context.width - stream.codec_context.width % 2
         height = stream.codec_context.height - stream.codec_context.height % 2
-        source.seek(clip_range["start_ms"] * 1000, backward=True)
+        if clip_range is not None:
+            source.seek(clip_range["start_ms"] * 1000, backward=True)
 
         with av.open(str(destination), "w") as sink:
             video = sink.add_stream("libx264", rate=rate)
@@ -253,6 +270,10 @@ def _trim_for_cli(session, source_path, destination, clip_range, av):
             for packet in video.encode(None):
                 sink.mux(packet)
     return True
+
+
+def _trim_for_cli(session, source_path, destination, clip_range, av):
+    return _prepare_nvdec_input(session, source_path, destination, clip_range, av)
 
 
 def _transcode_result(session, restored_path, output_path, av):
@@ -319,11 +340,11 @@ def run_kukkiri_cli(session, request, modules):
     with tempfile.TemporaryDirectory(prefix=".kukkiri-", dir=str(output.parent)) as tmp_name:
         tmp_dir = Path(tmp_name)
         cli_input = request["source"]
-        if request["clip_range"] is not None:
-            clipped = tmp_dir / "clip_input.mp4"
-            if not _trim_for_cli(session, request["source"], clipped, request["clip_range"], av):
+        if request["clip_range"] is not None or needs_nvdec_transcode(request["source"], av):
+            prepared = tmp_dir / "nvdec_input.mp4"
+            if not _prepare_nvdec_input(session, request["source"], prepared, request["clip_range"], av):
                 return False
-            cli_input = clipped
+            cli_input = prepared
 
         tmp_out = tmp_dir / "restored.mp4"
         command = [

@@ -6,9 +6,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk"))
 import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every native library)
 
+import hashlib  # noqa: E402
 import math  # noqa: E402
 import os  # noqa: E402
+import tempfile  # noqa: E402
 import time  # noqa: E402
+import urllib.request  # noqa: E402
 from fractions import Fraction  # noqa: E402
 
 CODECS = {".mkv": "ffv1", ".mp4": "libx264"}
@@ -21,6 +24,22 @@ DEFAULT_TILE_SIZE = 512
 DEFAULT_TILE_OVERLAP = 32
 PROGRESS_INTERVAL_SECONDS = 0.25
 PROGRESS_MESSAGE = "upscale frames"
+DOWNLOAD_CHUNK_BYTES = 65536
+DOWNLOAD_TIMEOUT_SECONDS = 180
+DEFAULT_MODEL_SOURCES = {
+    2: {
+        "filename": "tspan_2x.pth",
+        "license": "Apache-2.0",
+        "url": "https://objectstorage.us-phoenix-1.oraclecloud.com/n/ax6ygfvpvzka/b/open-modeldb-files/o/2x-spanx2-ch48.pth",
+        "sha256": "0b20caeea7af5507ec3bdc63ff5a141a28506279d2cfec909c417ecb308d3f93",
+    },
+    4: {
+        "filename": "tspan_4x.pth",
+        "license": "Apache-2.0",
+        "url": "https://objectstorage.us-phoenix-1.oraclecloud.com/n/ax6ygfvpvzka/b/open-modeldb-files/o/4x-spanx4-ch48.pth",
+        "sha256": "c79e716b8eb24182c1d7fcc74fa10ae074bdb34fee7c6e67c73053ff5498c667",
+    },
+}
 
 
 class EngineFailure(Exception):
@@ -70,6 +89,10 @@ def parse_request(spec):
     if type(dry_run) is not bool:
         _invalid("params.dry_run_upscale must be a boolean")
 
+    allow_download = params.get("allow_download", True)
+    if type(allow_download) is not bool:
+        _invalid("params.allow_download must be a boolean")
+
     return {
         "source": source,
         "output": output,
@@ -79,6 +102,8 @@ def parse_request(spec):
         "device": device,
         "model_path": model_path,
         "dry_run": dry_run,
+        "allow_download": allow_download,
+        "private_mode": bool(spec.get("private_mode", False)),
         "clip_range": spec.get("clip_range"),
     }
 
@@ -149,10 +174,61 @@ def build_dry_run_upscaler(scale, cv2):
     return upscale
 
 
+def download_default_model(scale, target_path):
+    meta = DEFAULT_MODEL_SOURCES.get(scale)
+    if meta is None:
+        raise EngineFailure("MODEL_MISSING", f"no default SPAN model configured for {scale}x")
+
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    digest = hashlib.sha256()
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".tspan-dl-", suffix=".part", dir=str(target_path.parent))
+        tmp_path = Path(tmp_name)
+        request = urllib.request.Request(meta["url"], headers={"User-Agent": "hinomo-studio/0.1"})
+        with os.fdopen(fd, "wb") as handle, urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT_SECONDS) as resp:
+            if getattr(resp, "status", 200) != 200:
+                raise OSError(f"unexpected HTTP status {resp.status}")
+            while True:
+                chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                handle.write(chunk)
+        actual_sha = digest.hexdigest()
+        if actual_sha != meta["sha256"]:
+            raise EngineFailure(
+                "MODEL_MISSING",
+                f"downloaded SPAN {scale}x weights failed SHA-256 verification",
+            )
+        os.replace(str(tmp_path), str(target_path))
+        tmp_path = None
+        return target_path
+    except EngineFailure:
+        raise
+    except Exception as error:
+        raise EngineFailure(
+            "MODEL_MISSING",
+            f"failed to download default SPAN {scale}x weights ({meta['license']}): {type(error).__name__}",
+        ) from error
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def build_spandrel_upscaler(request, numpy):
-    weights = request["model_path"] or resolve_default_model_path(request["scale"])
-    if not weights.is_file():
-        raise EngineFailure("MODEL_MISSING", "TSPAN model weights file not found")
+    explicit_model_path = request["model_path"]
+    if explicit_model_path is not None:
+        weights = explicit_model_path
+        if not weights.is_file():
+            raise EngineFailure("MODEL_MISSING", "TSPAN model weights file not found")
+    else:
+        weights = resolve_default_model_path(request["scale"])
+        if not weights.is_file():
+            offline = os.environ.get("HINOMO_OFFLINE") == "1"
+            if request.get("private_mode") or not request.get("allow_download", True) or offline:
+                raise EngineFailure("MODEL_MISSING", "TSPAN model weights file not found")
+            weights = download_default_model(request["scale"], weights)
 
     try:
         import torch

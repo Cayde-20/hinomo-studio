@@ -1231,6 +1231,21 @@ export default function EngineSettingsPage({
                 Minimum VRAM: {licenseDialogEngine.min_vram_mb} MB. Dependencies
                 will be provisioned into an isolated uv Python environment.
               </Text>
+              {licenseDialogEngine.id === "mosaic-kukkiri-kiyo-ltx-v12" && (
+                <Banner
+                  status="warning"
+                  title="Large download & RAM recommendation"
+                  description="Requires approximately 17 GB of model weights download, 32 GB system RAM recommended, and acceptance of the LTX-2.x Community License."
+                />
+              )}
+              {(licenseDialogEngine.id === "upscale-seedvr2-3b" ||
+                licenseDialogEngine.id === "upscale-seedvr2-7b") && (
+                <Banner
+                  status="info"
+                  title="SeedVR2 runtime & weights required"
+                  description="Real inference requires the NumZ SeedVR2 runtime package and local model weights. On 16 GB VRAM, keep VAE decode tile size at 512 or lower."
+                />
+              )}
               {licenseDialogEngine.non_commercial && (
                 <Banner
                   status="warning"

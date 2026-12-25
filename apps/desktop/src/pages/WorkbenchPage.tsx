@@ -75,18 +75,24 @@ import type {
   EngineCatalogItem,
   HardwareTierInfo,
   JobSummary,
+  LtxStagedMode,
   MediaInfo,
+  MosaicEngineId,
   MosaicSensitivity,
   NormalizedMaskRegion,
   NvencCodec,
   PreviewSampleResponse,
+  SeedVr2ColorCorrection,
+  SeedVr2Precision,
   SttEngineId,
   SubtitleJobInput,
   TermDictionary,
   TranslationProfileView,
   TspanScale,
+  UpscaleEngineId,
   VideoStage,
   VideoStageInput,
+  WatermarkEngineId,
 } from "../lib/types";
 
 const styles: Record<string, CSSProperties> = {
@@ -160,31 +166,74 @@ const SCALE_OPTIONS = [
   { label: "4x Upscale", value: "4" },
 ];
 
+const WATERMARK_ENGINE_OPTIONS = [
+  { label: "LaMa", value: "watermark-lama" },
+  { label: "DiffuEraser", value: "watermark-diffueraser" },
+];
+
+const MOSAIC_ENGINE_OPTIONS = [
+  { label: "kukkiri kiyo-v4", value: "mosaic-kukkiri-kiyo-v4" },
+  {
+    label: "kukkiri kiyo-ltx-v1.2 (LTX-2.5)",
+    value: "mosaic-kukkiri-kiyo-ltx-v12",
+  },
+];
+
+const UPSCALE_ENGINE_OPTIONS = [
+  { label: "TSPAN", value: "upscale-tspan" },
+  { label: "SeedVR2 3B FP8", value: "upscale-seedvr2-3b" },
+  { label: "SeedVR2 7B", value: "upscale-seedvr2-7b" },
+];
+
+const LTX_STAGED_MODE_OPTIONS = [
+  { label: "Auto (VRAM/Resolution)", value: "auto" },
+  { label: "Single Pass", value: "single" },
+  { label: "Staged (Multi-pass)", value: "staged" },
+];
+
+const SEEDVR2_PRECISION_OPTIONS = [
+  { label: "FP8 (Recommended)", value: "fp8" },
+  { label: "BF16", value: "bf16" },
+  { label: "FP16", value: "fp16" },
+];
+
+const SEEDVR2_COLOR_CORRECTION_OPTIONS = [
+  { label: "LAB (Recommended)", value: "lab" },
+  { label: "None", value: "none" },
+];
+
+const SEEDVR2_BATCH_SIZE_OPTIONS = [
+  { label: "1 frame (4×0+1)", value: "1" },
+  { label: "5 frames (4×1+1)", value: "5" },
+  { label: "9 frames (4×2+1)", value: "9" },
+  { label: "13 frames (4×3+1)", value: "13" },
+  { label: "17 frames (4×4+1)", value: "17" },
+];
+
 const STT_ENGINE_OPTIONS = [
   { label: "Kotoba-Whisper (faster-whisper)", value: "stt-kotoba-whisper" },
   { label: "WhisperX (silero-vad default)", value: "stt-whisperx" },
 ];
 
-const STAGE_META: Record<
-  VideoStage,
-  { title: string; engineId: string; engineName: string }
-> = {
-  watermark_removal: {
-    title: "Watermark Removal",
-    engineId: "watermark-lama",
-    engineName: "LaMa",
-  },
-  mosaic_restoration: {
-    title: "Mosaic Restoration",
-    engineId: "mosaic-kukkiri-kiyo-v4",
-    engineName: "kukkiri kiyo-v4",
-  },
-  upscaling: {
-    title: "Upscaling",
-    engineId: "upscale-tspan",
-    engineName: "TSPAN",
-  },
+const STAGE_TITLES: Record<VideoStage, string> = {
+  watermark_removal: "Watermark Removal",
+  mosaic_restoration: "Mosaic Restoration",
+  upscaling: "Upscaling",
 };
+
+const ENGINE_LABELS: Record<string, string> = {
+  "watermark-lama": "LaMa",
+  "watermark-diffueraser": "DiffuEraser",
+  "mosaic-kukkiri-kiyo-v4": "kukkiri kiyo-v4",
+  "mosaic-kukkiri-kiyo-ltx-v12": "kukkiri kiyo-ltx-v1.2 (LTX-2.5)",
+  "upscale-tspan": "TSPAN",
+  "upscale-seedvr2-3b": "SeedVR2 3B FP8",
+  "upscale-seedvr2-7b": "SeedVR2 7B",
+};
+
+function isValidFourNPlusOne(value: number): boolean {
+  return Number.isInteger(value) && value >= 1 && (value - 1) % 4 === 0;
+}
 
 interface WorkbenchPageProps {
   engines: EngineCatalogItem[];
@@ -259,21 +308,43 @@ export default function WorkbenchPage({
     upscaling: false,
   });
 
+  const [watermarkEngineId, setWatermarkEngineId] =
+    useState<WatermarkEngineId>("watermark-lama");
   const [maskRegions, setMaskRegions] = useState<NormalizedMaskRegion[]>([]);
   const [selectedRegionIndex, setSelectedRegionIndex] = useState<number | null>(
     null
   );
   const [cropPadding, setCropPadding] = useState(64);
+  const [diffuChunkFrames, setDiffuChunkFrames] = useState(16);
+  const [diffuMaxImgSize, setDiffuMaxImgSize] = useState(960);
+  const [diffuInferenceSteps, setDiffuInferenceSteps] = useState(2);
+  const [diffuModelPath, setDiffuModelPath] = useState("");
   const [dryRunInpaint, setDryRunInpaint] = useState(false);
 
+  const [mosaicEngineId, setMosaicEngineId] = useState<MosaicEngineId>(
+    "mosaic-kukkiri-kiyo-v4"
+  );
   const [mosaicSensitivity, setMosaicSensitivity] =
     useState<MosaicSensitivity>("high");
+  const [ltxStagedMode, setLtxStagedMode] = useState<LtxStagedMode>("auto");
+  const [ltxStagedPasses, setLtxStagedPasses] = useState(3);
   const [dryRunRestore, setDryRunRestore] = useState(false);
 
+  const [upscaleEngineId, setUpscaleEngineId] =
+    useState<UpscaleEngineId>("upscale-tspan");
   const [tspanScale, setTspanScale] = useState<TspanScale>(2);
   const [tspanTileSize, setTspanTileSize] = useState(512);
   const [tspanTileOverlap, setTspanTileOverlap] = useState(32);
   const [tspanModelPath, setTspanModelPath] = useState("");
+  const [seedPrecision, setSeedPrecision] = useState<SeedVr2Precision>("fp8");
+  const [seedColorCorrection, setSeedColorCorrection] =
+    useState<SeedVr2ColorCorrection>("lab");
+  const [seedEncodeTile, setSeedEncodeTile] = useState(512);
+  const [seedDecodeTile, setSeedDecodeTile] = useState(512);
+  const [seedVaeOverlap, setSeedVaeOverlap] = useState(64);
+  const [seedBatchSize, setSeedBatchSize] = useState(5);
+  const [seedBlocksToSwap, setSeedBlocksToSwap] = useState(0);
+  const [seedModelPath, setSeedModelPath] = useState("");
   const [dryRunUpscale, setDryRunUpscale] = useState(false);
 
   const [subtitleEnabled, setSubtitleEnabled] = useState(false);
@@ -309,21 +380,111 @@ export default function WorkbenchPage({
 
   const hasManualPresetEditsRef = useRef(false);
 
-  const applyTierPresetsFromInfo = useCallback(
-    (info: HardwareTierInfo) => {
+  const applySeedVr2Preset = useCallback(
+    (
+      info: HardwareTierInfo,
+      engineId: "upscale-seedvr2-3b" | "upscale-seedvr2-7b",
+      includeScale = false
+    ) => {
+      const preset = info.recommended_params[engineId];
+      if (!preset) return;
+      if (includeScale && (preset.scale === 2 || preset.scale === 4)) {
+        setTspanScale(preset.scale);
+      }
+      if (
+        preset.precision === "fp8" ||
+        preset.precision === "bf16" ||
+        preset.precision === "fp16"
+      ) {
+        setSeedPrecision(preset.precision);
+      }
+      if (
+        preset.color_correction === "lab" ||
+        preset.color_correction === "none"
+      ) {
+        setSeedColorCorrection(preset.color_correction);
+      }
+      if (typeof preset.vae_encode_tile_size === "number") {
+        setSeedEncodeTile(preset.vae_encode_tile_size);
+      }
+      if (typeof preset.vae_decode_tile_size === "number") {
+        setSeedDecodeTile(preset.vae_decode_tile_size);
+      }
+      if (typeof preset.vae_overlap === "number") {
+        setSeedVaeOverlap(preset.vae_overlap);
+      }
+      if (
+        typeof preset.batch_size === "number" &&
+        isValidFourNPlusOne(preset.batch_size)
+      ) {
+        setSeedBatchSize(preset.batch_size);
+      }
+      if (typeof preset.blocks_to_swap === "number") {
+        setSeedBlocksToSwap(preset.blocks_to_swap);
+      }
+    },
+    []
+  );
+
+  const applyTierPresetsWithEngines = useCallback(
+    (
+      info: HardwareTierInfo,
+      enginesSelection: {
+        watermark: WatermarkEngineId;
+        mosaic: MosaicEngineId;
+        upscale: UpscaleEngineId;
+      }
+    ) => {
       const lamaPreset = info.recommended_params["watermark-lama"];
-      if (lamaPreset && typeof lamaPreset.crop_padding === "number") {
+      const diffuPreset = info.recommended_params["watermark-diffueraser"];
+      if (
+        enginesSelection.watermark === "watermark-diffueraser" &&
+        diffuPreset &&
+        typeof diffuPreset.crop_padding === "number"
+      ) {
+        setCropPadding(diffuPreset.crop_padding);
+      } else if (lamaPreset && typeof lamaPreset.crop_padding === "number") {
         setCropPadding(lamaPreset.crop_padding);
       }
-      const kukkiriPreset = info.recommended_params["mosaic-kukkiri-kiyo-v4"];
-      if (
-        kukkiriPreset &&
-        (kukkiriPreset.sensitivity === "low" ||
-          kukkiriPreset.sensitivity === "medium" ||
-          kukkiriPreset.sensitivity === "high")
-      ) {
-        setMosaicSensitivity(kukkiriPreset.sensitivity);
+      if (diffuPreset) {
+        if (typeof diffuPreset.chunk_frames === "number") {
+          setDiffuChunkFrames(diffuPreset.chunk_frames);
+        }
+        if (typeof diffuPreset.max_img_size === "number") {
+          setDiffuMaxImgSize(diffuPreset.max_img_size);
+        }
+        if (typeof diffuPreset.num_inference_steps === "number") {
+          setDiffuInferenceSteps(diffuPreset.num_inference_steps);
+        }
       }
+
+      const kukkiriPreset = info.recommended_params["mosaic-kukkiri-kiyo-v4"];
+      const ltxPreset = info.recommended_params["mosaic-kukkiri-kiyo-ltx-v12"];
+      const activeMosaicPreset =
+        enginesSelection.mosaic === "mosaic-kukkiri-kiyo-ltx-v12"
+          ? ltxPreset
+          : kukkiriPreset;
+      if (
+        activeMosaicPreset &&
+        (activeMosaicPreset.sensitivity === "low" ||
+          activeMosaicPreset.sensitivity === "medium" ||
+          activeMosaicPreset.sensitivity === "high")
+      ) {
+        setMosaicSensitivity(activeMosaicPreset.sensitivity);
+      }
+      if (ltxPreset) {
+        if (
+          ltxPreset.staged_mode === "auto" ||
+          ltxPreset.staged_mode === "single" ||
+          ltxPreset.staged_mode === "staged"
+        ) {
+          setLtxStagedMode(ltxPreset.staged_mode);
+        }
+        if (typeof ltxPreset.staged_passes === "number") {
+          setLtxStagedPasses(ltxPreset.staged_passes);
+        }
+      }
+
       const tspanPreset = info.recommended_params["upscale-tspan"];
       if (tspanPreset) {
         if (tspanPreset.scale === 2 || tspanPreset.scale === 4) {
@@ -336,10 +497,50 @@ export default function WorkbenchPage({
           setTspanTileOverlap(tspanPreset.tile_overlap);
         }
       }
+
+      if (
+        enginesSelection.upscale === "upscale-seedvr2-3b" ||
+        enginesSelection.upscale === "upscale-seedvr2-7b"
+      ) {
+        applySeedVr2Preset(info, enginesSelection.upscale, true);
+      } else {
+        applySeedVr2Preset(info, "upscale-seedvr2-3b", true);
+      }
     },
-    []
+    [applySeedVr2Preset]
   );
 
+  const applyTierPresetsFromInfo = useCallback(
+    (info: HardwareTierInfo) => {
+      applyTierPresetsWithEngines(info, {
+        watermark: watermarkEngineId,
+        mosaic: mosaicEngineId,
+        upscale: upscaleEngineId,
+      });
+    },
+    [
+      applyTierPresetsWithEngines,
+      mosaicEngineId,
+      upscaleEngineId,
+      watermarkEngineId,
+    ]
+  );
+
+  const selectedEngineIdForStage = useCallback(
+    (stage: VideoStage): string => {
+      switch (stage) {
+        case "watermark_removal":
+          return watermarkEngineId;
+        case "mosaic_restoration":
+          return mosaicEngineId;
+        case "upscaling":
+          return upscaleEngineId;
+      }
+    },
+    [mosaicEngineId, upscaleEngineId, watermarkEngineId]
+  );
+
+  // Detect once on mount so switching stage engines does not re-query GPU telemetry.
   useEffect(() => {
     let active = true;
     void detectHardwareTier()
@@ -347,7 +548,11 @@ export default function WorkbenchPage({
         if (!active) return;
         setHardwareTierInfo(info);
         if (!hasManualPresetEditsRef.current) {
-          applyTierPresetsFromInfo(info);
+          applyTierPresetsWithEngines(info, {
+            watermark: "watermark-lama",
+            mosaic: "mosaic-kukkiri-kiyo-v4",
+            upscale: "upscale-tspan",
+          });
         }
       })
       .catch(() => {
@@ -356,7 +561,7 @@ export default function WorkbenchPage({
     return () => {
       active = false;
     };
-  }, [applyTierPresetsFromInfo]);
+  }, [applyTierPresetsWithEngines]);
 
   const startPanel = useResizable({
     defaultSize: 300,
@@ -441,7 +646,9 @@ export default function WorkbenchPage({
 
   const missingActiveEngines = useMemo(
     () => {
-      const ids = activeStageOrder.map((stage) => STAGE_META[stage].engineId);
+      const ids = activeStageOrder.map((stage) =>
+        selectedEngineIdForStage(stage)
+      );
       if (subtitleEnabled) {
         ids.push(sttEngineId);
       }
@@ -451,7 +658,13 @@ export default function WorkbenchPage({
           Boolean(engine && !engine.installed)
         );
     },
-    [activeStageOrder, enginesById, sttEngineId, subtitleEnabled]
+    [
+      activeStageOrder,
+      enginesById,
+      selectedEngineIdForStage,
+      sttEngineId,
+      subtitleEnabled,
+    ]
   );
 
   const hasRunningJob = useMemo(
@@ -467,7 +680,7 @@ export default function WorkbenchPage({
       `Applied Hardware Tier (${hardwareTierInfo.tier_label}) recommended VRAM presets`
     );
     showToast({
-      body: `Applied ${hardwareTierInfo.tier_label} tier presets (crop padding, sensitivity, TSPAN tile size).`,
+      body: `Applied ${hardwareTierInfo.tier_label} tier presets across all 7 video Engines.`,
       uniqueID: "tier-presets-applied",
     });
   };
@@ -727,7 +940,37 @@ export default function WorkbenchPage({
       return;
     }
     if (
+      enabledStages.watermark_removal &&
+      watermarkEngineId === "watermark-diffueraser" &&
+      (diffuChunkFrames < 1 ||
+        diffuChunkFrames > 64 ||
+        diffuMaxImgSize < 256 ||
+        diffuMaxImgSize > 4096 ||
+        diffuInferenceSteps < 1 ||
+        diffuInferenceSteps > 50)
+    ) {
+      showToast({
+        body: "DiffuEraser requires chunk_frames 1..64, max_img_size 256..4096, and inference steps 1..50.",
+        type: "error",
+        uniqueID: "job-invalid-diffueraser",
+      });
+      return;
+    }
+    if (
+      enabledStages.mosaic_restoration &&
+      mosaicEngineId === "mosaic-kukkiri-kiyo-ltx-v12" &&
+      (ltxStagedPasses < 1 || ltxStagedPasses > 8)
+    ) {
+      showToast({
+        body: "kukkiri kiyo-ltx-v1.2 staged_passes must be between 1 and 8.",
+        type: "error",
+        uniqueID: "job-invalid-ltx",
+      });
+      return;
+    }
+    if (
       enabledStages.upscaling &&
+      upscaleEngineId === "upscale-tspan" &&
       (tspanTileSize < 64 ||
         tspanTileSize > 2048 ||
         tspanTileOverlap < 0 ||
@@ -739,6 +982,34 @@ export default function WorkbenchPage({
         uniqueID: "job-invalid-tspan",
       });
       return;
+    }
+    if (
+      enabledStages.upscaling &&
+      (upscaleEngineId === "upscale-seedvr2-3b" ||
+        upscaleEngineId === "upscale-seedvr2-7b")
+    ) {
+      const minTile = Math.min(seedEncodeTile, seedDecodeTile);
+      if (
+        seedEncodeTile < 128 ||
+        seedDecodeTile < 128 ||
+        seedVaeOverlap < 0 ||
+        seedVaeOverlap * 2 >= minTile
+      ) {
+        showToast({
+          body: "SeedVR2 VAE tile sizes must be >= 128 and vae_overlap must be less than min(encode, decode) / 2.",
+          type: "error",
+          uniqueID: "job-invalid-seedvr2-tile",
+        });
+        return;
+      }
+      if (!isValidFourNPlusOne(seedBatchSize)) {
+        showToast({
+          body: "SeedVR2 batch_size must satisfy 4n+1 (1, 5, 9, 13, 17, ...).",
+          type: "error",
+          uniqueID: "job-invalid-seedvr2-batch",
+        });
+        return;
+      }
     }
     if (useClipRange && clipEndMs <= clipStartMs) {
       showToast({
@@ -752,6 +1023,19 @@ export default function WorkbenchPage({
     const stages: VideoStageInput[] = activeStageOrder.map((stage) => {
       switch (stage) {
         case "watermark_removal":
+          if (watermarkEngineId === "watermark-diffueraser") {
+            return {
+              stage: "watermark_removal",
+              engine_id: "watermark-diffueraser",
+              mask_regions: maskRegions,
+              crop_padding: cropPadding,
+              chunk_frames: diffuChunkFrames,
+              max_img_size: diffuMaxImgSize,
+              num_inference_steps: diffuInferenceSteps,
+              model_path: diffuModelPath.trim() ? diffuModelPath.trim() : null,
+              dry_run_inpaint: dryRunInpaint,
+            };
+          }
           return {
             stage: "watermark_removal",
             engine_id: "watermark-lama",
@@ -760,6 +1044,18 @@ export default function WorkbenchPage({
             dry_run_inpaint: dryRunInpaint,
           };
         case "mosaic_restoration":
+          if (mosaicEngineId === "mosaic-kukkiri-kiyo-ltx-v12") {
+            return {
+              stage: "mosaic_restoration",
+              engine_id: "mosaic-kukkiri-kiyo-ltx-v12",
+              model: "kiyo-ltx-v1.2",
+              sensitivity: mosaicSensitivity,
+              staged_mode: ltxStagedMode,
+              staged_passes: ltxStagedPasses,
+              min_free_vram_mb: 7680,
+              dry_run_restore: dryRunRestore,
+            };
+          }
           return {
             stage: "mosaic_restoration",
             engine_id: "mosaic-kukkiri-kiyo-v4",
@@ -768,6 +1064,26 @@ export default function WorkbenchPage({
             dry_run_restore: dryRunRestore,
           };
         case "upscaling":
+          if (
+            upscaleEngineId === "upscale-seedvr2-3b" ||
+            upscaleEngineId === "upscale-seedvr2-7b"
+          ) {
+            return {
+              stage: "upscaling",
+              engine_id: upscaleEngineId,
+              scale: tspanScale,
+              precision: seedPrecision,
+              attention: "sdpa",
+              color_correction: seedColorCorrection,
+              vae_encode_tile_size: seedEncodeTile,
+              vae_decode_tile_size: seedDecodeTile,
+              vae_overlap: seedVaeOverlap,
+              batch_size: seedBatchSize,
+              blocks_to_swap: seedBlocksToSwap,
+              model_path: seedModelPath.trim() ? seedModelPath.trim() : null,
+              dry_run_upscale: dryRunUpscale,
+            };
+          }
           return {
             stage: "upscaling",
             engine_id: "upscale-tspan",
@@ -1614,10 +1930,11 @@ export default function WorkbenchPage({
                                     </HStack>
                                     <Text type="supporting" color="secondary">
                                       {[
-                                        ...activeStageOrder.map(
-                                          (stage, idx) =>
-                                            `${idx + 1}. ${STAGE_META[stage].title} (${STAGE_META[stage].engineName})`
-                                        ),
+                                        ...activeStageOrder.map((stage, idx) => {
+                                          const eid =
+                                            selectedEngineIdForStage(stage);
+                                          return `${idx + 1}. ${STAGE_TITLES[stage]} (${ENGINE_LABELS[eid] ?? eid})`;
+                                        }),
                                         ...(subtitleEnabled
                                           ? [`STT (${sttEngineId})`]
                                           : []),
@@ -1775,11 +2092,15 @@ export default function WorkbenchPage({
                                   <Divider />
 
                                   {stageOrder.map((stage, index) => {
-                                    const meta = STAGE_META[stage];
+                                    const title = STAGE_TITLES[stage];
+                                    const activeEngineId =
+                                      selectedEngineIdForStage(stage);
+                                    const activeEngineName =
+                                      ENGINE_LABELS[activeEngineId] ??
+                                      activeEngineId;
                                     const isEnabled = enabledStages[stage];
-                                    const engineItem = enginesById.get(
-                                      meta.engineId
-                                    );
+                                    const engineItem =
+                                      enginesById.get(activeEngineId);
                                     return (
                                       <VStack key={stage} gap={2}>
                                         <HStack
@@ -1789,8 +2110,8 @@ export default function WorkbenchPage({
                                         >
                                           <StackItem size="fill">
                                             <Switch
-                                              label={`${index + 1}. ${meta.title}`}
-                                              description={`${meta.engineName} (${meta.engineId})`}
+                                              label={`${index + 1}. ${title}`}
+                                              description={`${activeEngineName} (${activeEngineId})`}
                                               value={isEnabled}
                                               isDisabled={
                                                 isEnabled &&
@@ -1808,7 +2129,7 @@ export default function WorkbenchPage({
                                           </StackItem>
                                           <HStack gap={1} vAlign="center">
                                             <Button
-                                              label={`Move ${meta.title} up`}
+                                              label={`Move ${title} up`}
                                               size="sm"
                                               variant="ghost"
                                               isIconOnly
@@ -1824,7 +2145,7 @@ export default function WorkbenchPage({
                                               }
                                             />
                                             <Button
-                                              label={`Move ${meta.title} down`}
+                                              label={`Move ${title} down`}
                                               size="sm"
                                               variant="ghost"
                                               isIconOnly
@@ -1872,6 +2193,24 @@ export default function WorkbenchPage({
 
                                             {stage === "watermark_removal" && (
                                               <VStack gap={2}>
+                                                <Selector
+                                                  label="Watermark Engine"
+                                                  value={watermarkEngineId}
+                                                  onChange={(val) => {
+                                                    if (
+                                                      val ===
+                                                        "watermark-lama" ||
+                                                      val ===
+                                                        "watermark-diffueraser"
+                                                    ) {
+                                                      setWatermarkEngineId(val);
+                                                    }
+                                                  }}
+                                                  options={
+                                                    WATERMARK_ENGINE_OPTIONS
+                                                  }
+                                                  size="sm"
+                                                />
                                                 <Text
                                                   type="supporting"
                                                   color="secondary"
@@ -1894,6 +2233,66 @@ export default function WorkbenchPage({
                                                   size="sm"
                                                   isIntegerOnly
                                                 />
+                                                {watermarkEngineId ===
+                                                  "watermark-diffueraser" && (
+                                                  <VStack gap={2}>
+                                                    <NumberInput
+                                                      label="Chunk frames"
+                                                      value={diffuChunkFrames}
+                                                      onChange={(val) => {
+                                                        hasManualPresetEditsRef.current = true;
+                                                        setDiffuChunkFrames(
+                                                          val
+                                                        );
+                                                      }}
+                                                      min={1}
+                                                      max={64}
+                                                      step={1}
+                                                      size="sm"
+                                                      isIntegerOnly
+                                                    />
+                                                    <NumberInput
+                                                      label="Max image size"
+                                                      value={diffuMaxImgSize}
+                                                      onChange={(val) => {
+                                                        hasManualPresetEditsRef.current = true;
+                                                        setDiffuMaxImgSize(val);
+                                                      }}
+                                                      min={256}
+                                                      max={4096}
+                                                      step={64}
+                                                      units="px"
+                                                      size="sm"
+                                                      isIntegerOnly
+                                                    />
+                                                    <NumberInput
+                                                      label="Inference steps"
+                                                      value={
+                                                        diffuInferenceSteps
+                                                      }
+                                                      onChange={(val) => {
+                                                        hasManualPresetEditsRef.current = true;
+                                                        setDiffuInferenceSteps(
+                                                          val
+                                                        );
+                                                      }}
+                                                      min={1}
+                                                      max={50}
+                                                      step={1}
+                                                      size="sm"
+                                                      isIntegerOnly
+                                                    />
+                                                    <TextInput
+                                                      label="Model weights path (optional)"
+                                                      value={diffuModelPath}
+                                                      onChange={
+                                                        setDiffuModelPath
+                                                      }
+                                                      placeholder="Default app data cache"
+                                                      size="sm"
+                                                    />
+                                                  </VStack>
+                                                )}
                                                 <Switch
                                                   label="Dry-run inpaint (no weights)"
                                                   value={dryRunInpaint}
@@ -1908,6 +2307,22 @@ export default function WorkbenchPage({
                                             {stage === "mosaic_restoration" && (
                                               <VStack gap={2}>
                                                 <Selector
+                                                  label="Mosaic Engine"
+                                                  value={mosaicEngineId}
+                                                  onChange={(val) => {
+                                                    if (
+                                                      val ===
+                                                        "mosaic-kukkiri-kiyo-v4" ||
+                                                      val ===
+                                                        "mosaic-kukkiri-kiyo-ltx-v12"
+                                                    ) {
+                                                      setMosaicEngineId(val);
+                                                    }
+                                                  }}
+                                                  options={MOSAIC_ENGINE_OPTIONS}
+                                                  size="sm"
+                                                />
+                                                <Selector
                                                   label="Sensitivity"
                                                   value={mosaicSensitivity}
                                                   onChange={(val) => {
@@ -1921,7 +2336,49 @@ export default function WorkbenchPage({
                                                     }
                                                   }}
                                                   options={SENSITIVITY_OPTIONS}
+                                                  size="sm"
                                                 />
+                                                {mosaicEngineId ===
+                                                  "mosaic-kukkiri-kiyo-ltx-v12" && (
+                                                  <VStack gap={2}>
+                                                    <Banner
+                                                      status="warning"
+                                                      title="LTX-2.5 weights & memory"
+                                                      description="Approx. 17 GB weights download, 32 GB RAM recommended, LTX-2.x Community License."
+                                                    />
+                                                    <Selector
+                                                      label="Staged mode"
+                                                      value={ltxStagedMode}
+                                                      onChange={(val) => {
+                                                        if (
+                                                          val === "auto" ||
+                                                          val === "single" ||
+                                                          val === "staged"
+                                                        ) {
+                                                          hasManualPresetEditsRef.current = true;
+                                                          setLtxStagedMode(val);
+                                                        }
+                                                      }}
+                                                      options={
+                                                        LTX_STAGED_MODE_OPTIONS
+                                                      }
+                                                      size="sm"
+                                                    />
+                                                    <NumberInput
+                                                      label="Staged passes"
+                                                      value={ltxStagedPasses}
+                                                      onChange={(val) => {
+                                                        hasManualPresetEditsRef.current = true;
+                                                        setLtxStagedPasses(val);
+                                                      }}
+                                                      min={1}
+                                                      max={8}
+                                                      step={1}
+                                                      size="sm"
+                                                      isIntegerOnly
+                                                    />
+                                                  </VStack>
+                                                )}
                                                 <Switch
                                                   label="Dry-run restore (no weights)"
                                                   value={dryRunRestore}
@@ -1936,6 +2393,38 @@ export default function WorkbenchPage({
                                             {stage === "upscaling" && (
                                               <VStack gap={2}>
                                                 <Selector
+                                                  label="Upscale Engine"
+                                                  value={upscaleEngineId}
+                                                  onChange={(val) => {
+                                                    if (
+                                                      val === "upscale-tspan" ||
+                                                      val ===
+                                                        "upscale-seedvr2-3b" ||
+                                                      val ===
+                                                        "upscale-seedvr2-7b"
+                                                    ) {
+                                                      setUpscaleEngineId(val);
+                                                      if (
+                                                        hardwareTierInfo &&
+                                                        (val ===
+                                                          "upscale-seedvr2-3b" ||
+                                                          val ===
+                                                            "upscale-seedvr2-7b")
+                                                      ) {
+                                                        applySeedVr2Preset(
+                                                          hardwareTierInfo,
+                                                          val,
+                                                          false
+                                                        );
+                                                      }
+                                                    }
+                                                  }}
+                                                  options={
+                                                    UPSCALE_ENGINE_OPTIONS
+                                                  }
+                                                  size="sm"
+                                                />
+                                                <Selector
                                                   label="Upscale Factor"
                                                   value={String(tspanScale)}
                                                   onChange={(val) => {
@@ -1945,47 +2434,196 @@ export default function WorkbenchPage({
                                                     ) {
                                                       hasManualPresetEditsRef.current = true;
                                                       setTspanScale(
-                                                        Number(val) as TspanScale
+                                                        Number(
+                                                          val
+                                                        ) as TspanScale
                                                       );
                                                     }
                                                   }}
                                                   options={SCALE_OPTIONS}
-                                                />
-                                                <NumberInput
-                                                  label="Tile size"
-                                                  value={tspanTileSize}
-                                                  onChange={(val) => {
-                                                    hasManualPresetEditsRef.current = true;
-                                                    setTspanTileSize(val);
-                                                  }}
-                                                  min={64}
-                                                  max={2048}
-                                                  step={64}
-                                                  units="px"
-                                                  size="sm"
-                                                  isIntegerOnly
-                                                />
-                                                <NumberInput
-                                                  label="Tile overlap"
-                                                  value={tspanTileOverlap}
-                                                  onChange={(val) => {
-                                                    hasManualPresetEditsRef.current = true;
-                                                    setTspanTileOverlap(val);
-                                                  }}
-                                                  min={0}
-                                                  max={1023}
-                                                  step={8}
-                                                  units="px"
-                                                  size="sm"
-                                                  isIntegerOnly
-                                                />
-                                                <TextInput
-                                                  label="Model weights path (optional)"
-                                                  value={tspanModelPath}
-                                                  onChange={setTspanModelPath}
-                                                  placeholder="Default app data cache"
                                                   size="sm"
                                                 />
+                                                {upscaleEngineId ===
+                                                "upscale-tspan" ? (
+                                                  <VStack gap={2}>
+                                                    <NumberInput
+                                                      label="Tile size"
+                                                      value={tspanTileSize}
+                                                      onChange={(val) => {
+                                                        hasManualPresetEditsRef.current = true;
+                                                        setTspanTileSize(val);
+                                                      }}
+                                                      min={64}
+                                                      max={2048}
+                                                      step={64}
+                                                      units="px"
+                                                      size="sm"
+                                                      isIntegerOnly
+                                                    />
+                                                    <NumberInput
+                                                      label="Tile overlap"
+                                                      value={tspanTileOverlap}
+                                                      onChange={(val) => {
+                                                        hasManualPresetEditsRef.current = true;
+                                                        setTspanTileOverlap(
+                                                          val
+                                                        );
+                                                      }}
+                                                      min={0}
+                                                      max={1023}
+                                                      step={8}
+                                                      units="px"
+                                                      size="sm"
+                                                      isIntegerOnly
+                                                    />
+                                                    <TextInput
+                                                      label="Model weights path (optional)"
+                                                      value={tspanModelPath}
+                                                      onChange={
+                                                        setTspanModelPath
+                                                      }
+                                                      placeholder="Default app data cache"
+                                                      size="sm"
+                                                    />
+                                                  </VStack>
+                                                ) : (
+                                                  <VStack gap={2}>
+                                                    <Banner
+                                                      status="info"
+                                                      title="SeedVR2 runtime & 16 GB VRAM note"
+                                                      description="Keep VAE decode tile <= 512 on 16 GB VRAM. Real inference requires the NumZ SeedVR2 runtime package and local model weights."
+                                                    />
+                                                    <Selector
+                                                      label="Precision"
+                                                      value={seedPrecision}
+                                                      onChange={(val) => {
+                                                        if (
+                                                          val === "fp8" ||
+                                                          val === "bf16" ||
+                                                          val === "fp16"
+                                                        ) {
+                                                          hasManualPresetEditsRef.current = true;
+                                                          setSeedPrecision(val);
+                                                        }
+                                                      }}
+                                                      options={
+                                                        SEEDVR2_PRECISION_OPTIONS
+                                                      }
+                                                      size="sm"
+                                                    />
+                                                    <Selector
+                                                      label="Color correction"
+                                                      value={
+                                                        seedColorCorrection
+                                                      }
+                                                      onChange={(val) => {
+                                                        if (
+                                                          val === "lab" ||
+                                                          val === "none"
+                                                        ) {
+                                                          hasManualPresetEditsRef.current = true;
+                                                          setSeedColorCorrection(
+                                                            val
+                                                          );
+                                                        }
+                                                      }}
+                                                      options={
+                                                        SEEDVR2_COLOR_CORRECTION_OPTIONS
+                                                      }
+                                                      size="sm"
+                                                    />
+                                                    <NumberInput
+                                                      label="VAE encode tile size"
+                                                      value={seedEncodeTile}
+                                                      onChange={(val) => {
+                                                        hasManualPresetEditsRef.current = true;
+                                                        setSeedEncodeTile(val);
+                                                      }}
+                                                      min={128}
+                                                      max={2048}
+                                                      step={64}
+                                                      units="px"
+                                                      size="sm"
+                                                      isIntegerOnly
+                                                    />
+                                                    <NumberInput
+                                                      label="VAE decode tile size"
+                                                      value={seedDecodeTile}
+                                                      onChange={(val) => {
+                                                        hasManualPresetEditsRef.current = true;
+                                                        setSeedDecodeTile(val);
+                                                      }}
+                                                      min={128}
+                                                      max={2048}
+                                                      step={64}
+                                                      units="px"
+                                                      size="sm"
+                                                      isIntegerOnly
+                                                    />
+                                                    <NumberInput
+                                                      label="VAE overlap"
+                                                      value={seedVaeOverlap}
+                                                      onChange={(val) => {
+                                                        hasManualPresetEditsRef.current = true;
+                                                        setSeedVaeOverlap(val);
+                                                      }}
+                                                      min={0}
+                                                      max={511}
+                                                      step={16}
+                                                      units="px"
+                                                      size="sm"
+                                                      isIntegerOnly
+                                                    />
+                                                    <Selector
+                                                      label="Batch size (4n+1)"
+                                                      value={String(
+                                                        seedBatchSize
+                                                      )}
+                                                      onChange={(val) => {
+                                                        const parsed =
+                                                          Number(val);
+                                                        if (
+                                                          isValidFourNPlusOne(
+                                                            parsed
+                                                          )
+                                                        ) {
+                                                          hasManualPresetEditsRef.current = true;
+                                                          setSeedBatchSize(
+                                                            parsed
+                                                          );
+                                                        }
+                                                      }}
+                                                      options={
+                                                        SEEDVR2_BATCH_SIZE_OPTIONS
+                                                      }
+                                                      size="sm"
+                                                    />
+                                                    <NumberInput
+                                                      label="Blocks to swap"
+                                                      value={seedBlocksToSwap}
+                                                      onChange={(val) => {
+                                                        hasManualPresetEditsRef.current = true;
+                                                        setSeedBlocksToSwap(
+                                                          val
+                                                        );
+                                                      }}
+                                                      min={0}
+                                                      max={32}
+                                                      step={1}
+                                                      size="sm"
+                                                      isIntegerOnly
+                                                    />
+                                                    <TextInput
+                                                      label="Model weights path (optional)"
+                                                      value={seedModelPath}
+                                                      onChange={
+                                                        setSeedModelPath
+                                                      }
+                                                      placeholder="Default app data cache"
+                                                      size="sm"
+                                                    />
+                                                  </VStack>
+                                                )}
                                                 <Switch
                                                   label="Dry-run upscale (bicubic)"
                                                   value={dryRunUpscale}

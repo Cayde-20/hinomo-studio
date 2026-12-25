@@ -19,10 +19,13 @@ use hinomo_runtime::{
     persistence::{SqliteStore, StoredTranslationProfile},
     pipeline::{
         attach_subtitle_pipeline, build_subtitle_only_job, build_video_pipeline_job,
-        MosaicKukkiriParams, PreviewSampleRequest, SttEngineParams, SubtitleJobSpec,
-        UpscaleTspanParams, VideoPipelineJobSpec, VideoStageSpec, WatermarkLamaParams,
-        MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, STT_KOTOBA_WHISPER_ENGINE_ID, STT_WHISPERX_ENGINE_ID,
-        UPSCALE_TSPAN_ENGINE_ID, WATERMARK_LAMA_ENGINE_ID,
+        MosaicKukkiriLtxParams, MosaicKukkiriParams, PreviewSampleRequest, SttEngineParams,
+        SubtitleJobSpec, UpscaleSeedVr2Params, UpscaleTspanParams, VideoPipelineJobSpec,
+        VideoStageSpec, WatermarkDiffuEraserParams, WatermarkLamaParams,
+        MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, MOSAIC_KUKKIRI_LTX_ENGINE_ID,
+        STT_KOTOBA_WHISPER_ENGINE_ID, STT_WHISPERX_ENGINE_ID, UPSCALE_SEEDVR2_3B_ENGINE_ID,
+        UPSCALE_SEEDVR2_7B_ENGINE_ID, UPSCALE_TSPAN_ENGINE_ID, WATERMARK_DIFFUERASER_ENGINE_ID,
+        WATERMARK_LAMA_ENGINE_ID,
     },
     scheduler::{
         FinalEncodeConfig, JobHandle, JobProgressUpdate, NoCompletionHook, Scheduler,
@@ -164,6 +167,14 @@ pub enum VideoStageInput {
         #[serde(default)]
         crop_padding: Option<u32>,
         #[serde(default)]
+        chunk_frames: Option<u32>,
+        #[serde(default)]
+        max_img_size: Option<u32>,
+        #[serde(default)]
+        num_inference_steps: Option<u32>,
+        #[serde(default)]
+        model_path: Option<PathBuf>,
+        #[serde(default)]
         dry_run_inpaint: bool,
     },
     MosaicRestoration {
@@ -173,6 +184,12 @@ pub enum VideoStageInput {
         model: Option<String>,
         #[serde(default)]
         sensitivity: Option<String>,
+        #[serde(default)]
+        staged_mode: Option<String>,
+        #[serde(default)]
+        staged_passes: Option<u32>,
+        #[serde(default)]
+        min_free_vram_mb: Option<u64>,
         #[serde(default)]
         dry_run_restore: bool,
     },
@@ -185,6 +202,22 @@ pub enum VideoStageInput {
         tile_size: Option<u32>,
         #[serde(default)]
         tile_overlap: Option<u32>,
+        #[serde(default)]
+        precision: Option<String>,
+        #[serde(default)]
+        attention: Option<String>,
+        #[serde(default)]
+        color_correction: Option<String>,
+        #[serde(default)]
+        vae_encode_tile_size: Option<u32>,
+        #[serde(default)]
+        vae_decode_tile_size: Option<u32>,
+        #[serde(default)]
+        vae_overlap: Option<u32>,
+        #[serde(default)]
+        batch_size: Option<u32>,
+        #[serde(default)]
+        blocks_to_swap: Option<u32>,
         #[serde(default)]
         model_path: Option<PathBuf>,
         #[serde(default)]
@@ -389,9 +422,12 @@ fn preset_map_for_tier(
     let mut map = BTreeMap::new();
     for engine_id in [
         WATERMARK_LAMA_ENGINE_ID,
+        WATERMARK_DIFFUERASER_ENGINE_ID,
         MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID,
+        MOSAIC_KUKKIRI_LTX_ENGINE_ID,
         UPSCALE_TSPAN_ENGINE_ID,
-        "upscale-seedvr2-3b",
+        UPSCALE_SEEDVR2_3B_ENGINE_ID,
+        UPSCALE_SEEDVR2_7B_ENGINE_ID,
     ] {
         map.insert(engine_id.to_owned(), recommended_params(engine_id, tier));
     }
@@ -487,6 +523,7 @@ pub struct AppRuntime {
     gpu_monitor: Arc<dyn GpuMonitor>,
     media_tools: MediaTools,
     jobs: Arc<Mutex<HashMap<String, ActiveJob>>>,
+    profile_lock: Mutex<()>,
     next_job_order: AtomicU64,
     engine_command_overrides: HashMap<String, EngineCommand>,
 }
@@ -590,6 +627,7 @@ impl AppRuntime {
             gpu_monitor,
             media_tools,
             jobs: Arc::new(Mutex::new(HashMap::new())),
+            profile_lock: Mutex::new(()),
             next_job_order: AtomicU64::new(1),
             engine_command_overrides,
         })
@@ -795,6 +833,10 @@ impl AppRuntime {
             );
         }
 
+        let _profile_guard = self
+            .profile_lock
+            .lock()
+            .map_err(|_| "translation profile lock poisoned".to_owned())?;
         let existing = self
             .sqlite
             .load_translation_profile(&id)
@@ -877,6 +919,10 @@ impl AppRuntime {
     }
 
     pub fn delete_translation_profile(&self, id: &str) -> Result<bool, String> {
+        let _profile_guard = self
+            .profile_lock
+            .lock()
+            .map_err(|_| "translation profile lock poisoned".to_owned())?;
         let Some(existing) = self
             .sqlite
             .load_translation_profile(id)
@@ -1125,6 +1171,10 @@ impl AppRuntime {
                 engine_id: WATERMARK_LAMA_ENGINE_ID.to_owned(),
                 mask_regions: input.mask_regions.clone(),
                 crop_padding: Some(input.crop_padding),
+                chunk_frames: None,
+                max_img_size: None,
+                num_inference_steps: None,
+                model_path: None,
                 dry_run_inpaint: input.dry_run_inpaint,
             }]
         } else {
@@ -1139,160 +1189,448 @@ impl AppRuntime {
                     engine_id,
                     mask_regions,
                     crop_padding,
+                    chunk_frames,
+                    max_img_size,
+                    num_inference_steps,
+                    model_path,
                     dry_run_inpaint,
-                } => {
-                    if engine_id != WATERMARK_LAMA_ENGINE_ID {
-                        return Err(format!("unsupported watermark Engine: {engine_id}"));
+                } => match engine_id.as_str() {
+                    WATERMARK_LAMA_ENGINE_ID => {
+                        let command = self.resolve_engine_command(&engine_id)?;
+                        let effective_padding = crop_padding.unwrap_or_else(|| {
+                            input
+                                .hardware_tier
+                                .and_then(|tier| {
+                                    recommended_params(WATERMARK_LAMA_ENGINE_ID, tier)
+                                        .get("crop_padding")
+                                        .and_then(serde_json::Value::as_u64)
+                                })
+                                .unwrap_or(64) as u32
+                        });
+                        WatermarkLamaParams {
+                            mask_regions: mask_regions.clone(),
+                            crop_padding: effective_padding,
+                            dry_run_inpaint,
+                        }
+                        .validate()
+                        .map_err(|error| error.to_string())?;
+                        let mut params = serde_json::Map::new();
+                        params.insert("mask_regions".into(), serde_json::json!(mask_regions));
+                        if let Some(padding) = crop_padding {
+                            params.insert("crop_padding".into(), serde_json::json!(padding));
+                        }
+                        params.insert("dry_run_inpaint".into(), serde_json::json!(dry_run_inpaint));
+                        let mut spec = VideoStageSpec::custom(
+                            Stage::WatermarkRemoval,
+                            engine_id,
+                            command,
+                            params,
+                        );
+                        spec.artifact_name = Some(PathBuf::from("watermark-lama.mkv"));
+                        order.push(Stage::WatermarkRemoval);
+                        specs.push(spec);
                     }
-                    let command = self.resolve_engine_command(&engine_id)?;
-                    let effective_padding = crop_padding.unwrap_or_else(|| {
-                        input
+                    WATERMARK_DIFFUERASER_ENGINE_ID => {
+                        let command = self.resolve_engine_command(&engine_id)?;
+                        let defaults = input
                             .hardware_tier
-                            .and_then(|tier| {
-                                recommended_params(WATERMARK_LAMA_ENGINE_ID, tier)
-                                    .get("crop_padding")
-                                    .and_then(serde_json::Value::as_u64)
-                            })
-                            .unwrap_or(64) as u32
-                    });
-                    WatermarkLamaParams {
-                        mask_regions: mask_regions.clone(),
-                        crop_padding: effective_padding,
-                        dry_run_inpaint,
+                            .map(|tier| recommended_params(WATERMARK_DIFFUERASER_ENGINE_ID, tier))
+                            .unwrap_or_default();
+                        let effective_padding = crop_padding.unwrap_or_else(|| {
+                            defaults
+                                .get("crop_padding")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(64) as u32
+                        });
+                        let effective_chunk = chunk_frames.unwrap_or_else(|| {
+                            defaults
+                                .get("chunk_frames")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(16) as u32
+                        });
+                        let effective_max_img = max_img_size.unwrap_or_else(|| {
+                            defaults
+                                .get("max_img_size")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(960) as u32
+                        });
+                        let effective_steps = num_inference_steps.unwrap_or_else(|| {
+                            defaults
+                                .get("num_inference_steps")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(2) as u32
+                        });
+                        if let Some(path) = &model_path {
+                            if path.as_os_str().is_empty() {
+                                return Err("DiffuEraser model_path cannot be empty".to_owned());
+                            }
+                        }
+                        WatermarkDiffuEraserParams {
+                            mask_regions: mask_regions.clone(),
+                            crop_padding: effective_padding,
+                            chunk_frames: effective_chunk,
+                            max_img_size: effective_max_img,
+                            num_inference_steps: effective_steps,
+                            dry_run_inpaint,
+                        }
+                        .validate()
+                        .map_err(|error| error.to_string())?;
+                        let mut params = serde_json::Map::new();
+                        params.insert("mask_regions".into(), serde_json::json!(mask_regions));
+                        if let Some(padding) = crop_padding {
+                            params.insert("crop_padding".into(), serde_json::json!(padding));
+                        }
+                        if let Some(frames) = chunk_frames {
+                            params.insert("chunk_frames".into(), serde_json::json!(frames));
+                        }
+                        if let Some(size) = max_img_size {
+                            params.insert("max_img_size".into(), serde_json::json!(size));
+                        }
+                        if let Some(steps) = num_inference_steps {
+                            params.insert("num_inference_steps".into(), serde_json::json!(steps));
+                        }
+                        if let Some(path) = model_path {
+                            params.insert(
+                                "model_path".into(),
+                                serde_json::json!(path.to_string_lossy()),
+                            );
+                        }
+                        params.insert("dry_run_inpaint".into(), serde_json::json!(dry_run_inpaint));
+                        let mut spec = VideoStageSpec::custom(
+                            Stage::WatermarkRemoval,
+                            engine_id,
+                            command,
+                            params,
+                        );
+                        spec.artifact_name = Some(PathBuf::from("watermark-diffueraser.mkv"));
+                        order.push(Stage::WatermarkRemoval);
+                        specs.push(spec);
                     }
-                    .validate()
-                    .map_err(|error| error.to_string())?;
-                    let mut params = serde_json::Map::new();
-                    params.insert("mask_regions".into(), serde_json::json!(mask_regions));
-                    if let Some(padding) = crop_padding {
-                        params.insert("crop_padding".into(), serde_json::json!(padding));
-                    }
-                    params.insert("dry_run_inpaint".into(), serde_json::json!(dry_run_inpaint));
-                    let mut spec =
-                        VideoStageSpec::custom(Stage::WatermarkRemoval, engine_id, command, params);
-                    spec.artifact_name = Some(PathBuf::from("watermark-lama.mkv"));
-                    order.push(Stage::WatermarkRemoval);
-                    specs.push(spec);
-                }
+                    other => return Err(format!("unsupported watermark Engine: {other}")),
+                },
                 VideoStageInput::MosaicRestoration {
                     engine_id,
                     model,
                     sensitivity,
+                    staged_mode,
+                    staged_passes,
+                    min_free_vram_mb,
                     dry_run_restore,
-                } => {
-                    if engine_id != MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID {
-                        return Err(format!("unsupported mosaic Engine: {engine_id}"));
+                } => match engine_id.as_str() {
+                    MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID => {
+                        let command = self.resolve_engine_command(&engine_id)?;
+                        let defaults = input
+                            .hardware_tier
+                            .map(|tier| recommended_params(MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, tier))
+                            .unwrap_or_default();
+                        let effective_model = model.clone().unwrap_or_else(|| {
+                            defaults
+                                .get("model")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("kiyo-v4")
+                                .to_owned()
+                        });
+                        let effective_sensitivity = sensitivity.clone().unwrap_or_else(|| {
+                            defaults
+                                .get("sensitivity")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("high")
+                                .to_owned()
+                        });
+                        MosaicKukkiriParams {
+                            model: effective_model,
+                            sensitivity: effective_sensitivity,
+                            dry_run_restore,
+                        }
+                        .validate()
+                        .map_err(|error| error.to_string())?;
+                        let mut params = serde_json::Map::new();
+                        if let Some(model) = model {
+                            params.insert("model".into(), serde_json::json!(model));
+                        }
+                        if let Some(sensitivity) = sensitivity {
+                            params.insert("sensitivity".into(), serde_json::json!(sensitivity));
+                        }
+                        params.insert("dry_run_restore".into(), serde_json::json!(dry_run_restore));
+                        let mut spec = VideoStageSpec::custom(
+                            Stage::MosaicRestoration,
+                            engine_id,
+                            command,
+                            params,
+                        );
+                        spec.artifact_name = Some(PathBuf::from("mosaic-kukkiri-kiyo-v4.mkv"));
+                        order.push(Stage::MosaicRestoration);
+                        specs.push(spec);
                     }
-                    let command = self.resolve_engine_command(&engine_id)?;
-                    let defaults = input
-                        .hardware_tier
-                        .map(|tier| recommended_params(MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, tier))
-                        .unwrap_or_default();
-                    let effective_model = model.clone().unwrap_or_else(|| {
-                        defaults
-                            .get("model")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("kiyo-v4")
-                            .to_owned()
-                    });
-                    let effective_sensitivity = sensitivity.clone().unwrap_or_else(|| {
-                        defaults
-                            .get("sensitivity")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("high")
-                            .to_owned()
-                    });
-                    MosaicKukkiriParams {
-                        model: effective_model,
-                        sensitivity: effective_sensitivity,
-                        dry_run_restore,
+                    MOSAIC_KUKKIRI_LTX_ENGINE_ID => {
+                        let command = self.resolve_engine_command(&engine_id)?;
+                        let defaults = input
+                            .hardware_tier
+                            .map(|tier| recommended_params(MOSAIC_KUKKIRI_LTX_ENGINE_ID, tier))
+                            .unwrap_or_default();
+                        let effective_model = model.clone().unwrap_or_else(|| {
+                            defaults
+                                .get("model")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("kiyo-ltx-v1.2")
+                                .to_owned()
+                        });
+                        let effective_sensitivity = sensitivity.clone().unwrap_or_else(|| {
+                            defaults
+                                .get("sensitivity")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("high")
+                                .to_owned()
+                        });
+                        let effective_staged_mode = staged_mode.clone().unwrap_or_else(|| {
+                            defaults
+                                .get("staged_mode")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("auto")
+                                .to_owned()
+                        });
+                        let effective_staged_passes = staged_passes.unwrap_or_else(|| {
+                            defaults
+                                .get("staged_passes")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(3) as u32
+                        });
+                        let effective_min_free_vram_mb = min_free_vram_mb.unwrap_or(7680);
+                        MosaicKukkiriLtxParams {
+                            model: effective_model,
+                            sensitivity: effective_sensitivity,
+                            staged_mode: effective_staged_mode,
+                            staged_passes: effective_staged_passes,
+                            min_free_vram_mb: effective_min_free_vram_mb,
+                            dry_run_restore,
+                        }
+                        .validate()
+                        .map_err(|error| error.to_string())?;
+                        let mut params = serde_json::Map::new();
+                        params.insert(
+                            "model".into(),
+                            serde_json::json!(model.unwrap_or_else(|| "kiyo-ltx-v1.2".to_owned())),
+                        );
+                        if let Some(sensitivity) = sensitivity {
+                            params.insert("sensitivity".into(), serde_json::json!(sensitivity));
+                        }
+                        if let Some(mode) = staged_mode {
+                            params.insert("staged_mode".into(), serde_json::json!(mode));
+                        }
+                        if let Some(passes) = staged_passes {
+                            params.insert("staged_passes".into(), serde_json::json!(passes));
+                        }
+                        if let Some(min_vram) = min_free_vram_mb {
+                            params.insert("min_free_vram_mb".into(), serde_json::json!(min_vram));
+                        }
+                        params.insert("dry_run_restore".into(), serde_json::json!(dry_run_restore));
+                        let mut spec = VideoStageSpec::custom(
+                            Stage::MosaicRestoration,
+                            engine_id,
+                            command,
+                            params,
+                        );
+                        spec.artifact_name = Some(PathBuf::from("mosaic-kukkiri-kiyo-ltx-v12.mkv"));
+                        order.push(Stage::MosaicRestoration);
+                        specs.push(spec);
                     }
-                    .validate()
-                    .map_err(|error| error.to_string())?;
-                    let mut params = serde_json::Map::new();
-                    if let Some(model) = model {
-                        params.insert("model".into(), serde_json::json!(model));
-                    }
-                    if let Some(sensitivity) = sensitivity {
-                        params.insert("sensitivity".into(), serde_json::json!(sensitivity));
-                    }
-                    params.insert("dry_run_restore".into(), serde_json::json!(dry_run_restore));
-                    let mut spec = VideoStageSpec::custom(
-                        Stage::MosaicRestoration,
-                        engine_id,
-                        command,
-                        params,
-                    );
-                    spec.artifact_name = Some(PathBuf::from("mosaic-kukkiri-kiyo-v4.mkv"));
-                    order.push(Stage::MosaicRestoration);
-                    specs.push(spec);
-                }
+                    other => return Err(format!("unsupported mosaic Engine: {other}")),
+                },
                 VideoStageInput::Upscaling {
                     engine_id,
                     scale,
                     tile_size,
                     tile_overlap,
+                    precision,
+                    attention,
+                    color_correction,
+                    vae_encode_tile_size,
+                    vae_decode_tile_size,
+                    vae_overlap,
+                    batch_size,
+                    blocks_to_swap,
                     model_path,
                     dry_run_upscale,
-                } => {
-                    if engine_id != UPSCALE_TSPAN_ENGINE_ID {
-                        return Err(format!("unsupported upscaling Engine: {engine_id}"));
+                } => match engine_id.as_str() {
+                    UPSCALE_TSPAN_ENGINE_ID => {
+                        let command = self.resolve_engine_command(&engine_id)?;
+                        let defaults = input
+                            .hardware_tier
+                            .map(|tier| recommended_params(UPSCALE_TSPAN_ENGINE_ID, tier))
+                            .unwrap_or_default();
+                        let effective_scale = scale.unwrap_or_else(|| {
+                            defaults
+                                .get("scale")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(2) as u32
+                        });
+                        let effective_tile_size = tile_size.unwrap_or_else(|| {
+                            defaults
+                                .get("tile_size")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(512) as u32
+                        });
+                        let effective_tile_overlap = tile_overlap.unwrap_or_else(|| {
+                            defaults
+                                .get("tile_overlap")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(32) as u32
+                        });
+                        UpscaleTspanParams {
+                            scale: effective_scale,
+                            tile_size: effective_tile_size,
+                            tile_overlap: effective_tile_overlap,
+                            model_path: model_path.clone(),
+                            dry_run_upscale,
+                        }
+                        .validate()
+                        .map_err(|error| error.to_string())?;
+                        let mut params = serde_json::Map::new();
+                        if let Some(scale) = scale {
+                            params.insert("scale".into(), serde_json::json!(scale));
+                        }
+                        if let Some(tile_size) = tile_size {
+                            params.insert("tile_size".into(), serde_json::json!(tile_size));
+                        }
+                        if let Some(tile_overlap) = tile_overlap {
+                            params.insert("tile_overlap".into(), serde_json::json!(tile_overlap));
+                        }
+                        if let Some(path) = model_path {
+                            params.insert(
+                                "model_path".into(),
+                                serde_json::json!(path.to_string_lossy()),
+                            );
+                        }
+                        params.insert("dry_run_upscale".into(), serde_json::json!(dry_run_upscale));
+                        let mut spec =
+                            VideoStageSpec::custom(Stage::Upscaling, engine_id, command, params);
+                        spec.artifact_name = Some(PathBuf::from("upscale-tspan.mkv"));
+                        order.push(Stage::Upscaling);
+                        specs.push(spec);
                     }
-                    let command = self.resolve_engine_command(&engine_id)?;
-                    let defaults = input
-                        .hardware_tier
-                        .map(|tier| recommended_params(UPSCALE_TSPAN_ENGINE_ID, tier))
-                        .unwrap_or_default();
-                    let effective_scale = scale.unwrap_or_else(|| {
-                        defaults
-                            .get("scale")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(2) as u32
-                    });
-                    let effective_tile_size = tile_size.unwrap_or_else(|| {
-                        defaults
-                            .get("tile_size")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(512) as u32
-                    });
-                    let effective_tile_overlap = tile_overlap.unwrap_or_else(|| {
-                        defaults
-                            .get("tile_overlap")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(32) as u32
-                    });
-                    UpscaleTspanParams {
-                        scale: effective_scale,
-                        tile_size: effective_tile_size,
-                        tile_overlap: effective_tile_overlap,
-                        model_path: model_path.clone(),
-                        dry_run_upscale,
+                    UPSCALE_SEEDVR2_3B_ENGINE_ID | UPSCALE_SEEDVR2_7B_ENGINE_ID => {
+                        let command = self.resolve_engine_command(&engine_id)?;
+                        let is_7b = engine_id == UPSCALE_SEEDVR2_7B_ENGINE_ID;
+                        let defaults = input
+                            .hardware_tier
+                            .map(|tier| recommended_params(&engine_id, tier))
+                            .unwrap_or_default();
+                        let effective = UpscaleSeedVr2Params {
+                            scale: scale.unwrap_or_else(|| {
+                                defaults
+                                    .get("scale")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(2) as u32
+                            }),
+                            precision: precision.clone().unwrap_or_else(|| {
+                                defaults
+                                    .get("precision")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("fp8")
+                                    .to_owned()
+                            }),
+                            attention: attention.clone().unwrap_or_else(|| {
+                                defaults
+                                    .get("attention")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("sdpa")
+                                    .to_owned()
+                            }),
+                            color_correction: color_correction.clone().unwrap_or_else(|| {
+                                defaults
+                                    .get("color_correction")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("lab")
+                                    .to_owned()
+                            }),
+                            vae_encode_tile_size: vae_encode_tile_size.unwrap_or_else(|| {
+                                defaults
+                                    .get("vae_encode_tile_size")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(512) as u32
+                            }),
+                            vae_decode_tile_size: vae_decode_tile_size.unwrap_or_else(|| {
+                                defaults
+                                    .get("vae_decode_tile_size")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(512) as u32
+                            }),
+                            vae_overlap: vae_overlap.unwrap_or_else(|| {
+                                defaults
+                                    .get("vae_overlap")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(64) as u32
+                            }),
+                            batch_size: batch_size.unwrap_or_else(|| {
+                                defaults
+                                    .get("batch_size")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(if is_7b { 1 } else { 5 })
+                                    as u32
+                            }),
+                            blocks_to_swap: blocks_to_swap.unwrap_or_else(|| {
+                                defaults
+                                    .get("blocks_to_swap")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(if is_7b { 16 } else { 0 })
+                                    as u32
+                            }),
+                            model_path: model_path.clone(),
+                            dry_run_upscale,
+                        };
+                        effective.validate().map_err(|error| error.to_string())?;
+                        let mut params = serde_json::Map::new();
+                        params.insert("batch_constraint".into(), serde_json::json!("4n+1"));
+                        if let Some(scale) = scale {
+                            params.insert("scale".into(), serde_json::json!(scale));
+                        }
+                        if let Some(precision) = precision {
+                            params.insert("precision".into(), serde_json::json!(precision));
+                        }
+                        if let Some(attention) = attention {
+                            params.insert("attention".into(), serde_json::json!(attention));
+                        }
+                        if let Some(color_correction) = color_correction {
+                            params.insert(
+                                "color_correction".into(),
+                                serde_json::json!(color_correction),
+                            );
+                        }
+                        if let Some(tile) = vae_encode_tile_size {
+                            params.insert("vae_encode_tile_size".into(), serde_json::json!(tile));
+                        }
+                        if let Some(tile) = vae_decode_tile_size {
+                            params.insert("vae_decode_tile_size".into(), serde_json::json!(tile));
+                        }
+                        if let Some(overlap) = vae_overlap {
+                            params.insert("vae_overlap".into(), serde_json::json!(overlap));
+                        }
+                        if let Some(batch) = batch_size {
+                            params.insert("batch_size".into(), serde_json::json!(batch));
+                        }
+                        if let Some(swap) = blocks_to_swap {
+                            params.insert("blocks_to_swap".into(), serde_json::json!(swap));
+                        }
+                        if let Some(path) = model_path {
+                            params.insert(
+                                "model_path".into(),
+                                serde_json::json!(path.to_string_lossy()),
+                            );
+                        }
+                        params.insert("dry_run_upscale".into(), serde_json::json!(dry_run_upscale));
+                        let artifact_name = if is_7b {
+                            "upscale-seedvr2-7b.mkv"
+                        } else {
+                            "upscale-seedvr2-3b.mkv"
+                        };
+                        let mut spec =
+                            VideoStageSpec::custom(Stage::Upscaling, engine_id, command, params);
+                        spec.artifact_name = Some(PathBuf::from(artifact_name));
+                        order.push(Stage::Upscaling);
+                        specs.push(spec);
                     }
-                    .validate()
-                    .map_err(|error| error.to_string())?;
-                    let mut params = serde_json::Map::new();
-                    if let Some(scale) = scale {
-                        params.insert("scale".into(), serde_json::json!(scale));
-                    }
-                    if let Some(tile_size) = tile_size {
-                        params.insert("tile_size".into(), serde_json::json!(tile_size));
-                    }
-                    if let Some(tile_overlap) = tile_overlap {
-                        params.insert("tile_overlap".into(), serde_json::json!(tile_overlap));
-                    }
-                    if let Some(path) = model_path {
-                        params.insert(
-                            "model_path".into(),
-                            serde_json::json!(path.to_string_lossy()),
-                        );
-                    }
-                    params.insert("dry_run_upscale".into(), serde_json::json!(dry_run_upscale));
-                    let mut spec =
-                        VideoStageSpec::custom(Stage::Upscaling, engine_id, command, params);
-                    spec.artifact_name = Some(PathBuf::from("upscale-tspan.mkv"));
-                    order.push(Stage::Upscaling);
-                    specs.push(spec);
-                }
+                    other => return Err(format!("unsupported upscaling Engine: {other}")),
+                },
             }
         }
         let stage_order = StageOrder::new(order).map_err(|error| error.to_string())?;
@@ -2316,12 +2654,19 @@ mod tests {
                             engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
                             mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
                             crop_padding: Some(16),
+                            chunk_frames: None,
+                            max_img_size: None,
+                            num_inference_steps: None,
+                            model_path: None,
                             dry_run_inpaint: true,
                         },
                         VideoStageInput::MosaicRestoration {
                             engine_id: MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
                             model: Some("kiyo-v4".into()),
                             sensitivity: Some("high".into()),
+                            staged_mode: None,
+                            staged_passes: None,
+                            min_free_vram_mb: None,
                             dry_run_restore: true,
                         },
                         VideoStageInput::Upscaling {
@@ -2329,6 +2674,14 @@ mod tests {
                             scale: Some(2),
                             tile_size: Some(512),
                             tile_overlap: Some(32),
+                            precision: None,
+                            attention: None,
+                            color_correction: None,
+                            vae_encode_tile_size: None,
+                            vae_decode_tile_size: None,
+                            vae_overlap: None,
+                            batch_size: None,
+                            blocks_to_swap: None,
                             model_path: None,
                             dry_run_upscale: true,
                         },
@@ -2389,6 +2742,14 @@ mod tests {
                             scale: Some(2),
                             tile_size: Some(256),
                             tile_overlap: Some(32),
+                            precision: None,
+                            attention: None,
+                            color_correction: None,
+                            vae_encode_tile_size: None,
+                            vae_decode_tile_size: None,
+                            vae_overlap: None,
+                            batch_size: None,
+                            blocks_to_swap: None,
                             model_path: None,
                             dry_run_upscale: true,
                         },
@@ -2396,6 +2757,9 @@ mod tests {
                             engine_id: MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
                             model: Some("kiyo-v4".into()),
                             sensitivity: Some("medium".into()),
+                            staged_mode: None,
+                            staged_passes: None,
+                            min_free_vram_mb: None,
                             dry_run_restore: true,
                         },
                     ],
@@ -2543,12 +2907,19 @@ runpy.run_path({target:?}, run_name="__main__")
                             engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
                             mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
                             crop_padding: Some(16),
+                            chunk_frames: None,
+                            max_img_size: None,
+                            num_inference_steps: None,
+                            model_path: None,
                             dry_run_inpaint: true,
                         },
                         VideoStageInput::MosaicRestoration {
                             engine_id: MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
                             model: Some("kiyo-v4".into()),
                             sensitivity: Some("high".into()),
+                            staged_mode: None,
+                            staged_passes: None,
+                            min_free_vram_mb: None,
                             dry_run_restore: true,
                         },
                         VideoStageInput::Upscaling {
@@ -2556,6 +2927,14 @@ runpy.run_path({target:?}, run_name="__main__")
                             scale: Some(2),
                             tile_size: Some(512),
                             tile_overlap: Some(32),
+                            precision: None,
+                            attention: None,
+                            color_correction: None,
+                            vae_encode_tile_size: None,
+                            vae_decode_tile_size: None,
+                            vae_overlap: None,
+                            batch_size: None,
+                            blocks_to_swap: None,
                             model_path: None,
                             dry_run_upscale: true,
                         },
@@ -2741,12 +3120,19 @@ runpy.run_path({target:?}, run_name="__main__")
                             engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
                             mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
                             crop_padding: Some(16),
+                            chunk_frames: None,
+                            max_img_size: None,
+                            num_inference_steps: None,
+                            model_path: None,
                             dry_run_inpaint: true,
                         },
                         VideoStageInput::MosaicRestoration {
                             engine_id: MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
                             model: Some("kiyo-v4".into()),
                             sensitivity: Some("high".into()),
+                            staged_mode: None,
+                            staged_passes: None,
+                            min_free_vram_mb: None,
                             dry_run_restore: true,
                         },
                     ],
@@ -2913,6 +3299,14 @@ raise SystemExit(mod.run(session, mod.parse_request(spec)))
                         scale: None,
                         tile_size: None,
                         tile_overlap: None,
+                        precision: None,
+                        attention: None,
+                        color_correction: None,
+                        vae_encode_tile_size: None,
+                        vae_decode_tile_size: None,
+                        vae_overlap: None,
+                        batch_size: None,
+                        blocks_to_swap: None,
                         model_path: None,
                         dry_run_upscale: true,
                     }],
@@ -3031,12 +3425,19 @@ runpy.run_path({target:?}, run_name="__main__")
                                 engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
                                 mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
                                 crop_padding: Some(16),
+                                chunk_frames: None,
+                                max_img_size: None,
+                                num_inference_steps: None,
+                                model_path: None,
                                 dry_run_inpaint: true,
                             },
                             VideoStageInput::MosaicRestoration {
                                 engine_id: MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
                                 model: None,
                                 sensitivity: None,
+                                staged_mode: None,
+                                staged_passes: None,
+                                min_free_vram_mb: None,
                                 dry_run_restore: true,
                             },
                         ],
@@ -3150,6 +3551,9 @@ runpy.run_path({target:?}, run_name="__main__")
                                 engine_id: MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
                                 model: None,
                                 sensitivity: None,
+                                staged_mode: None,
+                                staged_passes: None,
+                                min_free_vram_mb: None,
                                 dry_run_restore: true,
                             }],
                             hardware_tier: Some(HardwareTier::Gb16),
@@ -3572,6 +3976,10 @@ runpy.run_path({target:?}, run_name="__main__")
                         engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
                         mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
                         crop_padding: Some(16),
+                        chunk_frames: None,
+                        max_img_size: None,
+                        num_inference_steps: None,
+                        model_path: None,
                         dry_run_inpaint: true,
                     }],
                     hardware_tier: None,
@@ -4037,12 +4445,19 @@ runpy.run_path({target:?}, run_name="__main__")
                             engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
                             mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
                             crop_padding: Some(16),
+                            chunk_frames: None,
+                            max_img_size: None,
+                            num_inference_steps: None,
+                            model_path: None,
                             dry_run_inpaint: true,
                         },
                         VideoStageInput::MosaicRestoration {
                             engine_id: MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
                             model: Some("kiyo-v4".into()),
                             sensitivity: Some("high".into()),
+                            staged_mode: None,
+                            staged_passes: None,
+                            min_free_vram_mb: None,
                             dry_run_restore: false,
                         },
                     ],
@@ -4107,5 +4522,321 @@ runpy.run_path({target:?}, run_name="__main__")
             runtime.sqlite.checkpoints(&submitted.id).unwrap(),
             cp_before
         );
+    }
+
+    #[tokio::test]
+    async fn m4_detect_hardware_tier_returns_all_seven_video_engine_presets() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::new(
+            dir.path().join("data"),
+            test_engines_dir(),
+            Arc::new(ReadyGpu),
+            Arc::new(StubUv),
+            MediaTools::default(),
+            None,
+        )
+        .unwrap();
+        let detected = runtime.detect_hardware_tier().await;
+        for engine_id in [
+            WATERMARK_LAMA_ENGINE_ID,
+            WATERMARK_DIFFUERASER_ENGINE_ID,
+            MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID,
+            MOSAIC_KUKKIRI_LTX_ENGINE_ID,
+            UPSCALE_TSPAN_ENGINE_ID,
+            UPSCALE_SEEDVR2_3B_ENGINE_ID,
+            UPSCALE_SEEDVR2_7B_ENGINE_ID,
+        ] {
+            assert!(
+                detected.recommended_params.contains_key(engine_id),
+                "missing preset for {engine_id}"
+            );
+            assert!(
+                !detected.recommended_params[engine_id].is_empty(),
+                "empty preset for {engine_id}"
+            );
+        }
+        assert_eq!(
+            detected.recommended_params[WATERMARK_DIFFUERASER_ENGINE_ID]["chunk_frames"],
+            16
+        );
+        assert_eq!(
+            detected.recommended_params[MOSAIC_KUKKIRI_LTX_ENGINE_ID]["model"],
+            "kiyo-ltx-v1.2"
+        );
+        assert_eq!(
+            detected.recommended_params[UPSCALE_SEEDVR2_7B_ENGINE_ID]["blocks_to_swap"],
+            16
+        );
+    }
+
+    #[test]
+    fn m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let engines_dir = test_engines_dir();
+        let py = python_for_tests();
+        let mut overrides = HashMap::new();
+        for id in [
+            WATERMARK_DIFFUERASER_ENGINE_ID,
+            MOSAIC_KUKKIRI_LTX_ENGINE_ID,
+            UPSCALE_SEEDVR2_3B_ENGINE_ID,
+            UPSCALE_SEEDVR2_7B_ENGINE_ID,
+        ] {
+            overrides.insert(
+                id.to_owned(),
+                EngineCommand {
+                    program: py.clone(),
+                    args: vec![engines_dir.join(id).join("entrypoint.py").into_os_string()],
+                },
+            );
+        }
+        let runtime = AppRuntime::new(
+            dir.path().join("data"),
+            engines_dir,
+            Arc::new(ReadyGpu),
+            Arc::new(StubUv),
+            MediaTools::default(),
+            None,
+        )
+        .unwrap()
+        .with_engine_command_overrides(overrides);
+
+        let base_input = |stages: Vec<VideoStageInput>| SubmitJobInput {
+            source_path: dir.path().join("src.mp4"),
+            output_directory: dir.path().join("out"),
+            clip_range: None,
+            stages,
+            hardware_tier: Some(HardwareTier::Gb16),
+            mask_regions: Vec::new(),
+            crop_padding: 64,
+            codec: NvencCodec::Hevc,
+            private_mode: false,
+            dry_run_inpaint: false,
+            subtitle: None,
+        };
+
+        let (_, specs_3b) = runtime
+            .build_stage_specs(&base_input(vec![
+                VideoStageInput::WatermarkRemoval {
+                    engine_id: WATERMARK_DIFFUERASER_ENGINE_ID.into(),
+                    mask_regions: vec![[0.1, 0.1, 0.2, 0.2]],
+                    crop_padding: Some(32),
+                    chunk_frames: Some(12),
+                    max_img_size: Some(720),
+                    num_inference_steps: Some(4),
+                    model_path: None,
+                    dry_run_inpaint: true,
+                },
+                VideoStageInput::MosaicRestoration {
+                    engine_id: MOSAIC_KUKKIRI_LTX_ENGINE_ID.into(),
+                    model: None,
+                    sensitivity: Some("medium".into()),
+                    staged_mode: Some("staged".into()),
+                    staged_passes: Some(3),
+                    min_free_vram_mb: Some(7680),
+                    dry_run_restore: true,
+                },
+                VideoStageInput::Upscaling {
+                    engine_id: UPSCALE_SEEDVR2_3B_ENGINE_ID.into(),
+                    scale: Some(2),
+                    tile_size: None,
+                    tile_overlap: None,
+                    precision: Some("fp8".into()),
+                    attention: Some("sdpa".into()),
+                    color_correction: Some("lab".into()),
+                    vae_encode_tile_size: Some(512),
+                    vae_decode_tile_size: Some(512),
+                    vae_overlap: Some(64),
+                    batch_size: Some(5),
+                    blocks_to_swap: Some(0),
+                    model_path: None,
+                    dry_run_upscale: true,
+                },
+            ]))
+            .unwrap();
+        assert_eq!(
+            specs_3b[0].artifact_name,
+            Some(PathBuf::from("watermark-diffueraser.mkv"))
+        );
+        assert_eq!(
+            specs_3b[1].artifact_name,
+            Some(PathBuf::from("mosaic-kukkiri-kiyo-ltx-v12.mkv"))
+        );
+        assert_eq!(specs_3b[1].params["model"], "kiyo-ltx-v1.2");
+        assert_eq!(
+            specs_3b[2].artifact_name,
+            Some(PathBuf::from("upscale-seedvr2-3b.mkv"))
+        );
+
+        let (_, specs_7b) = runtime
+            .build_stage_specs(&base_input(vec![VideoStageInput::Upscaling {
+                engine_id: UPSCALE_SEEDVR2_7B_ENGINE_ID.into(),
+                scale: Some(2),
+                tile_size: None,
+                tile_overlap: None,
+                precision: None,
+                attention: None,
+                color_correction: None,
+                vae_encode_tile_size: Some(512),
+                vae_decode_tile_size: Some(512),
+                vae_overlap: Some(64),
+                batch_size: Some(1),
+                blocks_to_swap: Some(16),
+                model_path: None,
+                dry_run_upscale: true,
+            }]))
+            .unwrap();
+        assert_eq!(
+            specs_7b[0].artifact_name,
+            Some(PathBuf::from("upscale-seedvr2-7b.mkv"))
+        );
+
+        // Reject invalid 4n+1 batch sizes for both SeedVR2 3B and 7B.
+        for engine_id in [UPSCALE_SEEDVR2_3B_ENGINE_ID, UPSCALE_SEEDVR2_7B_ENGINE_ID] {
+            let err = runtime
+                .build_stage_specs(&base_input(vec![VideoStageInput::Upscaling {
+                    engine_id: engine_id.into(),
+                    scale: Some(2),
+                    tile_size: None,
+                    tile_overlap: None,
+                    precision: None,
+                    attention: None,
+                    color_correction: None,
+                    vae_encode_tile_size: Some(512),
+                    vae_decode_tile_size: Some(512),
+                    vae_overlap: Some(64),
+                    batch_size: Some(4),
+                    blocks_to_swap: Some(0),
+                    model_path: None,
+                    dry_run_upscale: true,
+                }]))
+                .unwrap_err();
+            assert!(err.contains("4n+1"), "expected 4n+1 error, got: {err}");
+        }
+
+        // Legacy JSON payloads without new optional fields still deserialize cleanly.
+        let legacy: VideoStageInput = serde_json::from_str(
+            r#"{"stage":"upscaling","engine_id":"upscale-tspan","scale":2,"dry_run_upscale":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(legacy, VideoStageInput::Upscaling { .. }));
+    }
+
+    #[tokio::test]
+    async fn m4_submit_job_dry_run_e2e_diffueraser_ltx_seedvr2() {
+        if !lama_deps_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("m4_source.mp4");
+        let output_dir = dir.path().join("outputs");
+        fs::create_dir(&output_dir).unwrap();
+        make_test_video(&source, 1);
+
+        let engines_dir = test_engines_dir();
+        let py = python_for_tests();
+        let mut overrides = HashMap::new();
+        for id in [
+            WATERMARK_DIFFUERASER_ENGINE_ID,
+            MOSAIC_KUKKIRI_LTX_ENGINE_ID,
+            UPSCALE_SEEDVR2_3B_ENGINE_ID,
+            UPSCALE_SEEDVR2_7B_ENGINE_ID,
+        ] {
+            overrides.insert(
+                id.to_owned(),
+                EngineCommand {
+                    program: py.clone(),
+                    args: vec![engines_dir.join(id).join("entrypoint.py").into_os_string()],
+                },
+            );
+        }
+        let runtime = AppRuntime::new(
+            dir.path().join("data"),
+            engines_dir,
+            Arc::new(ReadyGpu),
+            Arc::new(StubUv),
+            MediaTools::default(),
+            None,
+        )
+        .unwrap()
+        .with_engine_command_overrides(overrides);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        runtime
+            .submit_job(
+                SubmitJobInput {
+                    source_path: source,
+                    output_directory: output_dir,
+                    clip_range: Some(ClipRangeInput {
+                        start_ms: 0,
+                        end_ms: 600,
+                    }),
+                    stages: vec![
+                        VideoStageInput::WatermarkRemoval {
+                            engine_id: WATERMARK_DIFFUERASER_ENGINE_ID.into(),
+                            mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
+                            crop_padding: Some(16),
+                            chunk_frames: Some(4),
+                            max_img_size: Some(512),
+                            num_inference_steps: Some(2),
+                            model_path: None,
+                            dry_run_inpaint: true,
+                        },
+                        VideoStageInput::MosaicRestoration {
+                            engine_id: MOSAIC_KUKKIRI_LTX_ENGINE_ID.into(),
+                            model: Some("kiyo-ltx-v1.2".into()),
+                            sensitivity: Some("high".into()),
+                            staged_mode: Some("staged".into()),
+                            staged_passes: Some(3),
+                            min_free_vram_mb: Some(7680),
+                            dry_run_restore: true,
+                        },
+                        VideoStageInput::Upscaling {
+                            engine_id: UPSCALE_SEEDVR2_3B_ENGINE_ID.into(),
+                            scale: Some(2),
+                            tile_size: None,
+                            tile_overlap: None,
+                            precision: Some("fp8".into()),
+                            attention: Some("sdpa".into()),
+                            color_correction: Some("lab".into()),
+                            vae_encode_tile_size: Some(512),
+                            vae_decode_tile_size: Some(512),
+                            vae_overlap: Some(64),
+                            batch_size: Some(5),
+                            blocks_to_swap: Some(0),
+                            model_path: None,
+                            dry_run_upscale: true,
+                        },
+                    ],
+                    hardware_tier: Some(HardwareTier::Gb16),
+                    mask_regions: Vec::new(),
+                    crop_padding: 64,
+                    codec: NvencCodec::Hevc,
+                    private_mode: false,
+                    dry_run_inpaint: false,
+                    subtitle: None,
+                },
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .unwrap();
+
+        let mut terminal = None;
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+            .await
+            .expect("timed out waiting for M4 dry-run E2E job")
+        {
+            if event.state != "running" {
+                terminal = Some(event);
+                break;
+            }
+        }
+        let terminal = terminal.expect("missing terminal event");
+        assert_eq!(terminal.state, "completed", "{terminal:?}");
+        let info = MediaTools::default()
+            .probe(&terminal.outputs[0].path)
+            .unwrap();
+        assert_eq!((info.width, info.height), (320, 240));
+        assert_eq!(info.audio_codecs, vec!["aac"]);
     }
 }

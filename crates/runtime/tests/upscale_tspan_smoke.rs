@@ -397,3 +397,146 @@ fn catalog_defaults_match_tspan_engine() {
     assert_eq!(defaults["tile_overlap"], 32);
     assert_eq!(defaults["dry_run_upscale"], false);
 }
+
+#[tokio::test]
+async fn default_weight_download_respects_private_mode_and_allow_download_false() {
+    if !video_dependencies_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let source = make_source(root.path(), 4);
+
+    // 1) private_mode=true blocks auto-download and reports MODEL_MISSING.
+    let mut priv_req = request(
+        root.path(),
+        &source,
+        "priv.mkv",
+        None,
+        json!({
+            "scale": 2,
+            "tile_size": 512,
+            "tile_overlap": 32,
+            "dry_run_upscale": false
+        }),
+    );
+    priv_req.spec.private_mode = PrivateMode(true);
+    let priv_report = supervisor()
+        .execute(priv_req, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &priv_report.disposition,
+            AttemptDisposition::Failed {
+                code: EngineErrorCode::ModelMissing,
+                ..
+            }
+        ),
+        "private_mode should report MODEL_MISSING: {:?}",
+        priv_report.disposition
+    );
+
+    // 2) allow_download=false blocks auto-download and reports MODEL_MISSING.
+    let nodl_report = supervisor()
+        .execute(
+            request(
+                root.path(),
+                &source,
+                "nodl.mkv",
+                None,
+                json!({
+                    "scale": 2,
+                    "tile_size": 512,
+                    "tile_overlap": 32,
+                    "allow_download": false,
+                    "dry_run_upscale": false
+                }),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &nodl_report.disposition,
+            AttemptDisposition::Failed {
+                code: EngineErrorCode::ModelMissing,
+                ..
+            }
+        ),
+        "allow_download=false should report MODEL_MISSING: {:?}",
+        nodl_report.disposition
+    );
+
+    // 3) Invalid allow_download type fails with INVALID_INPUT.
+    let invalid_report = supervisor()
+        .execute(
+            request(
+                root.path(),
+                &source,
+                "bad.mkv",
+                None,
+                json!({"allow_download": "no"}),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &invalid_report.disposition,
+            AttemptDisposition::Failed {
+                code: EngineErrorCode::InvalidInput,
+                ..
+            }
+        ),
+        "{:?}",
+        invalid_report.disposition
+    );
+
+    // 4) HINOMO_OFFLINE=1 blocks auto-download without touching network.
+    let offline_script = r#"
+import importlib.util, os, pathlib, sys
+entry_path, data_dir, source = sys.argv[1], sys.argv[2], sys.argv[3]
+os.environ["HINOMO_DATA_DIR"] = data_dir
+os.environ["HINOMO_OFFLINE"] = "1"
+spec = importlib.util.spec_from_file_location("tspan_entry_off", entry_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+import numpy
+try:
+    mod.build_spandrel_upscaler({
+        "source": pathlib.Path(source),
+        "output": pathlib.Path(data_dir) / "out.mkv",
+        "scale": 2,
+        "tile_size": 512,
+        "tile_overlap": 32,
+        "device": "cpu",
+        "model_path": None,
+        "dry_run": False,
+        "allow_download": True,
+        "private_mode": False,
+        "clip_range": None,
+    }, numpy)
+    raise AssertionError("expected MODEL_MISSING")
+except mod.EngineFailure as exc:
+    assert exc.code == "MODEL_MISSING", exc.code
+"#;
+    let offline_out = Command::new(python())
+        .args([
+            "-c",
+            offline_script,
+            repository_path("engines/upscale-tspan/entrypoint.py")
+                .to_str()
+                .unwrap(),
+            root.path().to_str().unwrap(),
+            source.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        offline_out.status.success(),
+        "offline guard check failed:\n{}",
+        String::from_utf8_lossy(&offline_out.stderr)
+    );
+}

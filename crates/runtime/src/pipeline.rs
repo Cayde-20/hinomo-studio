@@ -26,8 +26,12 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub const WATERMARK_LAMA_ENGINE_ID: &str = "watermark-lama";
+pub const WATERMARK_DIFFUERASER_ENGINE_ID: &str = "watermark-diffueraser";
 pub const MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID: &str = "mosaic-kukkiri-kiyo-v4";
+pub const MOSAIC_KUKKIRI_LTX_ENGINE_ID: &str = "mosaic-kukkiri-kiyo-ltx-v12";
 pub const UPSCALE_TSPAN_ENGINE_ID: &str = "upscale-tspan";
+pub const UPSCALE_SEEDVR2_3B_ENGINE_ID: &str = "upscale-seedvr2-3b";
+pub const UPSCALE_SEEDVR2_7B_ENGINE_ID: &str = "upscale-seedvr2-7b";
 pub const STT_KOTOBA_WHISPER_ENGINE_ID: &str = "stt-kotoba-whisper";
 pub const STT_WHISPERX_ENGINE_ID: &str = "stt-whisperx";
 
@@ -64,6 +68,25 @@ pub struct WatermarkLamaParams {
     pub dry_run_inpaint: bool,
 }
 
+fn validate_mask_regions(regions: &[[f64; 4]]) -> Result<(), PipelineError> {
+    if regions.is_empty() {
+        return Err(PipelineError::InvalidMaskRegions);
+    }
+    for &[x, y, w, h] in regions {
+        if ![x, y, w, h]
+            .into_iter()
+            .all(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+            || w <= 0.0
+            || h <= 0.0
+            || x + w > 1.0
+            || y + h > 1.0
+        {
+            return Err(PipelineError::InvalidMaskRegions);
+        }
+    }
+    Ok(())
+}
+
 impl WatermarkLamaParams {
     pub fn for_tier(mask_regions: Vec<[f64; 4]>, tier: HardwareTier) -> Self {
         let crop_padding = recommended_params(WATERMARK_LAMA_ENGINE_ID, tier)
@@ -78,20 +101,70 @@ impl WatermarkLamaParams {
     }
 
     pub fn validate(&self) -> Result<(), PipelineError> {
-        if self.mask_regions.is_empty() {
-            return Err(PipelineError::InvalidMaskRegions);
+        validate_mask_regions(&self.mask_regions)
+    }
+
+    pub fn to_ipc_params(&self) -> Result<Map<String, Value>, PipelineError> {
+        self.validate()?;
+        let mut params = Map::new();
+        params.insert("mask_regions".into(), json!(self.mask_regions));
+        params.insert("crop_padding".into(), json!(self.crop_padding));
+        params.insert("dry_run_inpaint".into(), json!(self.dry_run_inpaint));
+        Ok(params)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WatermarkDiffuEraserParams {
+    pub mask_regions: Vec<[f64; 4]>,
+    pub crop_padding: u32,
+    pub chunk_frames: u32,
+    pub max_img_size: u32,
+    pub num_inference_steps: u32,
+    pub dry_run_inpaint: bool,
+}
+
+impl WatermarkDiffuEraserParams {
+    pub fn for_tier(mask_regions: Vec<[f64; 4]>, tier: HardwareTier) -> Self {
+        let defaults = recommended_params(WATERMARK_DIFFUERASER_ENGINE_ID, tier);
+        Self {
+            mask_regions,
+            crop_padding: defaults
+                .get("crop_padding")
+                .and_then(Value::as_u64)
+                .unwrap_or(64) as u32,
+            chunk_frames: defaults
+                .get("chunk_frames")
+                .and_then(Value::as_u64)
+                .unwrap_or(16) as u32,
+            max_img_size: defaults
+                .get("max_img_size")
+                .and_then(Value::as_u64)
+                .unwrap_or(960) as u32,
+            num_inference_steps: defaults
+                .get("num_inference_steps")
+                .and_then(Value::as_u64)
+                .unwrap_or(2) as u32,
+            dry_run_inpaint: false,
         }
-        for &[x, y, w, h] in &self.mask_regions {
-            if ![x, y, w, h]
-                .into_iter()
-                .all(|value| value.is_finite() && (0.0..=1.0).contains(&value))
-                || w <= 0.0
-                || h <= 0.0
-                || x + w > 1.0
-                || y + h > 1.0
-            {
-                return Err(PipelineError::InvalidMaskRegions);
-            }
+    }
+
+    pub fn validate(&self) -> Result<(), PipelineError> {
+        validate_mask_regions(&self.mask_regions)?;
+        if !(1..=64).contains(&self.chunk_frames) {
+            return Err(PipelineError::InvalidParams(
+                "DiffuEraser chunk_frames must be between 1 and 64",
+            ));
+        }
+        if !(1..=50).contains(&self.num_inference_steps) {
+            return Err(PipelineError::InvalidParams(
+                "DiffuEraser num_inference_steps must be between 1 and 50",
+            ));
+        }
+        if !(256..=4096).contains(&self.max_img_size) {
+            return Err(PipelineError::InvalidParams(
+                "DiffuEraser max_img_size must be between 256 and 4096",
+            ));
         }
         Ok(())
     }
@@ -101,6 +174,12 @@ impl WatermarkLamaParams {
         let mut params = Map::new();
         params.insert("mask_regions".into(), json!(self.mask_regions));
         params.insert("crop_padding".into(), json!(self.crop_padding));
+        params.insert("chunk_frames".into(), json!(self.chunk_frames));
+        params.insert("max_img_size".into(), json!(self.max_img_size));
+        params.insert(
+            "num_inference_steps".into(),
+            json!(self.num_inference_steps),
+        );
         params.insert("dry_run_inpaint".into(), json!(self.dry_run_inpaint));
         Ok(params)
     }
@@ -160,6 +239,94 @@ impl MosaicKukkiriParams {
         let mut params = Map::new();
         params.insert("model".into(), json!(self.model));
         params.insert("sensitivity".into(), json!(self.sensitivity));
+        params.insert("dry_run_restore".into(), json!(self.dry_run_restore));
+        Ok(params)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MosaicKukkiriLtxParams {
+    pub model: String,
+    pub sensitivity: String,
+    pub staged_mode: String,
+    pub staged_passes: u32,
+    pub min_free_vram_mb: u64,
+    pub dry_run_restore: bool,
+}
+
+impl Default for MosaicKukkiriLtxParams {
+    fn default() -> Self {
+        Self {
+            model: "kiyo-ltx-v1.2".into(),
+            sensitivity: "high".into(),
+            staged_mode: "auto".into(),
+            staged_passes: 3,
+            min_free_vram_mb: 7680,
+            dry_run_restore: false,
+        }
+    }
+}
+
+impl MosaicKukkiriLtxParams {
+    pub fn for_tier(tier: HardwareTier) -> Self {
+        let defaults = recommended_params(MOSAIC_KUKKIRI_LTX_ENGINE_ID, tier);
+        Self {
+            model: defaults
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("kiyo-ltx-v1.2")
+                .to_owned(),
+            sensitivity: defaults
+                .get("sensitivity")
+                .and_then(Value::as_str)
+                .unwrap_or("high")
+                .to_owned(),
+            staged_mode: defaults
+                .get("staged_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("auto")
+                .to_owned(),
+            staged_passes: defaults
+                .get("staged_passes")
+                .and_then(Value::as_u64)
+                .unwrap_or(3) as u32,
+            min_free_vram_mb: 7680,
+            dry_run_restore: false,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), PipelineError> {
+        if self.model != "kiyo-ltx-v1.2" {
+            return Err(PipelineError::InvalidParams(
+                "LTX mosaic model must be 'kiyo-ltx-v1.2'",
+            ));
+        }
+        if !matches!(self.sensitivity.as_str(), "low" | "medium" | "high") {
+            return Err(PipelineError::InvalidParams(
+                "LTX mosaic sensitivity must be low, medium or high",
+            ));
+        }
+        if !matches!(self.staged_mode.as_str(), "auto" | "single" | "staged") {
+            return Err(PipelineError::InvalidParams(
+                "LTX staged_mode must be auto, single or staged",
+            ));
+        }
+        if self.staged_passes == 0 || self.staged_passes > 8 {
+            return Err(PipelineError::InvalidParams(
+                "LTX staged_passes must be between 1 and 8",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn to_ipc_params(&self) -> Result<Map<String, Value>, PipelineError> {
+        self.validate()?;
+        let mut params = Map::new();
+        params.insert("model".into(), json!(self.model));
+        params.insert("sensitivity".into(), json!(self.sensitivity));
+        params.insert("staged_mode".into(), json!(self.staged_mode));
+        params.insert("staged_passes".into(), json!(self.staged_passes));
+        params.insert("min_free_vram_mb".into(), json!(self.min_free_vram_mb));
         params.insert("dry_run_restore".into(), json!(self.dry_run_restore));
         Ok(params)
     }
@@ -243,6 +410,154 @@ impl UpscaleTspanParams {
 }
 
 #[derive(Debug, Clone)]
+pub struct UpscaleSeedVr2Params {
+    pub scale: u32,
+    pub precision: String,
+    pub attention: String,
+    pub color_correction: String,
+    pub vae_encode_tile_size: u32,
+    pub vae_decode_tile_size: u32,
+    pub vae_overlap: u32,
+    pub batch_size: u32,
+    pub blocks_to_swap: u32,
+    pub model_path: Option<PathBuf>,
+    pub dry_run_upscale: bool,
+}
+
+impl UpscaleSeedVr2Params {
+    pub fn for_tier(engine_id: &str, tier: HardwareTier) -> Self {
+        let defaults = recommended_params(engine_id, tier);
+        Self {
+            scale: defaults.get("scale").and_then(Value::as_u64).unwrap_or(2) as u32,
+            precision: defaults
+                .get("precision")
+                .and_then(Value::as_str)
+                .unwrap_or("fp8")
+                .to_owned(),
+            attention: defaults
+                .get("attention")
+                .and_then(Value::as_str)
+                .unwrap_or("sdpa")
+                .to_owned(),
+            color_correction: defaults
+                .get("color_correction")
+                .and_then(Value::as_str)
+                .unwrap_or("lab")
+                .to_owned(),
+            vae_encode_tile_size: defaults
+                .get("vae_encode_tile_size")
+                .and_then(Value::as_u64)
+                .unwrap_or(512) as u32,
+            vae_decode_tile_size: defaults
+                .get("vae_decode_tile_size")
+                .and_then(Value::as_u64)
+                .unwrap_or(512) as u32,
+            vae_overlap: defaults
+                .get("vae_overlap")
+                .and_then(Value::as_u64)
+                .unwrap_or(64) as u32,
+            batch_size: defaults
+                .get("batch_size")
+                .and_then(Value::as_u64)
+                .unwrap_or(if engine_id == UPSCALE_SEEDVR2_7B_ENGINE_ID {
+                    1
+                } else {
+                    5
+                }) as u32,
+            blocks_to_swap: defaults
+                .get("blocks_to_swap")
+                .and_then(Value::as_u64)
+                .unwrap_or(if engine_id == UPSCALE_SEEDVR2_7B_ENGINE_ID {
+                    16
+                } else {
+                    0
+                }) as u32,
+            model_path: None,
+            dry_run_upscale: false,
+        }
+    }
+
+    pub fn for_3b_tier(tier: HardwareTier) -> Self {
+        Self::for_tier(UPSCALE_SEEDVR2_3B_ENGINE_ID, tier)
+    }
+
+    pub fn for_7b_tier(tier: HardwareTier) -> Self {
+        Self::for_tier(UPSCALE_SEEDVR2_7B_ENGINE_ID, tier)
+    }
+
+    pub fn validate(&self) -> Result<(), PipelineError> {
+        if !matches!(self.scale, 2 | 4) {
+            return Err(PipelineError::InvalidParams("SeedVR2 scale must be 2 or 4"));
+        }
+        if !matches!(self.precision.as_str(), "fp8" | "bf16" | "fp16") {
+            return Err(PipelineError::InvalidParams(
+                "SeedVR2 precision must be fp8, bf16 or fp16",
+            ));
+        }
+        if !matches!(self.attention.as_str(), "sdpa" | "flash_attn") {
+            return Err(PipelineError::InvalidParams(
+                "SeedVR2 attention must be sdpa or flash_attn",
+            ));
+        }
+        if !matches!(self.color_correction.as_str(), "lab" | "none") {
+            return Err(PipelineError::InvalidParams(
+                "SeedVR2 color_correction must be lab or none",
+            ));
+        }
+        if self.vae_encode_tile_size < 128 || self.vae_decode_tile_size < 128 {
+            return Err(PipelineError::InvalidParams(
+                "SeedVR2 VAE tile sizes must be >= 128",
+            ));
+        }
+        let min_tile = self.vae_encode_tile_size.min(self.vae_decode_tile_size);
+        if self.vae_overlap.saturating_mul(2) >= min_tile {
+            return Err(PipelineError::InvalidParams(
+                "SeedVR2 vae_overlap must be less than min(encode_tile, decode_tile) / 2",
+            ));
+        }
+        if self.batch_size < 1 || !(self.batch_size - 1).is_multiple_of(4) {
+            return Err(PipelineError::InvalidParams(
+                "SeedVR2 batch_size must satisfy 4n+1 (1, 5, 9, ...)",
+            ));
+        }
+        if let Some(path) = &self.model_path {
+            if path.as_os_str().is_empty() {
+                return Err(PipelineError::InvalidParams(
+                    "SeedVR2 model_path cannot be empty",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn to_ipc_params(&self) -> Result<Map<String, Value>, PipelineError> {
+        self.validate()?;
+        let mut params = Map::new();
+        params.insert("scale".into(), json!(self.scale));
+        params.insert("precision".into(), json!(self.precision));
+        params.insert("attention".into(), json!(self.attention));
+        params.insert("color_correction".into(), json!(self.color_correction));
+        params.insert(
+            "vae_encode_tile_size".into(),
+            json!(self.vae_encode_tile_size),
+        );
+        params.insert(
+            "vae_decode_tile_size".into(),
+            json!(self.vae_decode_tile_size),
+        );
+        params.insert("vae_overlap".into(), json!(self.vae_overlap));
+        params.insert("batch_size".into(), json!(self.batch_size));
+        params.insert("blocks_to_swap".into(), json!(self.blocks_to_swap));
+        params.insert("batch_constraint".into(), json!("4n+1"));
+        if let Some(path) = &self.model_path {
+            params.insert("model_path".into(), json!(path.to_string_lossy()));
+        }
+        params.insert("dry_run_upscale".into(), json!(self.dry_run_upscale));
+        Ok(params)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct VideoStageSpec {
     pub stage: Stage,
     pub engine_id: String,
@@ -271,6 +586,22 @@ impl VideoStageSpec {
         })
     }
 
+    pub fn watermark_diffueraser(
+        engine_command: EngineCommand,
+        params: WatermarkDiffuEraserParams,
+    ) -> Result<Self, PipelineError> {
+        Ok(Self {
+            stage: Stage::WatermarkRemoval,
+            engine_id: WATERMARK_DIFFUERASER_ENGINE_ID.into(),
+            engine_command,
+            params: params.to_ipc_params()?,
+            stage_id: None,
+            artifact_name: Some(PathBuf::from("watermark-diffueraser.mkv")),
+            required_vram_mb: 0,
+            validation: None,
+        })
+    }
+
     pub fn mosaic_kukkiri_kiyo_v4(
         engine_command: EngineCommand,
         params: MosaicKukkiriParams,
@@ -287,6 +618,22 @@ impl VideoStageSpec {
         })
     }
 
+    pub fn mosaic_kukkiri_ltx(
+        engine_command: EngineCommand,
+        params: MosaicKukkiriLtxParams,
+    ) -> Result<Self, PipelineError> {
+        Ok(Self {
+            stage: Stage::MosaicRestoration,
+            engine_id: MOSAIC_KUKKIRI_LTX_ENGINE_ID.into(),
+            engine_command,
+            params: params.to_ipc_params()?,
+            stage_id: None,
+            artifact_name: Some(PathBuf::from("mosaic-kukkiri-kiyo-ltx-v12.mkv")),
+            required_vram_mb: 0,
+            validation: None,
+        })
+    }
+
     pub fn upscale_tspan(
         engine_command: EngineCommand,
         params: UpscaleTspanParams,
@@ -298,6 +645,38 @@ impl VideoStageSpec {
             params: params.to_ipc_params()?,
             stage_id: None,
             artifact_name: Some(PathBuf::from("upscale-tspan.mkv")),
+            required_vram_mb: 0,
+            validation: None,
+        })
+    }
+
+    pub fn upscale_seedvr2_3b(
+        engine_command: EngineCommand,
+        params: UpscaleSeedVr2Params,
+    ) -> Result<Self, PipelineError> {
+        Ok(Self {
+            stage: Stage::Upscaling,
+            engine_id: UPSCALE_SEEDVR2_3B_ENGINE_ID.into(),
+            engine_command,
+            params: params.to_ipc_params()?,
+            stage_id: None,
+            artifact_name: Some(PathBuf::from("upscale-seedvr2-3b.mkv")),
+            required_vram_mb: 0,
+            validation: None,
+        })
+    }
+
+    pub fn upscale_seedvr2_7b(
+        engine_command: EngineCommand,
+        params: UpscaleSeedVr2Params,
+    ) -> Result<Self, PipelineError> {
+        Ok(Self {
+            stage: Stage::Upscaling,
+            engine_id: UPSCALE_SEEDVR2_7B_ENGINE_ID.into(),
+            engine_command,
+            params: params.to_ipc_params()?,
+            stage_id: None,
+            artifact_name: Some(PathBuf::from("upscale-seedvr2-7b.mkv")),
             required_vram_mb: 0,
             validation: None,
         })

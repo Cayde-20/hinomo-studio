@@ -34,7 +34,8 @@ byob = false
 resource_kind = "gpu"
 min_vram_mb = 12288
 pytorch_index = "https://download.pytorch.org/whl/cu128"
-default_params = { }
+entrypoint = "engines/watermark-diffueraser/entrypoint.py"
+default_params = { crop_padding = 64, chunk_frames = 16, max_img_size = 960, num_inference_steps = 2, dry_run_inpaint = false }
 
 [[engines]]
 id = "mosaic-kukkiri-kiyo-v4"
@@ -59,7 +60,8 @@ byob = false
 resource_kind = "gpu"
 min_vram_mb = 7680
 pytorch_index = "https://download.pytorch.org/whl/cu132"
-default_params = { model = "kiyo-ltx-v1.2", weights_download_gb = 17, staged_passes = 3, staged_mode = "auto", recommended_ram_gb = 32, min_free_vram_mb = 7680 }
+entrypoint = "engines/mosaic-kukkiri-kiyo-ltx-v12/entrypoint.py"
+default_params = { model = "kiyo-ltx-v1.2", sensitivity = "high", weights_download_gb = 17, staged_passes = 3, staged_mode = "auto", recommended_ram_gb = 32, min_free_vram_mb = 7680, dry_run_restore = false }
 
 [[engines]]
 id = "mosaic-lada-basicvsrpp"
@@ -77,7 +79,7 @@ default_params = { }
 id = "upscale-tspan"
 stage = "upscaling"
 display_name = "TSPAN"
-license = "MIT"
+license = "MIT (spandrel); default weights: Apache-2.0"
 non_commercial = false
 byob = false
 resource_kind = "gpu"
@@ -108,7 +110,8 @@ byob = false
 resource_kind = "gpu"
 min_vram_mb = 8192
 pytorch_index = "https://download.pytorch.org/whl/cu128"
-default_params = { hardware_tier_gb = 16, precision = "fp8", vae_encode_tile_size = 512, vae_decode_tile_size = 512, vae_overlap = 64, batch_size = 5, blocks_to_swap = 0, batch_constraint = "4n+1", attention = "sdpa" }
+entrypoint = "engines/upscale-seedvr2-3b/entrypoint.py"
+default_params = { hardware_tier_gb = 16, precision = "fp8", scale = 2, color_correction = "lab", vae_encode_tile_size = 512, vae_decode_tile_size = 512, vae_overlap = 64, batch_size = 5, blocks_to_swap = 0, batch_constraint = "4n+1", attention = "sdpa", dry_run_upscale = false }
 
 [[engines]]
 id = "upscale-seedvr2-7b"
@@ -120,7 +123,8 @@ byob = false
 resource_kind = "gpu"
 min_vram_mb = 16384
 pytorch_index = "https://download.pytorch.org/whl/cu128"
-default_params = { precision = "fp8", batch_constraint = "4n+1", attention = "sdpa" }
+entrypoint = "engines/upscale-seedvr2-7b/entrypoint.py"
+default_params = { precision = "fp8", scale = 2, color_correction = "lab", vae_encode_tile_size = 512, vae_decode_tile_size = 512, vae_overlap = 64, batch_size = 1, blocks_to_swap = 16, batch_constraint = "4n+1", attention = "sdpa", dry_run_upscale = false }
 
 [[engines]]
 id = "upscale-rtx-byob"

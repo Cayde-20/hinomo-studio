@@ -192,20 +192,83 @@ mod tests {
         assert!(catalog.get("watermark-propainterx").unwrap().non_commercial);
         assert!(catalog.get("upscale-rtx-byob").unwrap().byob);
         let seed = catalog.get("upscale-seedvr2-3b").unwrap();
+        assert_eq!(
+            seed.entrypoint.as_deref(),
+            Some("engines/upscale-seedvr2-3b/entrypoint.py")
+        );
         for (key, expected) in [
             ("vae_encode_tile_size", 512),
             ("vae_decode_tile_size", 512),
+            ("vae_overlap", 64),
             ("batch_size", 5),
             ("blocks_to_swap", 0),
+            ("scale", 2),
         ] {
             assert_eq!(seed.default_params[key].as_integer(), Some(expected));
         }
+        assert_eq!(
+            seed.default_params["color_correction"].as_str(),
+            Some("lab")
+        );
+        assert_eq!(
+            seed.default_params["dry_run_upscale"].as_bool(),
+            Some(false)
+        );
+
+        let seed7 = catalog.get("upscale-seedvr2-7b").unwrap();
+        assert_eq!(
+            seed7.entrypoint.as_deref(),
+            Some("engines/upscale-seedvr2-7b/entrypoint.py")
+        );
+        for (key, expected) in [
+            ("vae_encode_tile_size", 512),
+            ("vae_decode_tile_size", 512),
+            ("vae_overlap", 64),
+            ("batch_size", 1),
+            ("blocks_to_swap", 16),
+            ("scale", 2),
+        ] {
+            assert_eq!(seed7.default_params[key].as_integer(), Some(expected));
+        }
+        assert_eq!(
+            seed7.default_params["color_correction"].as_str(),
+            Some("lab")
+        );
+        assert_eq!(
+            seed7.default_params["dry_run_upscale"].as_bool(),
+            Some(false)
+        );
+
+        let diffu = catalog.get("watermark-diffueraser").unwrap();
+        assert_eq!(
+            diffu.entrypoint.as_deref(),
+            Some("engines/watermark-diffueraser/entrypoint.py")
+        );
+        assert_eq!(diffu.default_params["crop_padding"].as_integer(), Some(64));
+        assert_eq!(diffu.default_params["chunk_frames"].as_integer(), Some(16));
+        assert_eq!(diffu.default_params["max_img_size"].as_integer(), Some(960));
+        assert_eq!(
+            diffu.default_params["num_inference_steps"].as_integer(),
+            Some(2)
+        );
+        assert_eq!(
+            diffu.default_params["dry_run_inpaint"].as_bool(),
+            Some(false)
+        );
+
         let ltx = catalog.get("mosaic-kukkiri-kiyo-ltx-v12").unwrap();
+        assert_eq!(
+            ltx.entrypoint.as_deref(),
+            Some("engines/mosaic-kukkiri-kiyo-ltx-v12/entrypoint.py")
+        );
         assert_eq!(
             ltx.default_params["weights_download_gb"].as_integer(),
             Some(17)
         );
         assert_eq!(ltx.default_params["staged_passes"].as_integer(), Some(3));
+        assert_eq!(ltx.default_params["sensitivity"].as_str(), Some("high"));
+        assert_eq!(ltx.default_params["staged_mode"].as_str(), Some("auto"));
+        assert_eq!(ltx.default_params["dry_run_restore"].as_bool(), Some(false));
 
         let kukkiri = catalog.get("mosaic-kukkiri-kiyo-v4").unwrap();
         assert_eq!(
