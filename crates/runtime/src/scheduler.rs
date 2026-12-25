@@ -800,24 +800,13 @@ impl SchedulerInner {
                         params: params.clone(),
                     };
                     let (observer, forwarder) = if let Some(tx) = progress {
-                        let (event_tx, mut event_rx) = broadcast::channel::<IpcEvent>(128);
-                        let forward_tx = tx.clone();
-                        let job_id = request.job.id.clone();
-                        let stage_id = stage.stage_id.clone();
-                        let handle = tokio::spawn(async move {
-                            while let Ok(event) = event_rx.recv().await {
-                                if let EventBody::Progress { report } = event.body {
-                                    let _ = forward_tx.send(JobProgressUpdate {
-                                        job_id: job_id.clone(),
-                                        stage_id: stage_id.clone(),
-                                        phase: "stage".into(),
-                                        completed: report.completed(),
-                                        total: report.total().get(),
-                                        message: report.message().map(str::to_owned),
-                                    });
-                                }
-                            }
-                        });
+                        let (event_tx, event_rx) = broadcast::channel::<IpcEvent>(128);
+                        let handle = spawn_progress_forwarder(
+                            event_rx,
+                            tx.clone(),
+                            request.job.id.clone(),
+                            stage.stage_id.clone(),
+                        );
                         (Some(event_tx), Some(handle))
                     } else {
                         (None, None)
@@ -1117,6 +1106,34 @@ type LocalResult = Result<
     ),
     SchedulerError,
 >;
+
+fn spawn_progress_forwarder(
+    mut event_rx: broadcast::Receiver<IpcEvent>,
+    forward_tx: mpsc::UnboundedSender<JobProgressUpdate>,
+    job_id: String,
+    stage_id: String,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match event_rx.recv().await {
+                Ok(event) => {
+                    if let EventBody::Progress { report } = event.body {
+                        let _ = forward_tx.send(JobProgressUpdate {
+                            job_id: job_id.clone(),
+                            stage_id: stage_id.clone(),
+                            phase: "stage".into(),
+                            completed: report.completed(),
+                            total: report.total().get(),
+                            message: report.message().map(str::to_owned),
+                        });
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
 
 fn apply_translation(
     track: &mut SubtitleTrack,
@@ -1675,6 +1692,50 @@ mod tests {
         assert!(
             matches!(preview_err, PipelineError::GpuUnavailable),
             "{preview_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_forwarder_continues_after_broadcast_lag() {
+        use hinomo_core::ipc::{IpcHeader, ProgressReport, ProtocolVersion};
+        use std::num::NonZeroU64;
+
+        let make_progress = |seq: u64, completed: u64| IpcEvent {
+            header: IpcHeader {
+                protocol_version: ProtocolVersion::V1,
+                job_id: "job-lag".into(),
+                stage_id: "stage-lag".into(),
+                attempt_id: "attempt-1".into(),
+                sequence: NonZeroU64::new(seq).unwrap(),
+            },
+            body: EventBody::Progress {
+                report: ProgressReport::new(completed, NonZeroU64::new(10).unwrap(), None).unwrap(),
+            },
+        };
+
+        let (event_tx, event_rx) = broadcast::channel::<IpcEvent>(2);
+        let (forward_tx, mut forward_rx) = mpsc::unbounded_channel();
+
+        // Overflow the capacity-2 broadcast channel before spawning the forwarder so
+        // the first recv() returns RecvError::Lagged.
+        for i in 1..=5 {
+            let _ = event_tx.send(make_progress(i, i));
+        }
+
+        let handle =
+            spawn_progress_forwarder(event_rx, forward_tx, "job-lag".into(), "stage-lag".into());
+
+        let _ = event_tx.send(make_progress(6, 6));
+        drop(event_tx);
+        handle.await.unwrap();
+
+        let mut received = Vec::new();
+        while let Ok(update) = forward_rx.try_recv() {
+            received.push(update.completed);
+        }
+        assert!(
+            received.contains(&6),
+            "forwarder stopped early on Lagged; received={received:?}"
         );
     }
 }

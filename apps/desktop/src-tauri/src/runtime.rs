@@ -514,6 +514,15 @@ impl AppRuntime {
         })
         .map_err(|error| error.to_string())?;
 
+        let tauri_handle;
+        let _rt_guard = match tokio::runtime::Handle::try_current() {
+            Ok(_) => None,
+            Err(_) => {
+                tauri_handle = tauri::async_runtime::handle();
+                Some(tauri_handle.inner().enter())
+            }
+        };
+
         let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<JobProgressUpdate>();
         let handle = self.scheduler.submit_with_options(
             request,

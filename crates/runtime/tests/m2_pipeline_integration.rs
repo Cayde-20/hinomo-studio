@@ -7,10 +7,8 @@ use hinomo_media::{ArtifactExpectation, MediaTools, NvencCodec};
 use hinomo_runtime::{
     persistence::SqliteStore,
     pipeline::{
-        build_watermark_lama_job, run_preview_sample, PreviewSampleRequest, WatermarkLamaJobSpec,
-        WatermarkLamaParams,
+        build_watermark_lama_job, PreviewSampleRequest, WatermarkLamaJobSpec, WatermarkLamaParams,
     },
-    privacy::PrivateWorkspaces,
     scheduler::{FinalEncodeConfig, NoCompletionHook, Scheduler, SubmitOptions},
     supervisor::{EngineCommand, GpuMonitor, RecoveryError, Supervisor, SupervisorConfig},
     translate::{
@@ -265,31 +263,42 @@ async fn preview_sample_generates_before_after_pngs_and_cleans_private_workspace
         return;
     }
     let root = tempfile::tempdir().unwrap();
+    let work_root = root.path().join("work");
     let private_root = root.path().join("private");
     let source_path = make_av_source(root.path());
-    let private_workspaces = PrivateWorkspaces::new(&private_root).unwrap();
+
+    let sqlite = Arc::new(SqliteStore::open(&root.path().join("state.sqlite")).unwrap());
+    let translation = TranslationService::new(Arc::new(UnusedTransport), Duration::from_secs(30));
+    let scheduler = Scheduler::new(
+        make_supervisor(),
+        translation,
+        sqlite.clone(),
+        &work_root,
+        &private_root,
+        Arc::new(NoCompletionHook),
+    )
+    .unwrap();
 
     let sample = PreviewSample::new(ClipRange::new(500, 2000).unwrap()).unwrap();
-    let result = run_preview_sample(
-        &make_supervisor(),
-        &private_workspaces,
-        &MediaTools::default(),
-        PreviewSampleRequest {
-            source_media: SourceMedia::new(&source_path).unwrap(),
-            sample,
-            engine_command: lama_command(),
-            params: WatermarkLamaParams {
-                mask_regions: vec![[0.6, 0.7, 0.25, 0.15]],
-                crop_padding: 16,
-                dry_run_inpaint: true,
+    let result = scheduler
+        .run_preview_sample(
+            &MediaTools::default(),
+            PreviewSampleRequest {
+                source_media: SourceMedia::new(&source_path).unwrap(),
+                sample,
+                engine_command: lama_command(),
+                params: WatermarkLamaParams {
+                    mask_regions: vec![[0.6, 0.7, 0.25, 0.15]],
+                    crop_padding: 16,
+                    dry_run_inpaint: true,
+                },
+                private_mode: PrivateMode(true),
+                frame_samples: 3,
             },
-            private_mode: PrivateMode(true),
-            frame_samples: 3,
-        },
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
     assert_eq!(result.start_ms, 500);
     assert_eq!(result.end_ms, 2000);
@@ -300,6 +309,7 @@ async fn preview_sample_generates_before_after_pngs_and_cleans_private_workspace
         assert!(pair.after_png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_ne!(pair.before_png, pair.after_png);
     }
+    assert_eq!(sqlite.job_count().unwrap(), 0);
     assert_eq!(count_subdirs(&private_root), 0);
 }
 

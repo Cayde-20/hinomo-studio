@@ -74,6 +74,27 @@ function round4(value: number): number {
   return Math.round(value * 10000) / 10000;
 }
 
+export function buildNormalizedMaskRegion(
+  origin: [number, number],
+  current: [number, number]
+): NormalizedMaskRegion {
+  const x = round4(clamp01(Math.min(origin[0], current[0])));
+  const y = round4(clamp01(Math.min(origin[1], current[1])));
+  const rawW = clamp01(Math.abs(current[0] - origin[0]));
+  const rawH = clamp01(Math.abs(current[1] - origin[1]));
+  const maxW = Math.max(0, Math.round((1 - x) * 10000) / 10000);
+  const maxH = Math.max(0, Math.round((1 - y) * 10000) / 10000);
+  let w = round4(Math.min(rawW, maxW));
+  let h = round4(Math.min(rawH, maxH));
+  if (x + w > 1) {
+    w = Math.max(0, Math.floor((1 - x) * 10000) / 10000);
+  }
+  if (y + h > 1) {
+    h = Math.max(0, Math.floor((1 - y) * 10000) / 10000);
+  }
+  return [x, y, w, h];
+}
+
 interface MaskEditorCanvasProps {
   frameDataUrl: string | null;
   maskRegions: NormalizedMaskRegion[];
@@ -132,13 +153,10 @@ export function MaskEditorCanvas({
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
-    const x = round4(Math.min(dragOrigin[0], dragCurrent[0]));
-    const y = round4(Math.min(dragOrigin[1], dragCurrent[1]));
-    const w = round4(Math.abs(dragCurrent[0] - dragOrigin[0]));
-    const h = round4(Math.abs(dragCurrent[1] - dragOrigin[1]));
+    const [x, y, w, h] = buildNormalizedMaskRegion(dragOrigin, dragCurrent);
     setDragOrigin(null);
     setDragCurrent(null);
-    if (w >= MIN_REGION_SIZE && h >= MIN_REGION_SIZE) {
+    if (w >= MIN_REGION_SIZE && h >= MIN_REGION_SIZE && x + w <= 1 && y + h <= 1) {
       onAddRegion([x, y, w, h]);
     }
   };

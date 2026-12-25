@@ -154,7 +154,8 @@ pub fn build_watermark_lama_job(spec: WatermarkLamaJobSpec) -> Result<JobRequest
     })
 }
 
-pub async fn run_preview_sample(
+#[allow(dead_code)]
+pub(crate) async fn run_preview_sample(
     supervisor: &Supervisor,
     private_workspaces: &PrivateWorkspaces,
     media_tools: &MediaTools,

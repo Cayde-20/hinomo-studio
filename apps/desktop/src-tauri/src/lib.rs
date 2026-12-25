@@ -71,13 +71,18 @@ async fn uninstall_engine(
 }
 
 #[tauri::command]
-fn register_byob_engine(
+async fn register_byob_engine(
     state: State<'_, Arc<AppRuntime>>,
     engine_id: String,
     sdk_path: PathBuf,
     accepted_license: bool,
 ) -> Result<EngineInstallStatus, String> {
-    state.register_byob_engine(&engine_id, &sdk_path, accepted_license)
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        runtime.register_byob_engine(&engine_id, &sdk_path, accepted_license)
+    })
+    .await
+    .map_err(|_| "BYOB engine registration task failed".to_string())?
 }
 
 #[tauri::command]
@@ -89,7 +94,7 @@ async fn run_preview_sample(
 }
 
 #[tauri::command]
-fn submit_job(
+async fn submit_job(
     app: AppHandle,
     state: State<'_, Arc<AppRuntime>>,
     request: SubmitJobInput,
@@ -100,13 +105,16 @@ fn submit_job(
 }
 
 #[tauri::command]
-fn cancel_job(state: State<'_, Arc<AppRuntime>>, job_id: String) -> Result<bool, String> {
+async fn cancel_job(state: State<'_, Arc<AppRuntime>>, job_id: String) -> Result<bool, String> {
     state.cancel_job(&job_id)
 }
 
 #[tauri::command]
-fn list_jobs(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<JobSummary>, String> {
-    state.list_jobs()
+async fn list_jobs(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<JobSummary>, String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.list_jobs())
+        .await
+        .map_err(|_| "job list task failed".to_string())?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -131,4 +139,256 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Hinomo Studio");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::ClipRangeInput;
+    use async_trait::async_trait;
+    use hinomo_media::{MediaTools, NvencCodec};
+    use hinomo_runtime::{
+        installer::{InstallerError, UvProvider},
+        supervisor::{EngineCommand, GpuMonitor, RecoveryError},
+    };
+    use std::{env, fs, path::Path, time::Duration};
+    use tokio::sync::mpsc;
+
+    #[allow(dead_code)]
+    async fn _assert_commands_are_async(
+        app: AppHandle,
+        s1: State<'_, Arc<AppRuntime>>,
+        s2: State<'_, Arc<AppRuntime>>,
+        s3: State<'_, Arc<AppRuntime>>,
+        s4: State<'_, Arc<AppRuntime>>,
+        request: SubmitJobInput,
+    ) {
+        let _ = submit_job(app, s1, request).await;
+        let _ = cancel_job(s2, String::new()).await;
+        let _ = list_jobs(s3).await;
+        let _ = register_byob_engine(s4, String::new(), PathBuf::new(), false).await;
+    }
+
+    struct ReadyGpu;
+    #[async_trait]
+    impl GpuMonitor for ReadyGpu {
+        async fn available_vram_mb(&self) -> Result<u64, RecoveryError> {
+            Ok(16384)
+        }
+    }
+
+    struct StubUv;
+    #[async_trait]
+    impl UvProvider for StubUv {
+        fn find_on_path(&self) -> Option<PathBuf> {
+            None
+        }
+        async fn download(&self, _destination: &Path) -> Result<(), InstallerError> {
+            Err(InstallerError::Download("offline test stub".into()))
+        }
+    }
+
+    fn python_for_tests() -> PathBuf {
+        env::var_os("HINOMO_PYTHON")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "python".into())
+    }
+
+    fn test_engines_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../engines")
+            .canonicalize()
+            .unwrap()
+    }
+
+    fn make_test_video(path: &Path, seconds: u32) {
+        let output = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-n",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x120:rate=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-t",
+                &seconds.to_string(),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+
+    #[test]
+    fn m1_submit_job_runs_cancels_and_completes_from_non_tokio_thread() {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "test must start outside a Tokio runtime"
+        );
+
+        let py_ok = std::process::Command::new(python_for_tests())
+            .args(["-c", "import av, cv2, numpy"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        let ff_ok = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        assert!(
+            py_ok && ff_ok,
+            "requires ffmpeg and HINOMO_PYTHON with av, cv2, numpy"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let short_source = dir.path().join("short.mp4");
+        let long_source = dir.path().join("long.mp4");
+        let output_dir = dir.path().join("outputs");
+        let cancel_output_dir = dir.path().join("cancel-outputs");
+        fs::create_dir(&output_dir).unwrap();
+        fs::create_dir(&cancel_output_dir).unwrap();
+        make_test_video(&short_source, 2);
+        make_test_video(&long_source, 30);
+
+        let engines_dir = test_engines_dir();
+        let lama_cmd = EngineCommand {
+            program: python_for_tests(),
+            args: vec![engines_dir
+                .join("watermark-lama")
+                .join("entrypoint.py")
+                .into_os_string()],
+        };
+        let runtime = Arc::new(
+            AppRuntime::new(
+                dir.path().join("data"),
+                engines_dir,
+                Arc::new(ReadyGpu),
+                Arc::new(StubUv),
+                MediaTools::default(),
+                Some(lama_cmd),
+            )
+            .unwrap(),
+        );
+
+        // 1) Mirror Tauri v2 async command dispatch via tauri::async_runtime::block_on:
+        //    submit -> progress -> cancel_job -> verify cancelled + list_jobs via spawn_blocking.
+        let cancel_rt = runtime.clone();
+        tauri::async_runtime::block_on(async move {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let submitted = cancel_rt
+                .submit_job(
+                    SubmitJobInput {
+                        source_path: long_source,
+                        output_directory: cancel_output_dir.clone(),
+                        clip_range: None,
+                        mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
+                        crop_padding: 16,
+                        codec: NvencCodec::Hevc,
+                        private_mode: false,
+                        dry_run_inpaint: true,
+                    },
+                    move |event| {
+                        let _ = tx.send(event);
+                    },
+                )
+                .unwrap();
+
+            let mut cancelled = false;
+            let mut terminal = None;
+            while let Some(event) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .expect("timed out waiting for cancelled job events")
+            {
+                if !cancelled && event.state == "running" && event.completed > 0 {
+                    assert!(cancel_rt.cancel_job(&submitted.id).unwrap());
+                    cancelled = true;
+                }
+                if event.state != "running" {
+                    terminal = Some(event);
+                    break;
+                }
+            }
+            assert!(cancelled, "job finished before cancel could be issued");
+            let terminal = terminal.expect("missing terminal event");
+            assert_eq!(terminal.state, "cancelled");
+            assert!(terminal.outputs.is_empty());
+            assert_eq!(fs::read_dir(&cancel_output_dir).unwrap().count(), 0);
+
+            let list_rt = cancel_rt.clone();
+            let listed = tokio::task::spawn_blocking(move || list_rt.list_jobs())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                listed
+                    .iter()
+                    .find(|job| job.id == submitted.id)
+                    .unwrap()
+                    .state,
+                "cancelled"
+            );
+        });
+
+        // 2) Direct call to AppRuntime::submit_job from this non-Tokio thread must also
+        //    enter Tauri's runtime without panicking and run to completion.
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let submitted = runtime
+            .submit_job(
+                SubmitJobInput {
+                    source_path: short_source,
+                    output_directory: output_dir,
+                    clip_range: Some(ClipRangeInput {
+                        start_ms: 0,
+                        end_ms: 1000,
+                    }),
+                    mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
+                    crop_padding: 16,
+                    codec: NvencCodec::Hevc,
+                    private_mode: false,
+                    dry_run_inpaint: true,
+                },
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .unwrap();
+
+        let complete_rt = runtime.clone();
+        tauri::async_runtime::block_on(async move {
+            let mut terminal = None;
+            while let Some(event) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .expect("timed out waiting for completed job events")
+            {
+                if event.state != "running" {
+                    terminal = Some(event);
+                    break;
+                }
+            }
+            let terminal = terminal.expect("missing completed terminal event");
+            assert_eq!(terminal.state, "completed");
+            assert_eq!(terminal.outputs.len(), 1);
+
+            let list_rt = complete_rt.clone();
+            let listed = tokio::task::spawn_blocking(move || list_rt.list_jobs())
+                .await
+                .unwrap()
+                .unwrap();
+            let summary = listed.iter().find(|job| job.id == submitted.id).unwrap();
+            assert_eq!(summary.state, "completed");
+            assert_eq!(summary.outputs.len(), 1);
+        });
+    }
 }
