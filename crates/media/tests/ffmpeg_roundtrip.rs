@@ -212,3 +212,118 @@ fn probe_frame_extraction_and_clip_range_audio_mux_work_end_to_end() {
     assert_eq!(final_info.video_codec, "hevc");
     assert_eq!(final_info.audio_codecs, vec!["aac"]);
 }
+
+#[test]
+fn soft_mux_srt_into_mp4_and_mkv_preserves_audio_and_subtitle_streams() {
+    if !available("ffmpeg") || !available("ffprobe") {
+        eprintln!("SKIP: ffmpeg and ffprobe are required for the hardware roundtrip");
+        return;
+    }
+    let dir = TestDirectory::new();
+    let source = dir.0.join("source.mkv");
+    let video_only = dir.0.join("processed.mkv");
+    let srt_path = dir.0.join("subs.srt");
+    let mp4_out = dir.0.join("muxed.mp4");
+    let mkv_out = dir.0.join("muxed.mkv");
+    let wav_out = dir.0.join("stt.wav");
+
+    let generated = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-n",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-t",
+            "2",
+            "-c:v",
+            "ffv1",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(generated.status.success());
+
+    let processed = Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-n", "-i"])
+        .arg(&source)
+        .args([
+            "-an", "-c:v", "ffv1", "-pix_fmt", "bgr0", "-level", "3", "-g", "1",
+        ])
+        .arg(&video_only)
+        .output()
+        .unwrap();
+    assert!(processed.status.success());
+
+    fs::write(
+        &srt_path,
+        "1\n00:00:00,000 --> 00:00:00,900\n안녕하세요\n\n2\n00:00:01,000 --> 00:00:01,900\n테스트 자막\n\n",
+    )
+    .unwrap();
+
+    let tools = MediaTools::default();
+    tools
+        .extract_audio_for_stt_command(
+            &source,
+            Some(hinomo_core::domain::ClipRange::new(250, 1750).unwrap()),
+            &wav_out,
+        )
+        .unwrap()
+        .output()
+        .unwrap();
+    let wav_probe = Command::new("ffprobe")
+        .args(["-v", "error", "-show_streams", "-of", "json"])
+        .arg(&wav_out)
+        .output()
+        .unwrap();
+    assert!(wav_probe.status.success());
+    let wav_json: serde_json::Value = serde_json::from_slice(&wav_probe.stdout).unwrap();
+    assert_eq!(wav_json["streams"][0]["sample_rate"], "16000");
+    assert_eq!(wav_json["streams"][0]["channels"], 1);
+    assert_eq!(wav_json["streams"][0]["codec_name"], "pcm_s16le");
+
+    tools
+        .final_encode_with_audio_and_subtitles_command(
+            &video_only,
+            &source,
+            None,
+            Some(&srt_path),
+            Some("ko"),
+            &mp4_out,
+            NvencCodec::Hevc,
+        )
+        .unwrap()
+        .output()
+        .unwrap();
+    let mp4_info = tools.probe(&mp4_out).unwrap();
+    assert_eq!(mp4_info.video_codec, "hevc");
+    assert_eq!(mp4_info.audio_codecs, vec!["aac"]);
+    assert_eq!(mp4_info.subtitle_codecs, vec!["mov_text"]);
+
+    tools
+        .final_encode_with_audio_and_subtitles_command(
+            &video_only,
+            &source,
+            None,
+            Some(&srt_path),
+            Some("ko"),
+            &mkv_out,
+            NvencCodec::Hevc,
+        )
+        .unwrap()
+        .output()
+        .unwrap();
+    let mkv_info = tools.probe(&mkv_out).unwrap();
+    assert_eq!(mkv_info.video_codec, "hevc");
+    assert_eq!(mkv_info.audio_codecs, vec!["aac"]);
+    assert_eq!(mkv_info.subtitle_codecs, vec!["subrip"]);
+}

@@ -277,6 +277,25 @@ pub struct SubtitleTrack {
     pub cues: Vec<SubtitleCue>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleOutputOptions {
+    pub write_srt: bool,
+    pub dual_subtitles: bool,
+    pub soft_mux: bool,
+    pub target_language: String,
+}
+
+impl Default for SubtitleOutputOptions {
+    fn default() -> Self {
+        Self {
+            write_srt: true,
+            dual_subtitles: false,
+            soft_mux: false,
+            target_language: "ko".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TranslationLocation {

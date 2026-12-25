@@ -26,4 +26,5 @@ tokio-util = { version = "0.7" }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3"

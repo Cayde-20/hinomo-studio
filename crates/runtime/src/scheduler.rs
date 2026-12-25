@@ -15,11 +15,15 @@ use crate::{
 use hinomo_core::{
     domain::{
         BatchConstraint, Job, OomBackoffDelta, OomBackoffPolicy, OomDecision, OomParameters,
-        OutputArtifact, OutputArtifactKind, SourceMedia, Stage, SubtitleTrack, TranslationLocation,
+        OutputArtifact, OutputArtifactKind, SourceMedia, Stage, SubtitleOutputOptions,
+        SubtitleTrack, TermDictionary, TranslationLocation,
     },
     ipc::{EngineErrorCode, EventBody, IpcEvent, RunSpec},
     job::{JobBranch, JobState, JobStateMachine},
-    translation::{ResponseClassification, TranslationDecision},
+    translation::{
+        build_dual_subtitle_track, format_srt, parse_stt_track_json, ResponseClassification,
+        TranslationDecision,
+    },
 };
 use hinomo_media::{ArtifactExpectation, MediaTools, NvencCodec};
 use serde_json::{Map, Value};
@@ -27,7 +31,7 @@ use std::{
     collections::HashSet,
     ffi::OsString,
     fs, io,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     path::{Component, Path, PathBuf},
     process::Stdio,
     sync::{
@@ -83,10 +87,53 @@ pub struct VideoStage {
     pub validation: ArtifactValidation,
 }
 
+#[derive(Clone)]
+pub struct SttStageSpec {
+    pub stage_id: String,
+    pub engine_id: String,
+    pub command: EngineCommand,
+    pub artifact_name: PathBuf,
+    pub params: Map<String, Value>,
+    pub required_vram_mb: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubtitleTranslationConfig {
+    pub target_language: String,
+    pub dictionary: TermDictionary,
+    pub chunk_lines: NonZeroUsize,
+    pub overlap: usize,
+    pub remote: Option<crate::translate::TranslationEndpoint>,
+    pub local: Option<crate::translate::TranslationEndpoint>,
+    pub local_required_vram_mb: u64,
+    pub approval: Option<crate::translate::SessionApproval>,
+    pub local_only: bool,
+}
+
+impl SubtitleTranslationConfig {
+    pub fn into_plan(self, track: SubtitleTrack) -> TranslationPlan {
+        TranslationPlan {
+            track,
+            target_language: self.target_language,
+            dictionary: self.dictionary,
+            chunk_lines: self.chunk_lines,
+            overlap: self.overlap,
+            remote: self.remote,
+            local: self.local,
+            local_required_vram_mb: self.local_required_vram_mb,
+            approval: self.approval,
+            local_only: self.local_only,
+        }
+    }
+}
+
 pub struct JobRequest {
     pub job: Job,
     pub stages: Vec<VideoStage>,
     pub translation: Option<TranslationPlan>,
+    pub stt: Option<SttStageSpec>,
+    pub stt_translation: Option<SubtitleTranslationConfig>,
+    pub subtitle_output: Option<SubtitleOutputOptions>,
     pub priority: i32,
 }
 
@@ -343,6 +390,9 @@ impl Scheduler {
             job: stored.job,
             stages,
             translation: None,
+            stt: None,
+            stt_translation: None,
+            subtitle_output: None,
             priority: 0,
         };
         Ok(self.submit_claimed(request, options, guard))
@@ -520,6 +570,7 @@ struct VideoResult {
     failure: Option<SchedulerError>,
 }
 struct SubtitleResult {
+    original_track: Option<SubtitleTrack>,
     track: Option<SubtitleTrack>,
     untranslated: usize,
 }
@@ -594,6 +645,45 @@ impl SchedulerInner {
                 .with_effective_constraint(defaults)
                 .with_effective_constraint(&stage.params);
         }
+        if let Some(stt) = &mut request.stt {
+            if stt.stage_id.trim().is_empty() {
+                return Err(SchedulerError::InvalidJob);
+            }
+            let has_json_ext = stt
+                .artifact_name
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+            if !has_json_ext {
+                return Err(SchedulerError::InvalidJob);
+            }
+            stt.required_vram_mb = self
+                .catalog
+                .gpu_requirement(
+                    &stt.engine_id,
+                    Some(Stage::SpeechRecognition),
+                    stt.required_vram_mb,
+                )
+                .map_err(|_| SchedulerError::InvalidJob)?;
+            let defaults = self
+                .catalog
+                .get(&stt.engine_id)
+                .map(|entry| serde_json::to_value(&entry.default_params))
+                .transpose()
+                .map_err(|_| SchedulerError::InvalidJob)?;
+            let empty = Map::new();
+            let defaults = defaults
+                .as_ref()
+                .and_then(Value::as_object)
+                .unwrap_or(&empty);
+            stt.params = OomBackoffPolicy::effective_params(defaults, &stt.params);
+        }
+        if request.stt.is_some() && request.translation.is_some() {
+            return Err(SchedulerError::InvalidJob);
+        }
+        if request.stt_translation.is_some() && request.stt.is_none() {
+            return Err(SchedulerError::InvalidJob);
+        }
         let job = &request.job;
         if job.id.is_empty()
             || request
@@ -611,9 +701,11 @@ impl SchedulerInner {
         if distinct.len() != request.stages.len() {
             return Err(SchedulerError::InvalidJob);
         }
-        let mut state =
-            JobStateMachine::new(!request.stages.is_empty(), request.translation.is_some())
-                .map_err(|_| SchedulerError::InvalidJob)?;
+        let subtitles_enabled = request.translation.is_some()
+            || request.stt.is_some()
+            || request.stt_translation.is_some();
+        let mut state = JobStateMachine::new(!request.stages.is_empty(), subtitles_enabled)
+            .map_err(|_| SchedulerError::InvalidJob)?;
         state.start().map_err(|_| SchedulerError::State)?;
         let machine = Arc::new(Mutex::new(state));
         let mut private_workspace = if job.private_mode.0 {
@@ -654,12 +746,17 @@ impl SchedulerInner {
                 .final_encode
                 .as_ref()
                 .map(|cfg| cfg.codec.codec_name().to_owned());
+            let has_subtitle_pipeline = request.stt.is_some()
+                || request.translation.is_some()
+                || request.stt_translation.is_some()
+                || request.subtitle_output.is_some();
             let registration = tokio::task::spawn_blocking(move || {
-                sqlite.begin_with_plan_and_codec(
+                sqlite.begin_with_plan_codec_and_subtitle(
                     &registered_job,
                     &proposed_workspace,
                     &plan,
                     final_codec.as_deref(),
+                    has_subtitle_pipeline,
                 )
             })
             .await
@@ -683,40 +780,99 @@ impl SchedulerInner {
         let work_cancel = user_cancel.child_token();
         let video_finished = Arc::new(AtomicBool::new(request.stages.is_empty()));
         let progress_tx = options.progress.clone();
-        let video = async {
-            let result = self
-                .run_video(
+        let mut all_attempts = Vec::new();
+        let mut stt_failure: Option<SchedulerError> = None;
+        let mut active_translation = request.translation.clone();
+        let mut stt_preloaded_track: Option<SubtitleTrack> = None;
+
+        if let Some(stt_spec) = &request.stt {
+            match self
+                .run_stt(
                     &request,
+                    stt_spec,
                     &workspace,
                     &source_path,
-                    &machine,
                     &work_cancel,
-                    &video_finished,
                     progress_tx.as_ref(),
                 )
-                .await;
-            if result.failure.is_some() {
-                work_cancel.cancel();
+                .await
+            {
+                Ok((track, attempt)) => {
+                    all_attempts.push(attempt);
+                    if let Some(cfg) = request.stt_translation.clone() {
+                        active_translation = Some(cfg.into_plan(track));
+                    } else {
+                        stt_preloaded_track = Some(track);
+                    }
+                }
+                Err((error, maybe_attempt)) => {
+                    if let Some(attempt) = maybe_attempt {
+                        all_attempts.push(*attempt);
+                    }
+                    stt_failure = Some(error);
+                    work_cancel.cancel();
+                }
             }
-            result
+        }
+
+        let (video, subtitles) = if stt_failure.is_some() {
+            (
+                VideoResult {
+                    artifact: None,
+                    attempts: Vec::new(),
+                    failure: None,
+                },
+                Ok(SubtitleResult {
+                    original_track: None,
+                    track: None,
+                    untranslated: 0,
+                }),
+            )
+        } else {
+            let video = async {
+                let result = self
+                    .run_video(
+                        &request,
+                        &workspace,
+                        &source_path,
+                        &machine,
+                        &work_cancel,
+                        &video_finished,
+                        progress_tx.as_ref(),
+                    )
+                    .await;
+                if result.failure.is_some() {
+                    work_cancel.cancel();
+                }
+                result
+            };
+            let subtitles = async {
+                let result = self
+                    .run_subtitles(
+                        &request,
+                        active_translation.as_ref(),
+                        stt_preloaded_track.as_ref(),
+                        &machine,
+                        &work_cancel,
+                        &video_finished,
+                    )
+                    .await;
+                if result.is_err() {
+                    work_cancel.cancel();
+                }
+                result
+            };
+            tokio::join!(video, subtitles)
         };
-        let subtitles = async {
-            let result = self
-                .run_subtitles(&request, &machine, &work_cancel, &video_finished)
-                .await;
-            if result.is_err() {
-                work_cancel.cancel();
-            }
-            result
-        };
-        let (video, subtitles) = tokio::join!(video, subtitles);
-        let mut failure = video.failure.or_else(|| {
+        all_attempts.extend(video.attempts);
+        let mut failure = stt_failure.or(video.failure).or_else(|| {
             subtitles
                 .as_ref()
                 .err()
                 .map(|_| SchedulerError::StageFailed)
         });
         let subtitles = subtitles.unwrap_or(SubtitleResult {
+            original_track: None,
             track: None,
             untranslated: 0,
         });
@@ -772,11 +928,14 @@ impl SchedulerInner {
                         Ok(directory) => {
                             publish_encoded_outputs(
                                 &directory,
+                                &workspace,
                                 video_artifact,
                                 &source_path,
                                 job.clip_range,
                                 final_encode,
+                                subtitles.original_track.as_ref(),
                                 subtitles.track.as_ref(),
+                                request.subtitle_output.as_ref(),
                                 &user_cancel,
                             )
                             .await
@@ -802,8 +961,11 @@ impl SchedulerInner {
                     .and_then(|directory| {
                         publish_outputs(
                             &directory,
+                            &source_path,
                             video.artifact.as_ref(),
+                            subtitles.original_track.as_ref(),
                             subtitles.track.as_ref(),
+                            request.subtitle_output.as_ref(),
                         )
                     }),
             };
@@ -847,9 +1009,95 @@ impl SchedulerInner {
             outputs,
             subtitle_track: subtitles.track,
             untranslated_count: subtitles.untranslated,
-            attempts: video.attempts,
+            attempts: all_attempts,
             failure: failure.map(|error| error.to_string()),
         })
+    }
+
+    async fn run_stt(
+        &self,
+        request: &JobRequest,
+        stt: &SttStageSpec,
+        workspace: &Path,
+        source_path: &Path,
+        cancel: &CancellationToken,
+        progress: Option<&mpsc::UnboundedSender<JobProgressUpdate>>,
+    ) -> Result<(SubtitleTrack, AttemptReport), (SchedulerError, Option<Box<AttemptReport>>)> {
+        let source = SourceMedia::new(self.validate_job_path(source_path).map_err(|e| (e, None))?)
+            .map_err(|_| (SchedulerError::InvalidJob, None))?;
+        let mut lease = self
+            .gpu
+            .acquire(false, request.priority, cancel)
+            .await
+            .map_err(|e| (e, None))?;
+        let spec = RunSpec {
+            engine_id: stt.engine_id.clone(),
+            attempt: NonZeroU32::MIN,
+            source_media: source,
+            output_path: stt.artifact_name.clone(),
+            clip_range: request.job.clip_range,
+            private_mode: request.job.private_mode,
+            params: stt.params.clone(),
+        };
+        let (observer, forwarder) = if let Some(tx) = progress {
+            let (event_tx, event_rx) = broadcast::channel::<IpcEvent>(128);
+            let handle = spawn_progress_forwarder(
+                event_rx,
+                tx.clone(),
+                request.job.id.clone(),
+                stt.stage_id.clone(),
+            );
+            (Some(event_tx), Some(handle))
+        } else {
+            (None, None)
+        };
+        let raw_report = self
+            .supervisor
+            .execute_with_events(
+                AttemptRequest {
+                    command: stt.command.clone(),
+                    job_id: request.job.id.clone(),
+                    stage_id: stt.stage_id.clone(),
+                    spec,
+                    work_root: workspace.into(),
+                    required_vram_mb: if lease.recovering {
+                        stt.required_vram_mb.max(1)
+                    } else {
+                        stt.required_vram_mb
+                    },
+                    validation: ArtifactValidation::NonEmptyFile,
+                },
+                cancel.clone(),
+                observer,
+            )
+            .await;
+        if let Some(handle) = forwarder {
+            let _ = handle.await;
+        }
+        let report = self.gpu.accept_attempt(raw_report).map_err(|e| (e, None))?;
+        if report.available_before_mb.is_some() {
+            lease.confirm_recovered();
+        }
+        drop(lease);
+
+        match report.disposition.clone() {
+            AttemptDisposition::Completed(artifact) => {
+                let bytes = match fs::read(artifact.path()) {
+                    Ok(bytes) => bytes,
+                    Err(_) => return Err((SchedulerError::StageFailed, Some(Box::new(report)))),
+                };
+                match parse_stt_track_json(&bytes) {
+                    Ok(track) => Ok((track, report)),
+                    Err(_) => Err((SchedulerError::StageFailed, Some(Box::new(report)))),
+                }
+            }
+            AttemptDisposition::Cancelled => {
+                Err((SchedulerError::Cancelled, Some(Box::new(report))))
+            }
+            AttemptDisposition::Failed { .. } => {
+                Err((SchedulerError::StageFailed, Some(Box::new(report))))
+            }
+        }
     }
 
     async fn verify_job_source(&self, job: &Job) -> Result<(), SchedulerError> {
@@ -1089,12 +1337,27 @@ impl SchedulerInner {
     async fn run_subtitles(
         &self,
         request: &JobRequest,
+        plan: Option<&TranslationPlan>,
+        preloaded_track: Option<&SubtitleTrack>,
         machine: &Machine,
         cancel: &CancellationToken,
         video_finished: &Arc<AtomicBool>,
     ) -> Result<SubtitleResult, SchedulerError> {
-        let Some(plan) = &request.translation else {
+        let Some(plan) = plan else {
+            if let Some(track) = preloaded_track {
+                machine
+                    .lock()
+                    .unwrap()
+                    .finish_branch(JobBranch::Subtitles)
+                    .map_err(|_| SchedulerError::State)?;
+                return Ok(SubtitleResult {
+                    original_track: Some(track.clone()),
+                    track: Some(track.clone()),
+                    untranslated: 0,
+                });
+            }
             return Ok(SubtitleResult {
+                original_track: None,
                 track: None,
                 untranslated: 0,
             });
@@ -1102,6 +1365,7 @@ impl SchedulerInner {
         let policy = plan
             .policy(&request.job.id, request.job.private_mode)
             .map_err(|_| SchedulerError::InvalidJob)?;
+        let original_track = plan.track.clone();
         let mut track = plan.track.clone();
         let mut untranslated = 0;
         let mut remote = JoinSet::new();
@@ -1203,6 +1467,7 @@ impl SchedulerInner {
             track.language = plan.target_language.clone();
         }
         Ok(SubtitleResult {
+            original_track: Some(original_track),
             track: Some(track),
             untranslated,
         })
@@ -1317,52 +1582,156 @@ fn apply_translation(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn publish_encoded_outputs(
     directory: &Path,
+    workspace: &Path,
     video: &ValidatedArtifact,
     source_media: &Path,
     clip_range: Option<hinomo_core::domain::ClipRange>,
     final_encode: &FinalEncodeConfig,
+    original_subtitles: Option<&SubtitleTrack>,
     subtitles: Option<&SubtitleTrack>,
+    subtitle_options: Option<&SubtitleOutputOptions>,
     cancel: &CancellationToken,
 ) -> Result<Vec<OutputArtifact>, SchedulerError> {
     if cancel.is_cancelled() {
         return Err(SchedulerError::Cancelled);
     }
+    let mut subtitle_artifacts = Vec::new();
+    let mut temp_mux_srt: Option<PathBuf> = None;
+    let mut mux_subtitle_path: Option<PathBuf> = None;
+    let mut mux_subtitle_lang: Option<String> = None;
+
+    if let Some(track) = subtitles {
+        match subtitle_options {
+            Some(opts) => {
+                if opts.write_srt || opts.dual_subtitles {
+                    match write_configured_subtitles(
+                        directory,
+                        source_media,
+                        original_subtitles,
+                        track,
+                        opts,
+                    ) {
+                        Ok(written) => {
+                            if opts.soft_mux && opts.write_srt {
+                                if let Some(primary) = written.first() {
+                                    mux_subtitle_path = Some(primary.path.clone());
+                                    mux_subtitle_lang = Some(effective_subtitle_lang(track, opts));
+                                }
+                            }
+                            subtitle_artifacts = written;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                if opts.soft_mux && mux_subtitle_path.is_none() {
+                    let temp_path = workspace.join(format!("soft-mux-{}.srt", Uuid::new_v4()));
+                    if let Err(error) = write_srt_file_new(&temp_path, track) {
+                        for artifact in &subtitle_artifacts {
+                            let _ = fs::remove_file(&artifact.path);
+                        }
+                        return Err(error);
+                    }
+                    mux_subtitle_lang = Some(effective_subtitle_lang(track, opts));
+                    mux_subtitle_path = Some(temp_path.clone());
+                    temp_mux_srt = Some(temp_path);
+                }
+            }
+            None => {
+                subtitle_artifacts = publish_outputs(
+                    directory,
+                    source_media,
+                    None,
+                    original_subtitles,
+                    Some(track),
+                    None,
+                )?;
+            }
+        }
+    }
+
     let destination = directory.join(format!(
         "video-{}.{}",
         Uuid::new_v4(),
         final_encode.codec.file_extension()
     ));
-    let command = final_encode
+    let command = match final_encode
         .media_tools
-        .final_encode_with_audio_command(
+        .final_encode_with_audio_and_subtitles_command(
             video.path(),
             source_media,
             clip_range,
+            mux_subtitle_path.as_deref(),
+            mux_subtitle_lang.as_deref(),
             &destination,
             final_encode.codec,
-        )
-        .map_err(|_| SchedulerError::StageFailed)?;
-    let mut child = Command::new(&command.program)
+        ) {
+        Ok(command) => command,
+        Err(_) => {
+            if let Some(temp) = &temp_mux_srt {
+                let _ = fs::remove_file(temp);
+            }
+            for artifact in &subtitle_artifacts {
+                let _ = fs::remove_file(&artifact.path);
+            }
+            return Err(SchedulerError::StageFailed);
+        }
+    };
+    let mut child = match Command::new(&command.program)
         .args(&command.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .spawn()?;
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(temp) = &temp_mux_srt {
+                let _ = fs::remove_file(temp);
+            }
+            for artifact in &subtitle_artifacts {
+                let _ = fs::remove_file(&artifact.path);
+            }
+            return Err(error.into());
+        }
+    };
     let status = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
             let _ = child.kill().await;
             let _ = child.wait().await;
             let _ = fs::remove_file(&destination);
+            if let Some(temp) = &temp_mux_srt {
+                let _ = fs::remove_file(temp);
+            }
+            for artifact in &subtitle_artifacts {
+                let _ = fs::remove_file(&artifact.path);
+            }
             return Err(SchedulerError::Cancelled);
         }
-        status = child.wait() => status?,
+        status = child.wait() => status,
+    };
+    if let Some(temp) = &temp_mux_srt {
+        let _ = fs::remove_file(temp);
+    }
+    let status = match status {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = fs::remove_file(&destination);
+            for artifact in &subtitle_artifacts {
+                let _ = fs::remove_file(&artifact.path);
+            }
+            return Err(error.into());
+        }
     };
     if !status.success() {
         let _ = fs::remove_file(&destination);
+        for artifact in &subtitle_artifacts {
+            let _ = fs::remove_file(&artifact.path);
+        }
         return Err(SchedulerError::StageFailed);
     }
     let expectation = ArtifactExpectation {
@@ -1371,35 +1740,40 @@ async fn publish_encoded_outputs(
     };
     let verify_tools = final_encode.media_tools.clone();
     let verify_path = destination.clone();
+    let expect_subtitle = mux_subtitle_path.is_some();
     let verified = tokio::task::spawn_blocking(move || {
-        verify_tools.verify_artifact(&verify_path, &expectation)
+        let info = verify_tools.verify_artifact(&verify_path, &expectation)?;
+        if expect_subtitle && info.subtitle_codecs.is_empty() {
+            return Err(hinomo_media::MediaError::InvalidArtifact(
+                "expected soft-muxed subtitle stream",
+            ));
+        }
+        Ok::<_, hinomo_media::MediaError>(info)
     })
     .await
     .map_err(|_| SchedulerError::Worker)?;
     if verified.is_err() {
         let _ = fs::remove_file(&destination);
+        for artifact in &subtitle_artifacts {
+            let _ = fs::remove_file(&artifact.path);
+        }
         return Err(SchedulerError::StageFailed);
     }
     let mut outputs = vec![OutputArtifact {
         kind: OutputArtifactKind::Video,
-        path: destination.clone(),
+        path: destination,
     }];
-    if let Some(track) = subtitles {
-        match publish_outputs(directory, None, Some(track)) {
-            Ok(mut extra) => outputs.append(&mut extra),
-            Err(error) => {
-                let _ = fs::remove_file(&destination);
-                return Err(error);
-            }
-        }
-    }
+    outputs.append(&mut subtitle_artifacts);
     Ok(outputs)
 }
 
 fn publish_outputs(
     directory: &Path,
+    source_media: &Path,
     video: Option<&ValidatedArtifact>,
+    original_subtitles: Option<&SubtitleTrack>,
     subtitles: Option<&SubtitleTrack>,
+    subtitle_options: Option<&SubtitleOutputOptions>,
 ) -> Result<Vec<OutputArtifact>, SchedulerError> {
     let mut outputs: Vec<OutputArtifact> = Vec::new();
     let result: Result<(), SchedulerError> = (|| {
@@ -1422,27 +1796,26 @@ fn publish_outputs(
             output.sync_all()?;
         }
         if let Some(track) = subtitles {
-            use std::io::Write;
-            let destination = directory.join(format!("subtitles-{}.srt", Uuid::new_v4()));
-            let mut output = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&destination)?;
-            outputs.push(OutputArtifact {
-                kind: OutputArtifactKind::SubtitleTrack,
-                path: destination,
-            });
-            for (index, cue) in track.cues.iter().enumerate() {
-                writeln!(
-                    output,
-                    "{}\n{} --> {}\n{}\n",
-                    index + 1,
-                    srt_time(cue.range.start_ms()),
-                    srt_time(cue.range.end_ms()),
-                    cue.text
-                )?;
+            match subtitle_options {
+                Some(opts) => {
+                    let mut extra = write_configured_subtitles(
+                        directory,
+                        source_media,
+                        original_subtitles,
+                        track,
+                        opts,
+                    )?;
+                    outputs.append(&mut extra);
+                }
+                None => {
+                    let destination = directory.join(format!("subtitles-{}.srt", Uuid::new_v4()));
+                    write_srt_file_new(&destination, track)?;
+                    outputs.push(OutputArtifact {
+                        kind: OutputArtifactKind::SubtitleTrack,
+                        path: destination,
+                    });
+                }
             }
-            output.sync_all()?;
         }
         Ok(())
     })();
@@ -1455,14 +1828,137 @@ fn publish_outputs(
     Ok(outputs)
 }
 
-fn srt_time(ms: u64) -> String {
-    format!(
-        "{:02}:{:02}:{:02},{:03}",
-        ms / 3_600_000,
-        ms / 60_000 % 60,
-        ms / 1000 % 60,
-        ms % 1000
-    )
+fn write_srt_file_new(path: &Path, track: &SubtitleTrack) -> Result<(), SchedulerError> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)?;
+    file.write_all(format_srt(track).as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn write_srt_unique(
+    directory: &Path,
+    stem: &str,
+    suffix: &str,
+    track: &SubtitleTrack,
+) -> Result<PathBuf, SchedulerError> {
+    let base_path = directory.join(format!("{stem}.{suffix}.srt"));
+    match write_srt_file_new(&base_path, track) {
+        Ok(()) => return Ok(base_path),
+        Err(SchedulerError::Io(ref err)) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    for _ in 0..16 {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let candidate = directory.join(format!("{stem}.{suffix}-{short_id}.srt"));
+        match write_srt_file_new(&candidate, track) {
+            Ok(()) => return Ok(candidate),
+            Err(SchedulerError::Io(ref err)) if err.kind() == io::ErrorKind::AlreadyExists => {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(SchedulerError::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique subtitle filename",
+    )))
+}
+
+fn write_configured_subtitles(
+    directory: &Path,
+    source_media: &Path,
+    original_subtitles: Option<&SubtitleTrack>,
+    translated: &SubtitleTrack,
+    opts: &SubtitleOutputOptions,
+) -> Result<Vec<OutputArtifact>, SchedulerError> {
+    let mut written: Vec<OutputArtifact> = Vec::new();
+    let stem = sanitized_source_stem(source_media);
+    let lang = sanitize_lang_tag(&effective_subtitle_lang(translated, opts));
+    let result: Result<(), SchedulerError> = (|| {
+        if opts.write_srt {
+            let srt_path = write_srt_unique(directory, &stem, &lang, translated)?;
+            written.push(OutputArtifact {
+                kind: OutputArtifactKind::SubtitleTrack,
+                path: srt_path,
+            });
+        }
+        if opts.dual_subtitles {
+            let orig = original_subtitles.unwrap_or(translated);
+            let dual_track = build_dual_subtitle_track(orig, translated)
+                .map_err(|_| SchedulerError::StageFailed)?;
+            let dual_path = write_srt_unique(directory, &stem, "dual", &dual_track)?;
+            written.push(OutputArtifact {
+                kind: OutputArtifactKind::SubtitleTrack,
+                path: dual_path,
+            });
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        for artifact in &written {
+            let _ = fs::remove_file(&artifact.path);
+        }
+        return Err(error);
+    }
+    Ok(written)
+}
+
+fn effective_subtitle_lang(track: &SubtitleTrack, opts: &SubtitleOutputOptions) -> String {
+    let track_lang = track.language.trim();
+    if !track_lang.is_empty() {
+        track_lang.to_owned()
+    } else if !opts.target_language.trim().is_empty() {
+        opts.target_language.trim().to_owned()
+    } else {
+        "sub".into()
+    }
+}
+
+fn sanitized_source_stem(source_media: &Path) -> String {
+    let raw = source_media
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "output".into()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn sanitize_lang_tag(lang: &str) -> String {
+    let cleaned: String = lang
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "sub".into()
+    } else {
+        cleaned
+    }
 }
 
 #[derive(Default)]

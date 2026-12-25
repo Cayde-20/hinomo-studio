@@ -3,7 +3,8 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use hinomo_core::{
     domain::{
         recommended_params, ClipRange, HardwareTier, OutputArtifact, PreviewSample, PrivateMode,
-        SourceMedia, Stage, StageOrder,
+        SourceMedia, Stage, StageOrder, SubtitleOutputOptions, TermDictionary, TermEntry,
+        TranslationLocation,
     },
     job::JobState,
 };
@@ -14,22 +15,26 @@ use hinomo_runtime::{
         EngineInstallStatus, EngineInstaller, GithubUvProvider, InstallPhase, InstallProgress,
         UvProvider,
     },
-    persistence::SqliteStore,
+    keyring::{MemorySecretStore, SecretStore},
+    persistence::{SqliteStore, StoredTranslationProfile},
     pipeline::{
-        build_video_pipeline_job, MosaicKukkiriParams, PreviewSampleRequest, UpscaleTspanParams,
-        VideoPipelineJobSpec, VideoStageSpec, WatermarkLamaParams,
-        MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, UPSCALE_TSPAN_ENGINE_ID, WATERMARK_LAMA_ENGINE_ID,
+        attach_subtitle_pipeline, build_subtitle_only_job, build_video_pipeline_job,
+        MosaicKukkiriParams, PreviewSampleRequest, SttEngineParams, SubtitleJobSpec,
+        UpscaleTspanParams, VideoPipelineJobSpec, VideoStageSpec, WatermarkLamaParams,
+        MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, STT_KOTOBA_WHISPER_ENGINE_ID, STT_WHISPERX_ENGINE_ID,
+        UPSCALE_TSPAN_ENGINE_ID, WATERMARK_LAMA_ENGINE_ID,
     },
     scheduler::{
-        FinalEncodeConfig, JobHandle, JobProgressUpdate, NoCompletionHook, Scheduler, SubmitOptions,
+        FinalEncodeConfig, JobHandle, JobProgressUpdate, NoCompletionHook, Scheduler,
+        SubmitOptions, SubtitleTranslationConfig,
     },
     supervisor::{
         detect_hardware_tier as runtime_detect_hardware_tier, EngineCommand, GpuMonitor, NvidiaSmi,
         Supervisor, SupervisorConfig,
     },
     translate::{
-        TranslateError, TranslationRequest, TranslationResponse, TranslationService,
-        TranslationTransport,
+        OpenAiTransport, SessionApproval, TranslateError, TranslationEndpoint, TranslationRequest,
+        TranslationResponse, TranslationService, TranslationTransport,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -37,6 +42,7 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap, HashSet},
     env, fs,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -186,6 +192,73 @@ pub enum VideoStageInput {
     },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TranslationProfileView {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub is_local: bool,
+    pub has_credential: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveTranslationProfileInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub is_local: bool,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TermDictionaryView {
+    pub name: String,
+    pub entries: Vec<TermEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveTermDictionaryInput {
+    pub name: String,
+    pub entries: Vec<TermEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SubtitleJobInput {
+    pub stt_engine_id: String,
+    #[serde(default = "default_source_language")]
+    pub source_language: String,
+    #[serde(default = "default_target_language")]
+    pub target_language: String,
+    #[serde(default)]
+    pub dry_run_stt: bool,
+    #[serde(default)]
+    pub remote_profile_id: Option<String>,
+    #[serde(default)]
+    pub local_profile_id: Option<String>,
+    #[serde(default)]
+    pub local_only: bool,
+    #[serde(default = "default_local_required_vram_mb")]
+    pub local_required_vram_mb: u64,
+    #[serde(default)]
+    pub dictionary_name: Option<String>,
+    #[serde(default = "default_true")]
+    pub write_srt: bool,
+    #[serde(default)]
+    pub dual_subtitles: bool,
+    #[serde(default)]
+    pub soft_mux: bool,
+    #[serde(default)]
+    pub approve_private_remote: bool,
+    #[serde(default)]
+    pub chunk_lines: Option<usize>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SubmitJobInput {
     pub source_path: PathBuf,
@@ -205,6 +278,8 @@ pub struct SubmitJobInput {
     pub private_mode: bool,
     #[serde(default)]
     pub dry_run_inpaint: bool,
+    #[serde(default)]
+    pub subtitle: Option<SubtitleJobInput>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -218,6 +293,7 @@ pub struct JobSummary {
     pub total: u64,
     pub message: Option<String>,
     pub outputs: Vec<OutputArtifact>,
+    pub untranslated_count: usize,
     pub private_mode: bool,
     pub codec: Option<NvencCodec>,
     pub failure: Option<String>,
@@ -237,12 +313,29 @@ pub struct JobProgressEvent {
     pub total: u64,
     pub message: Option<String>,
     pub outputs: Vec<OutputArtifact>,
+    pub untranslated_count: usize,
     pub failure: Option<String>,
     pub private_mode: bool,
     pub stage_order: Vec<Stage>,
     pub completed_stages: Vec<Stage>,
     pub resumable: bool,
     pub run_generation: u64,
+}
+
+fn default_source_language() -> String {
+    "ja".to_owned()
+}
+
+fn default_target_language() -> String {
+    "ko".to_owned()
+}
+
+fn default_local_required_vram_mb() -> u64 {
+    2048
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_lama_engine_id() -> String {
@@ -389,6 +482,7 @@ pub struct AppRuntime {
     catalog: EngineCatalog,
     installer: Arc<EngineInstaller>,
     sqlite: Arc<SqliteStore>,
+    secrets: Arc<dyn SecretStore>,
     scheduler: Scheduler,
     gpu_monitor: Arc<dyn GpuMonitor>,
     media_tools: MediaTools,
@@ -403,13 +497,23 @@ impl AppRuntime {
         let engines_dir = resolve_engines_dir();
         let uv_provider: Arc<dyn UvProvider> =
             Arc::new(GithubUvProvider::new().map_err(|error| error.to_string())?);
-        Self::new(
+        #[cfg(any(windows, target_os = "linux"))]
+        let secrets: Arc<dyn SecretStore> = Arc::new(hinomo_runtime::keyring::OsSecretStore);
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+        let transport: Arc<dyn TranslationTransport> = Arc::new(
+            OpenAiTransport::new(secrets.clone(), Duration::from_secs(60))
+                .map_err(|error| error.to_string())?,
+        );
+        Self::new_with_services(
             data_dir,
             engines_dir,
             Arc::new(NvidiaSmi::default()),
             uv_provider,
             MediaTools::default(),
             None,
+            secrets,
+            transport,
         )
     }
 
@@ -420,6 +524,29 @@ impl AppRuntime {
         uv_provider: Arc<dyn UvProvider>,
         media_tools: MediaTools,
         engine_command_override: Option<EngineCommand>,
+    ) -> Result<Self, String> {
+        Self::new_with_services(
+            data_dir,
+            engines_dir,
+            gpu_monitor,
+            uv_provider,
+            media_tools,
+            engine_command_override,
+            Arc::new(MemorySecretStore::default()),
+            Arc::new(DisabledTranslationTransport),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_services(
+        data_dir: PathBuf,
+        engines_dir: PathBuf,
+        gpu_monitor: Arc<dyn GpuMonitor>,
+        uv_provider: Arc<dyn UvProvider>,
+        media_tools: MediaTools,
+        engine_command_override: Option<EngineCommand>,
+        secrets: Arc<dyn SecretStore>,
+        translation_transport: Arc<dyn TranslationTransport>,
     ) -> Result<Self, String> {
         fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
         let catalog = EngineCatalog::builtin().map_err(|error| error.to_string())?;
@@ -437,10 +564,7 @@ impl AppRuntime {
         let work_root = data_dir.join("work");
         let private_root = data_dir.join("private");
         let supervisor = Supervisor::new(gpu_monitor.clone(), SupervisorConfig::default());
-        let translation = TranslationService::new(
-            Arc::new(DisabledTranslationTransport),
-            Duration::from_secs(30),
-        );
+        let translation = TranslationService::new(translation_transport, Duration::from_secs(30));
         let scheduler = Scheduler::new(
             supervisor,
             translation,
@@ -461,6 +585,7 @@ impl AppRuntime {
             catalog,
             installer,
             sqlite,
+            secrets,
             scheduler,
             gpu_monitor,
             media_tools,
@@ -616,6 +741,332 @@ impl AppRuntime {
         self.installer
             .register_byob_path(engine_id, sdk_path, accepted_license)
             .map_err(|error| error.to_string())
+    }
+
+    pub fn list_translation_profiles(&self) -> Result<Vec<TranslationProfileView>, String> {
+        let profiles = self
+            .sqlite
+            .list_translation_profiles()
+            .map_err(|error| error.to_string())?;
+        let mut views = Vec::with_capacity(profiles.len());
+        for profile in profiles {
+            let has_credential = match profile.credential_id.as_deref() {
+                Some(cid) => self.secrets.get(cid).ok().flatten().is_some(),
+                None => false,
+            };
+            views.push(TranslationProfileView {
+                id: profile.id,
+                name: profile.name,
+                base_url: profile.base_url,
+                model: profile.model,
+                is_local: profile.is_local,
+                has_credential,
+            });
+        }
+        Ok(views)
+    }
+
+    pub fn save_translation_profile(
+        &self,
+        input: SaveTranslationProfileInput,
+    ) -> Result<TranslationProfileView, String> {
+        let id = input
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("profile-{}", Uuid::new_v4()));
+        let name = input.name.trim().to_owned();
+        let base_url = input.base_url.trim().to_owned();
+        let model = input.model.trim().to_owned();
+        if name.is_empty() || base_url.is_empty() || model.is_empty() {
+            return Err("Profile name, base URL, and model are required".to_owned());
+        }
+
+        // Validate endpoint security and honest local/remote flag before touching SecretStore.
+        let validated =
+            TranslationEndpoint::new(&base_url, &model, None).map_err(|error| error.to_string())?;
+        let actual_is_local = validated.location() == TranslationLocation::Local;
+        if input.is_local != actual_is_local {
+            return Err(
+                "Profile location mismatch: local must use a loopback URL and remote must use HTTPS"
+                    .to_owned(),
+            );
+        }
+
+        let existing = self
+            .sqlite
+            .load_translation_profile(&id)
+            .map_err(|error| error.to_string())?;
+        let existing_credential_id = existing
+            .as_ref()
+            .and_then(|profile| profile.credential_id.clone());
+
+        let new_api_key = input
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // MINOR-1: Block silently carrying an existing API key over to a different origin or local/remote mode.
+        if let (Some(prev), Some(_)) = (existing.as_ref(), existing_credential_id.as_ref()) {
+            let prev_origin = TranslationEndpoint::new(&prev.base_url, &prev.model, None)
+                .map(|ep| ep.url().origin().ascii_serialization())
+                .ok();
+            let new_origin = validated.url().origin().ascii_serialization();
+            let origin_changed = prev_origin.as_deref() != Some(new_origin.as_str());
+            let location_changed = prev.is_local != input.is_local;
+            if (origin_changed || location_changed) && new_api_key.is_none() && !input.clear_api_key
+            {
+                return Err(
+                    "Changing endpoint origin or local/remote mode requires entering a new API key or explicitly clearing the stored key"
+                        .to_owned(),
+                );
+            }
+        }
+
+        // MAJOR-2: Copy-on-Write UUID swap so SQLite failures never corrupt or lose an existing Keyring key.
+        let (credential_id, created_credential_id, old_credential_to_delete) =
+            if input.clear_api_key {
+                (None, None, existing_credential_id)
+            } else if let Some(api_key) = new_api_key {
+                let fresh = format!("hinomo-translation-{}", Uuid::new_v4());
+                self.secrets
+                    .set(&fresh, api_key)
+                    .map_err(|_| "failed to save API key to OS keyring".to_string())?;
+                (Some(fresh.clone()), Some(fresh), existing_credential_id)
+            } else {
+                (existing_credential_id, None, None)
+            };
+
+        let stored = StoredTranslationProfile {
+            id: id.clone(),
+            name: name.clone(),
+            base_url: base_url.clone(),
+            model: model.clone(),
+            is_local: input.is_local,
+            credential_id: credential_id.clone(),
+        };
+        if let Err(error) = self.sqlite.save_translation_profile(&stored) {
+            if let Some(fresh_cid) = created_credential_id.as_deref() {
+                let _ = self.secrets.delete(fresh_cid);
+            }
+            return Err(error.to_string());
+        }
+
+        // Delete superseded/cleared credential only after SQLite commit succeeds.
+        if let Some(old_cid) = old_credential_to_delete.as_deref() {
+            if Some(old_cid) != credential_id.as_deref() {
+                let _ = self.secrets.delete(old_cid);
+            }
+        }
+
+        let has_credential = match credential_id.as_deref() {
+            Some(cid) => self.secrets.get(cid).ok().flatten().is_some(),
+            None => false,
+        };
+        Ok(TranslationProfileView {
+            id,
+            name,
+            base_url,
+            model,
+            is_local: input.is_local,
+            has_credential,
+        })
+    }
+
+    pub fn delete_translation_profile(&self, id: &str) -> Result<bool, String> {
+        let Some(existing) = self
+            .sqlite
+            .load_translation_profile(id)
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(false);
+        };
+        // Delete Keyring secret first so failures keep the SQLite reference intact for retry.
+        if let Some(cid) = existing.credential_id.as_deref() {
+            self.secrets
+                .delete(cid)
+                .map_err(|_| "failed to delete API key from OS keyring".to_string())?;
+        }
+        self.sqlite
+            .delete_translation_profile(id)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn list_term_dictionaries(&self) -> Result<Vec<TermDictionaryView>, String> {
+        let items = self
+            .sqlite
+            .list_term_dictionaries()
+            .map_err(|error| error.to_string())?;
+        Ok(items
+            .into_iter()
+            .map(|(name, dict)| TermDictionaryView {
+                name,
+                entries: dict.entries,
+            })
+            .collect())
+    }
+
+    pub fn save_term_dictionary(
+        &self,
+        input: SaveTermDictionaryInput,
+    ) -> Result<TermDictionaryView, String> {
+        let name = input.name.trim().to_owned();
+        if name.is_empty() {
+            return Err("Term Dictionary name is required".to_owned());
+        }
+        let mut entries = Vec::with_capacity(input.entries.len());
+        for entry in input.entries {
+            let source = entry.source.trim().to_owned();
+            let target = entry.target.trim().to_owned();
+            if source.is_empty() || target.is_empty() {
+                return Err(
+                    "Every Term Dictionary entry requires source and target text".to_owned(),
+                );
+            }
+            entries.push(TermEntry { source, target });
+        }
+        let dict = TermDictionary {
+            entries: entries.clone(),
+        };
+        self.sqlite
+            .save_term_dictionary(&name, &dict)
+            .map_err(|error| error.to_string())?;
+        Ok(TermDictionaryView { name, entries })
+    }
+
+    pub fn delete_term_dictionary(&self, name: &str) -> Result<bool, String> {
+        self.sqlite
+            .delete_term_dictionary(name)
+            .map_err(|error| error.to_string())
+    }
+
+    fn build_subtitle_job_spec(
+        &self,
+        job_id: &str,
+        private_mode: bool,
+        input: &SubtitleJobInput,
+    ) -> Result<SubtitleJobSpec, String> {
+        let mut stt_params = match input.stt_engine_id.as_str() {
+            STT_KOTOBA_WHISPER_ENGINE_ID => SttEngineParams::kotoba_whisper(),
+            STT_WHISPERX_ENGINE_ID => SttEngineParams::whisperx(),
+            other => return Err(format!("unsupported STT Engine: {other}")),
+        };
+        stt_params.language = input.source_language.trim().to_owned();
+        stt_params.dry_run_stt = input.dry_run_stt;
+        stt_params.validate().map_err(|error| error.to_string())?;
+        let stt_command = self.resolve_engine_command(&stt_params.engine_id)?;
+
+        let remote_id = input
+            .remote_profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let local_id = input
+            .local_profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let remote = match remote_id {
+            Some(id) => {
+                let profile = self
+                    .sqlite
+                    .load_translation_profile(id)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| format!("remote Translation Profile not found: {id}"))?;
+                let endpoint = TranslationEndpoint::new(
+                    &profile.base_url,
+                    &profile.model,
+                    profile.credential_id,
+                )
+                .map_err(|error| error.to_string())?;
+                if endpoint.location() != TranslationLocation::Remote {
+                    return Err("selected remote profile is not a remote HTTPS endpoint".to_owned());
+                }
+                Some(endpoint)
+            }
+            None => None,
+        };
+
+        let local = match local_id {
+            Some(id) => {
+                let profile = self
+                    .sqlite
+                    .load_translation_profile(id)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| format!("local Translation Profile not found: {id}"))?;
+                let endpoint = TranslationEndpoint::new(
+                    &profile.base_url,
+                    &profile.model,
+                    profile.credential_id,
+                )
+                .map_err(|error| error.to_string())?;
+                if endpoint.location() != TranslationLocation::Local {
+                    return Err("selected local profile is not a loopback endpoint".to_owned());
+                }
+                Some(endpoint)
+            }
+            None => None,
+        };
+
+        let translation = if remote.is_some() || local.is_some() {
+            let dictionary = match input
+                .dictionary_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(name) => self
+                    .sqlite
+                    .load_term_dictionary(name)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| format!("Term Dictionary not found: {name}"))?,
+                None => TermDictionary::default(),
+            };
+            let approval = if private_mode && input.approve_private_remote {
+                remote
+                    .as_ref()
+                    .map(|endpoint| SessionApproval::explicitly_approve(job_id, endpoint))
+            } else {
+                None
+            };
+            let local_required_vram_mb = if local.is_some() {
+                input.local_required_vram_mb.max(1)
+            } else {
+                0
+            };
+            let chunk_lines = NonZeroUsize::new(input.chunk_lines.unwrap_or(4))
+                .ok_or_else(|| "chunk_lines must be at least 1".to_owned())?;
+            Some(SubtitleTranslationConfig {
+                target_language: input.target_language.trim().to_owned(),
+                dictionary,
+                chunk_lines,
+                overlap: 1,
+                remote,
+                local,
+                local_required_vram_mb,
+                approval,
+                local_only: input.local_only,
+            })
+        } else {
+            None
+        };
+
+        Ok(SubtitleJobSpec {
+            stt_command,
+            stt_params,
+            translation,
+            output_options: SubtitleOutputOptions {
+                write_srt: input.write_srt,
+                dual_subtitles: input.dual_subtitles,
+                soft_mux: input.soft_mux,
+                target_language: input.target_language.trim().to_owned(),
+            },
+            required_vram_mb: 0,
+        })
     }
 
     pub async fn run_preview_sample(
@@ -910,6 +1361,7 @@ impl AppRuntime {
                     total: update.total,
                     message: update.message,
                     outputs: Vec::new(),
+                    untranslated_count: 0,
                     failure: None,
                     private_mode,
                     stage_order: progress_stage_order.clone(),
@@ -963,6 +1415,7 @@ impl AppRuntime {
                         total: 1,
                         message: None,
                         outputs: result.outputs.clone(),
+                        untranslated_count: result.untranslated_count,
                         failure: result.failure.clone(),
                         private_mode,
                         stage_order: finish_stage_order.clone(),
@@ -978,6 +1431,7 @@ impl AppRuntime {
                                 entry.summary.completed = 1;
                                 entry.summary.total = 1;
                                 entry.summary.outputs = result.outputs;
+                                entry.summary.untranslated_count = result.untranslated_count;
                                 entry.summary.failure = result.failure;
                                 entry.summary.completed_stages = final_completed_stages;
                                 entry.summary.resumable = resumable;
@@ -1002,6 +1456,7 @@ impl AppRuntime {
                         total: 1,
                         message: None,
                         outputs: Vec::new(),
+                        untranslated_count: 0,
                         failure: Some(message.clone()),
                         private_mode,
                         stage_order: finish_stage_order.clone(),
@@ -1043,20 +1498,44 @@ impl AppRuntime {
             .map(|range| ClipRange::new(range.start_ms, range.end_ms))
             .transpose()
             .map_err(|error| error.to_string())?;
-        let (stage_order, stages) = self.build_stage_specs(&input)?;
-        let stage_order_vec = stage_order.stages().to_vec();
-        let request = build_video_pipeline_job(VideoPipelineJobSpec {
-            job_id: job_id.clone(),
-            source_media,
-            clip_range,
-            stage_order,
-            stages,
-            output_directory: input.output_directory.clone(),
-            private_mode: PrivateMode(input.private_mode),
-            hardware_tier: input.hardware_tier,
-            priority: 0,
-        })
-        .map_err(|error| error.to_string())?;
+        let subtitle_only =
+            input.stages.is_empty() && input.subtitle.is_some() && input.mask_regions.is_empty();
+        let (request, stage_order_vec, has_video) = if subtitle_only {
+            let sub_input = input.subtitle.as_ref().expect("checked is_some");
+            let sub_spec = self.build_subtitle_job_spec(&job_id, input.private_mode, sub_input)?;
+            let req = build_subtitle_only_job(
+                job_id.clone(),
+                source_media,
+                clip_range,
+                input.output_directory.clone(),
+                PrivateMode(input.private_mode),
+                0,
+                sub_spec,
+            )
+            .map_err(|error| error.to_string())?;
+            (req, Vec::new(), false)
+        } else {
+            let (stage_order, stages) = self.build_stage_specs(&input)?;
+            let stage_order_vec = stage_order.stages().to_vec();
+            let mut req = build_video_pipeline_job(VideoPipelineJobSpec {
+                job_id: job_id.clone(),
+                source_media,
+                clip_range,
+                stage_order,
+                stages,
+                output_directory: input.output_directory.clone(),
+                private_mode: PrivateMode(input.private_mode),
+                hardware_tier: input.hardware_tier,
+                priority: 0,
+            })
+            .map_err(|error| error.to_string())?;
+            if let Some(sub_input) = input.subtitle.as_ref() {
+                let sub_spec =
+                    self.build_subtitle_job_spec(&job_id, input.private_mode, sub_input)?;
+                req = attach_subtitle_pipeline(req, sub_spec).map_err(|error| error.to_string())?;
+            }
+            (req, stage_order_vec, true)
+        };
 
         let tauri_handle;
         let _rt_guard = match tokio::runtime::Handle::try_current() {
@@ -1071,7 +1550,7 @@ impl AppRuntime {
         let handle = self.scheduler.submit_with_options(
             request,
             SubmitOptions {
-                final_encode: Some(FinalEncodeConfig {
+                final_encode: has_video.then(|| FinalEncodeConfig {
                     codec: input.codec,
                     media_tools: self.media_tools.clone(),
                 }),
@@ -1093,8 +1572,9 @@ impl AppRuntime {
             total: 1,
             message: None,
             outputs: Vec::new(),
+            untranslated_count: 0,
             private_mode: input.private_mode,
-            codec: Some(input.codec),
+            codec: has_video.then_some(input.codec),
             failure: None,
             stage_order: stage_order_vec,
             completed_stages: Vec::new(),
@@ -1178,6 +1658,7 @@ impl AppRuntime {
                     total: 1,
                     message: Some("resuming from saved checkpoint".into()),
                     outputs: Vec::new(),
+                    untranslated_count: 0,
                     private_mode: false,
                     codec: prev_codec,
                     failure: None,
@@ -1261,6 +1742,7 @@ impl AppRuntime {
             total: 1,
             message: Some("resuming from saved checkpoint".into()),
             outputs: Vec::new(),
+            untranslated_count: 0,
             private_mode: false,
             codec: Some(codec),
             failure: None,
@@ -1316,6 +1798,7 @@ impl AppRuntime {
                     let stored = &stored_jobs[idx];
                     summary.completed_stages = stored.completed_stages.clone();
                     summary.resumable = stored.resumable;
+                    summary.untranslated_count = stored.untranslated_count;
                     if summary.codec.is_none() {
                         summary.codec = parse_nvenc_codec(stored.final_codec.as_deref());
                     }
@@ -1337,6 +1820,7 @@ impl AppRuntime {
                     total: 1,
                     message: None,
                     outputs: stored.outputs,
+                    untranslated_count: stored.untranslated_count,
                     private_mode: stored.private_mode,
                     codec,
                     failure: None,
@@ -1586,6 +2070,7 @@ mod tests {
                     codec: NvencCodec::Hevc,
                     private_mode: false,
                     dry_run_inpaint: true,
+                    subtitle: None,
                 },
                 move |event| {
                     let _ = tx.send(event);
@@ -1677,6 +2162,7 @@ mod tests {
                     codec: NvencCodec::Hevc,
                     private_mode: false,
                     dry_run_inpaint: true,
+                    subtitle: None,
                 },
                 move |event| {
                     let _ = tx.send(event);
@@ -1853,6 +2339,7 @@ mod tests {
                     codec: NvencCodec::Hevc,
                     private_mode: false,
                     dry_run_inpaint: false,
+                    subtitle: None,
                 },
                 move |event| {
                     let _ = tx1.send(event);
@@ -1918,6 +2405,7 @@ mod tests {
                     codec: NvencCodec::Hevc,
                     private_mode: false,
                     dry_run_inpaint: false,
+                    subtitle: None,
                 },
                 move |event| {
                     let _ = tx2.send(event);
@@ -2078,6 +2566,7 @@ runpy.run_path({target:?}, run_name="__main__")
                     codec: NvencCodec::Hevc,
                     private_mode: false,
                     dry_run_inpaint: false,
+                    subtitle: None,
                 },
                 move |event| {
                     let _ = tx1.send(event);
@@ -2267,6 +2756,7 @@ runpy.run_path({target:?}, run_name="__main__")
                     codec: NvencCodec::Hevc,
                     private_mode: false,
                     dry_run_inpaint: false,
+                    subtitle: None,
                 },
                 move |event| {
                     let _ = tx1.send(event);
@@ -2432,6 +2922,7 @@ raise SystemExit(mod.run(session, mod.parse_request(spec)))
                     codec: NvencCodec::Hevc,
                     private_mode: false,
                     dry_run_inpaint: false,
+                    subtitle: None,
                 },
                 move |event| {
                     let _ = tx.send(event);
@@ -2555,6 +3046,7 @@ runpy.run_path({target:?}, run_name="__main__")
                         codec: NvencCodec::H264,
                         private_mode: false,
                         dry_run_inpaint: false,
+                        subtitle: None,
                     },
                     move |event| {
                         let _ = tx.send(event);
@@ -2666,6 +3158,7 @@ runpy.run_path({target:?}, run_name="__main__")
                             codec: NvencCodec::Hevc,
                             private_mode: false,
                             dry_run_inpaint: false,
+                            subtitle: None,
                         },
                         move |event| {
                             let _ = tx.send(event);
@@ -2714,5 +3207,905 @@ runpy.run_path({target:?}, run_name="__main__")
                 .collect();
             assert_eq!(persisted_ids, expected);
         }
+    }
+
+    struct StubM3bTransport {
+        remote_calls: std::sync::atomic::AtomicUsize,
+        local_calls: std::sync::atomic::AtomicUsize,
+        saw_dict: std::sync::atomic::AtomicBool,
+        refuse_first_and_fail_local_second: bool,
+    }
+
+    #[async_trait]
+    impl TranslationTransport for StubM3bTransport {
+        async fn complete(
+            &self,
+            request: TranslationRequest<'_>,
+        ) -> Result<TranslationResponse, TranslateError> {
+            if request
+                .dictionary
+                .instruction()
+                .contains("\"星の名前\" => \"별의 이름\"")
+            {
+                self.saw_dict
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            match request.endpoint.location() {
+                TranslationLocation::Remote => {
+                    self.remote_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if self.refuse_first_and_fail_local_second && request.chunk.start_index == 0 {
+                        return Ok(TranslationResponse {
+                            text: None,
+                            explicit_refusal: true,
+                        });
+                    }
+                    if self.refuse_first_and_fail_local_second && request.chunk.start_index > 0 {
+                        return Err(TranslateError::Transport);
+                    }
+                    let lines: Vec<String> = request
+                        .chunk
+                        .lines
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| format!("원격 {}", request.chunk.start_index + i))
+                        .collect();
+                    Ok(TranslationResponse {
+                        text: Some(lines.join("\n")),
+                        explicit_refusal: false,
+                    })
+                }
+                TranslationLocation::Local => {
+                    self.local_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if self.refuse_first_and_fail_local_second && request.chunk.start_index > 0 {
+                        return Err(TranslateError::Transport);
+                    }
+                    let lines: Vec<String> = request
+                        .chunk
+                        .lines
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| format!("로컬폴백 {}", request.chunk.start_index + i))
+                        .collect();
+                    Ok(TranslationResponse {
+                        text: Some(lines.join("\n")),
+                        explicit_refusal: false,
+                    })
+                }
+            }
+        }
+    }
+
+    fn make_m3b_av_source(path: &Path, seconds: u32) {
+        let output = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-n",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x120:rate=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-t",
+                &seconds.to_string(),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+
+    #[test]
+    fn m3b_translation_profile_and_keyring_secret_isolation_crud() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let secrets = Arc::new(MemorySecretStore::default());
+        let transport = Arc::new(DisabledTranslationTransport);
+        let runtime = AppRuntime::new_with_services(
+            data_dir.clone(),
+            test_engines_dir(),
+            Arc::new(ReadyGpu),
+            Arc::new(StubUv),
+            MediaTools::default(),
+            None,
+            secrets.clone(),
+            transport,
+        )
+        .unwrap();
+
+        let plaintext_key = "sk-hinomo-secret-key-must-never-touch-sqlite";
+        let saved = runtime
+            .save_translation_profile(SaveTranslationProfileInput {
+                id: Some("deepseek-main".into()),
+                name: "DeepSeek Main".into(),
+                base_url: "https://api.deepseek.com/v1/chat/completions".into(),
+                model: "deepseek-chat".into(),
+                is_local: false,
+                api_key: Some(plaintext_key.into()),
+                clear_api_key: false,
+            })
+            .unwrap();
+        assert_eq!(saved.id, "deepseek-main");
+        assert!(saved.has_credential);
+
+        // SecretStore holds the credential while SQLite raw bytes contain zero plaintext secret.
+        let stored_profile = runtime
+            .sqlite
+            .load_translation_profile("deepseek-main")
+            .unwrap()
+            .unwrap();
+        let cid = stored_profile
+            .credential_id
+            .clone()
+            .expect("credential_id set");
+        assert_eq!(secrets.get(&cid).unwrap().as_deref(), Some(plaintext_key));
+        let db_bytes = fs::read(data_dir.join("hinomo.sqlite")).unwrap();
+        assert!(
+            !db_bytes
+                .windows(plaintext_key.len())
+                .any(|w| w == plaintext_key.as_bytes()),
+            "plaintext API key leaked into SQLite"
+        );
+
+        // Update without api_key preserves existing Keyring entry.
+        let updated = runtime
+            .save_translation_profile(SaveTranslationProfileInput {
+                id: Some("deepseek-main".into()),
+                name: "DeepSeek Updated".into(),
+                base_url: "https://api.deepseek.com/v1/chat/completions".into(),
+                model: "deepseek-reasoner".into(),
+                is_local: false,
+                api_key: None,
+                clear_api_key: false,
+            })
+            .unwrap();
+        assert!(updated.has_credential);
+        assert_eq!(updated.name, "DeepSeek Updated");
+        assert_eq!(secrets.get(&cid).unwrap().as_deref(), Some(plaintext_key));
+
+        // Reject spoofed local flag and insecure HTTP remote.
+        assert!(runtime
+            .save_translation_profile(SaveTranslationProfileInput {
+                id: None,
+                name: "Bad".into(),
+                base_url: "http://api.deepseek.com/v1/chat/completions".into(),
+                model: "deepseek-chat".into(),
+                is_local: false,
+                api_key: None,
+                clear_api_key: false,
+            })
+            .is_err());
+
+        // Clear API key deletes secret from Keyring.
+        let cleared = runtime
+            .save_translation_profile(SaveTranslationProfileInput {
+                id: Some("deepseek-main".into()),
+                name: "DeepSeek Updated".into(),
+                base_url: "https://api.deepseek.com/v1/chat/completions".into(),
+                model: "deepseek-reasoner".into(),
+                is_local: false,
+                api_key: None,
+                clear_api_key: true,
+            })
+            .unwrap();
+        assert!(!cleared.has_credential);
+        assert_eq!(secrets.get(&cid).unwrap(), None);
+
+        // Re-save with key then delete profile: Keyring secret must be removed too.
+        runtime
+            .save_translation_profile(SaveTranslationProfileInput {
+                id: Some("deepseek-main".into()),
+                name: "DeepSeek Updated".into(),
+                base_url: "https://api.deepseek.com/v1/chat/completions".into(),
+                model: "deepseek-reasoner".into(),
+                is_local: false,
+                api_key: Some(plaintext_key.into()),
+                clear_api_key: false,
+            })
+            .unwrap();
+        let new_cid = runtime
+            .sqlite
+            .load_translation_profile("deepseek-main")
+            .unwrap()
+            .unwrap()
+            .credential_id
+            .unwrap();
+        assert!(runtime.delete_translation_profile("deepseek-main").unwrap());
+        assert!(runtime.list_translation_profiles().unwrap().is_empty());
+        assert_eq!(secrets.get(&new_cid).unwrap(), None);
+    }
+
+    #[test]
+    fn m3b_term_dictionary_crud() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::new(
+            dir.path().join("data"),
+            test_engines_dir(),
+            Arc::new(ReadyGpu),
+            Arc::new(StubUv),
+            MediaTools::default(),
+            None,
+        )
+        .unwrap();
+
+        let saved = runtime
+            .save_term_dictionary(SaveTermDictionaryInput {
+                name: "anime-terms".into(),
+                entries: vec![TermEntry {
+                    source: "星の名前".into(),
+                    target: "별의 이름".into(),
+                }],
+            })
+            .unwrap();
+        assert_eq!(saved.name, "anime-terms");
+        assert_eq!(runtime.list_term_dictionaries().unwrap().len(), 1);
+        assert!(runtime
+            .save_term_dictionary(SaveTermDictionaryInput {
+                name: " ".into(),
+                entries: Vec::new(),
+            })
+            .is_err());
+        assert!(runtime.delete_term_dictionary("anime-terms").unwrap());
+        assert!(runtime.list_term_dictionaries().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn m3b_submit_job_video_stt_dual_translation_soft_mux_and_untranslated_warning() {
+        let py = env::var_os("HINOMO_PYTHON")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "python".into());
+        let py_ok = std::process::Command::new(&py)
+            .args(["-c", "import av, cv2, numpy"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let ff_ok = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(
+            py_ok && ff_ok,
+            "requires ffmpeg and HINOMO_PYTHON with av, cv2, numpy"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("clip_m3b.mp4");
+        let output_dir = dir.path().join("outputs");
+        fs::create_dir(&output_dir).unwrap();
+        make_m3b_av_source(&source, 6);
+
+        let engines_dir = test_engines_dir();
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            WATERMARK_LAMA_ENGINE_ID.to_owned(),
+            EngineCommand {
+                program: py.clone(),
+                args: vec![engines_dir
+                    .join("watermark-lama/entrypoint.py")
+                    .into_os_string()],
+            },
+        );
+        overrides.insert(
+            STT_KOTOBA_WHISPER_ENGINE_ID.to_owned(),
+            EngineCommand {
+                program: py,
+                args: vec![engines_dir
+                    .join("stt-kotoba-whisper/entrypoint.py")
+                    .into_os_string()],
+            },
+        );
+
+        let secrets = Arc::new(MemorySecretStore::default());
+        let transport = Arc::new(StubM3bTransport {
+            remote_calls: std::sync::atomic::AtomicUsize::new(0),
+            local_calls: std::sync::atomic::AtomicUsize::new(0),
+            saw_dict: std::sync::atomic::AtomicBool::new(false),
+            refuse_first_and_fail_local_second: true,
+        });
+        let runtime = AppRuntime::new_with_services(
+            dir.path().join("data"),
+            engines_dir,
+            Arc::new(ReadyGpu),
+            Arc::new(StubUv),
+            MediaTools::default(),
+            None,
+            secrets,
+            transport.clone(),
+        )
+        .unwrap()
+        .with_engine_command_overrides(overrides);
+
+        runtime
+            .save_translation_profile(SaveTranslationProfileInput {
+                id: Some("remote-ds".into()),
+                name: "DeepSeek".into(),
+                base_url: "https://api.deepseek.example/v1/chat/completions".into(),
+                model: "deepseek-chat".into(),
+                is_local: false,
+                api_key: Some("sk-test-m3b".into()),
+                clear_api_key: false,
+            })
+            .unwrap();
+        runtime
+            .save_translation_profile(SaveTranslationProfileInput {
+                id: Some("local-basalt".into()),
+                name: "Basalt Local".into(),
+                base_url: "http://127.0.0.1:11434/v1/chat/completions".into(),
+                model: "basalt-local".into(),
+                is_local: true,
+                api_key: None,
+                clear_api_key: false,
+            })
+            .unwrap();
+        runtime
+            .save_term_dictionary(SaveTermDictionaryInput {
+                name: "show".into(),
+                entries: vec![TermEntry {
+                    source: "星の名前".into(),
+                    target: "별의 이름".into(),
+                }],
+            })
+            .unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let submitted = runtime
+            .submit_job(
+                SubmitJobInput {
+                    source_path: source,
+                    output_directory: output_dir.clone(),
+                    clip_range: Some(ClipRangeInput {
+                        start_ms: 0,
+                        end_ms: 5200,
+                    }),
+                    stages: vec![VideoStageInput::WatermarkRemoval {
+                        engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
+                        mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
+                        crop_padding: Some(16),
+                        dry_run_inpaint: true,
+                    }],
+                    hardware_tier: None,
+                    mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
+                    crop_padding: 16,
+                    codec: NvencCodec::Hevc,
+                    private_mode: false,
+                    dry_run_inpaint: true,
+                    subtitle: Some(SubtitleJobInput {
+                        stt_engine_id: STT_KOTOBA_WHISPER_ENGINE_ID.into(),
+                        source_language: "ja".into(),
+                        target_language: "ko".into(),
+                        dry_run_stt: true,
+                        remote_profile_id: Some("remote-ds".into()),
+                        local_profile_id: Some("local-basalt".into()),
+                        local_only: false,
+                        local_required_vram_mb: 2048,
+                        dictionary_name: Some("show".into()),
+                        write_srt: true,
+                        dual_subtitles: true,
+                        soft_mux: true,
+                        approve_private_remote: false,
+                        chunk_lines: Some(2),
+                    }),
+                },
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .unwrap();
+
+        let mut terminal = None;
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+            .await
+            .unwrap()
+        {
+            if event.state != "running" {
+                terminal = Some(event);
+                break;
+            }
+        }
+        let terminal = terminal.expect("missing terminal event");
+        assert_eq!(terminal.state, "completed", "{:?}", terminal.failure);
+        assert!(terminal.untranslated_count > 0);
+        assert!(transport.saw_dict.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(output_dir.join("clip_m3b.ko.srt").is_file());
+        assert!(output_dir.join("clip_m3b.dual.srt").is_file());
+
+        let video_out = terminal
+            .outputs
+            .iter()
+            .find(|a| a.kind == hinomo_core::domain::OutputArtifactKind::Video)
+            .unwrap();
+        let probe = MediaTools::default().probe(&video_out.path).unwrap();
+        assert_eq!(probe.subtitle_codecs, vec!["mov_text"]);
+
+        let summary = runtime
+            .list_jobs()
+            .unwrap()
+            .into_iter()
+            .find(|j| j.id == submitted.id)
+            .unwrap();
+        assert_eq!(summary.untranslated_count, terminal.untranslated_count);
+    }
+
+    #[tokio::test]
+    async fn m3b_submit_job_private_mode_blocks_remote_without_approval() {
+        let py = env::var_os("HINOMO_PYTHON")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "python".into());
+        let py_ok = std::process::Command::new(&py)
+            .args(["-c", "import av, numpy"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let ff_ok = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(
+            py_ok && ff_ok,
+            "requires ffmpeg and HINOMO_PYTHON with av, numpy"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("priv_sub.mp4");
+        let output_dir = dir.path().join("outputs");
+        fs::create_dir(&output_dir).unwrap();
+        make_m3b_av_source(&source, 3);
+
+        let engines_dir = test_engines_dir();
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            STT_KOTOBA_WHISPER_ENGINE_ID.to_owned(),
+            EngineCommand {
+                program: py,
+                args: vec![engines_dir
+                    .join("stt-kotoba-whisper/entrypoint.py")
+                    .into_os_string()],
+            },
+        );
+
+        let transport = Arc::new(StubM3bTransport {
+            remote_calls: std::sync::atomic::AtomicUsize::new(0),
+            local_calls: std::sync::atomic::AtomicUsize::new(0),
+            saw_dict: std::sync::atomic::AtomicBool::new(false),
+            refuse_first_and_fail_local_second: false,
+        });
+        let runtime = AppRuntime::new_with_services(
+            dir.path().join("data"),
+            engines_dir,
+            Arc::new(ReadyGpu),
+            Arc::new(StubUv),
+            MediaTools::default(),
+            None,
+            Arc::new(MemorySecretStore::default()),
+            transport.clone(),
+        )
+        .unwrap()
+        .with_engine_command_overrides(overrides);
+
+        runtime
+            .save_translation_profile(SaveTranslationProfileInput {
+                id: Some("remote-ds".into()),
+                name: "DeepSeek".into(),
+                base_url: "https://api.deepseek.example/v1/chat/completions".into(),
+                model: "deepseek-chat".into(),
+                is_local: false,
+                api_key: None,
+                clear_api_key: false,
+            })
+            .unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        runtime
+            .submit_job(
+                SubmitJobInput {
+                    source_path: source,
+                    output_directory: output_dir,
+                    clip_range: None,
+                    stages: Vec::new(),
+                    hardware_tier: None,
+                    mask_regions: Vec::new(),
+                    crop_padding: 64,
+                    codec: NvencCodec::Hevc,
+                    private_mode: true,
+                    dry_run_inpaint: false,
+                    subtitle: Some(SubtitleJobInput {
+                        stt_engine_id: STT_KOTOBA_WHISPER_ENGINE_ID.into(),
+                        source_language: "ja".into(),
+                        target_language: "ko".into(),
+                        dry_run_stt: true,
+                        remote_profile_id: Some("remote-ds".into()),
+                        local_profile_id: None,
+                        local_only: false,
+                        local_required_vram_mb: 0,
+                        dictionary_name: None,
+                        write_srt: false,
+                        dual_subtitles: false,
+                        soft_mux: false,
+                        approve_private_remote: false,
+                        chunk_lines: None,
+                    }),
+                },
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .unwrap();
+
+        let mut terminal = None;
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+            .await
+            .unwrap()
+        {
+            if event.state != "running" {
+                terminal = Some(event);
+                break;
+            }
+        }
+        let terminal = terminal.expect("missing terminal event");
+        assert_eq!(terminal.state, "completed", "{:?}", terminal.failure);
+        assert_eq!(
+            transport
+                .remote_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(terminal.untranslated_count > 0);
+        assert_eq!(runtime.sqlite_job_count().unwrap(), 0);
+    }
+
+    struct ToggleFailDeleteSecretStore {
+        inner: MemorySecretStore,
+        fail_delete: std::sync::atomic::AtomicBool,
+    }
+
+    impl SecretStore for ToggleFailDeleteSecretStore {
+        fn set(&self, id: &str, value: &str) -> Result<(), hinomo_runtime::keyring::SecretError> {
+            self.inner.set(id, value)
+        }
+        fn get(&self, id: &str) -> Result<Option<String>, hinomo_runtime::keyring::SecretError> {
+            self.inner.get(id)
+        }
+        fn delete(&self, id: &str) -> Result<(), hinomo_runtime::keyring::SecretError> {
+            if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(hinomo_runtime::keyring::SecretError);
+            }
+            self.inner.delete(id)
+        }
+    }
+
+    #[test]
+    fn m3b_major2_and_minor1_cow_keyring_swap_rollback_and_origin_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let secrets = Arc::new(ToggleFailDeleteSecretStore {
+            inner: MemorySecretStore::default(),
+            fail_delete: std::sync::atomic::AtomicBool::new(false),
+        });
+        let runtime = AppRuntime::new_with_services(
+            data_dir.clone(),
+            test_engines_dir(),
+            Arc::new(ReadyGpu),
+            Arc::new(StubUv),
+            MediaTools::default(),
+            None,
+            secrets.clone(),
+            Arc::new(DisabledTranslationTransport),
+        )
+        .unwrap();
+
+        let key_v1 = "sk-v1-original-secret";
+        let key_v2 = "sk-v2-rotated-secret";
+
+        runtime
+            .save_translation_profile(SaveTranslationProfileInput {
+                id: Some("ds".into()),
+                name: "DeepSeek".into(),
+                base_url: "https://api.deepseek.com/v1/chat/completions".into(),
+                model: "deepseek-chat".into(),
+                is_local: false,
+                api_key: Some(key_v1.into()),
+                clear_api_key: false,
+            })
+            .unwrap();
+        let cid_v1 = runtime
+            .sqlite
+            .load_translation_profile("ds")
+            .unwrap()
+            .unwrap()
+            .credential_id
+            .unwrap();
+        assert_eq!(secrets.get(&cid_v1).unwrap().as_deref(), Some(key_v1));
+
+        // MINOR-1: changing origin without supplying a new API key or clear_api_key must fail.
+        assert!(runtime
+            .save_translation_profile(SaveTranslationProfileInput {
+                id: Some("ds".into()),
+                name: "DeepSeek Moved".into(),
+                base_url: "https://evil.example.com/v1/chat/completions".into(),
+                model: "deepseek-chat".into(),
+                is_local: false,
+                api_key: None,
+                clear_api_key: false,
+            })
+            .is_err());
+        // MINOR-1: changing is_local without supplying a new key or clear_api_key must fail.
+        assert!(runtime
+            .save_translation_profile(SaveTranslationProfileInput {
+                id: Some("ds".into()),
+                name: "DeepSeek Local".into(),
+                base_url: "http://127.0.0.1:11434/v1/chat/completions".into(),
+                model: "qwen".into(),
+                is_local: true,
+                api_key: None,
+                clear_api_key: false,
+            })
+            .is_err());
+        assert_eq!(secrets.get(&cid_v1).unwrap().as_deref(), Some(key_v1));
+
+        // (a) Rotating API key allocates a NEW UUID and deletes the old UUID after SQLite commit.
+        runtime
+            .save_translation_profile(SaveTranslationProfileInput {
+                id: Some("ds".into()),
+                name: "DeepSeek".into(),
+                base_url: "https://api.deepseek.com/v1/chat/completions".into(),
+                model: "deepseek-chat".into(),
+                is_local: false,
+                api_key: Some(key_v2.into()),
+                clear_api_key: false,
+            })
+            .unwrap();
+        let cid_v2 = runtime
+            .sqlite
+            .load_translation_profile("ds")
+            .unwrap()
+            .unwrap()
+            .credential_id
+            .unwrap();
+        assert_ne!(cid_v1, cid_v2);
+        assert_eq!(secrets.get(&cid_v1).unwrap(), None);
+        assert_eq!(secrets.get(&cid_v2).unwrap().as_deref(), Some(key_v2));
+
+        // (b) Inject SQLite write failure via trigger: both key rotation and clear_api_key must preserve cid_v2 / key_v2.
+        let conn = rusqlite::Connection::open(data_dir.join("hinomo.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_profile_insert BEFORE INSERT ON translation_profiles BEGIN SELECT RAISE(ABORT, 'injected sqlite error'); END;",
+        )
+        .unwrap();
+
+        assert!(runtime
+            .save_translation_profile(SaveTranslationProfileInput {
+                id: Some("ds".into()),
+                name: "DeepSeek".into(),
+                base_url: "https://api.deepseek.com/v1/chat/completions".into(),
+                model: "deepseek-chat".into(),
+                is_local: false,
+                api_key: Some("sk-v3-aborted".into()),
+                clear_api_key: false,
+            })
+            .is_err());
+        assert_eq!(
+            runtime
+                .sqlite
+                .load_translation_profile("ds")
+                .unwrap()
+                .unwrap()
+                .credential_id
+                .as_deref(),
+            Some(cid_v2.as_str())
+        );
+        assert_eq!(secrets.get(&cid_v2).unwrap().as_deref(), Some(key_v2));
+
+        assert!(runtime
+            .save_translation_profile(SaveTranslationProfileInput {
+                id: Some("ds".into()),
+                name: "DeepSeek".into(),
+                base_url: "https://api.deepseek.com/v1/chat/completions".into(),
+                model: "deepseek-chat".into(),
+                is_local: false,
+                api_key: None,
+                clear_api_key: true,
+            })
+            .is_err());
+        assert_eq!(
+            runtime
+                .sqlite
+                .load_translation_profile("ds")
+                .unwrap()
+                .unwrap()
+                .credential_id
+                .as_deref(),
+            Some(cid_v2.as_str())
+        );
+        assert_eq!(secrets.get(&cid_v2).unwrap().as_deref(), Some(key_v2));
+        conn.execute_batch("DROP TRIGGER fail_profile_insert;")
+            .unwrap();
+
+        // (c) delete_translation_profile keeps SQLite row when SecretStore::delete fails; succeeds on retry.
+        secrets
+            .fail_delete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(runtime.delete_translation_profile("ds").is_err());
+        assert!(runtime
+            .sqlite
+            .load_translation_profile("ds")
+            .unwrap()
+            .is_some());
+        assert_eq!(secrets.get(&cid_v2).unwrap().as_deref(), Some(key_v2));
+
+        secrets
+            .fail_delete
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(runtime.delete_translation_profile("ds").unwrap());
+        assert!(runtime
+            .sqlite
+            .load_translation_profile("ds")
+            .unwrap()
+            .is_none());
+        assert_eq!(secrets.get(&cid_v2).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn m3b_major1_app_runtime_resume_rejects_video_plus_subtitle_job_and_preserves_checkpoint(
+    ) {
+        let py = env::var_os("HINOMO_PYTHON")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "python".into());
+        let py_ok = std::process::Command::new(&py)
+            .args(["-c", "import av, cv2, numpy"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let ff_ok = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(
+            py_ok && ff_ok,
+            "requires ffmpeg and HINOMO_PYTHON with av, cv2, numpy"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("app_major1.mp4");
+        let output_dir = dir.path().join("outputs");
+        fs::create_dir(&output_dir).unwrap();
+        make_m3b_av_source(&source, 3);
+
+        let engines_dir = test_engines_dir();
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            WATERMARK_LAMA_ENGINE_ID.to_owned(),
+            EngineCommand {
+                program: py.clone(),
+                args: vec![engines_dir
+                    .join("watermark-lama/entrypoint.py")
+                    .into_os_string()],
+            },
+        );
+        overrides.insert(
+            MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.to_owned(),
+            EngineCommand {
+                program: py.clone(),
+                args: vec![engines_dir
+                    .join("mosaic-kukkiri-kiyo-v4/entrypoint.py")
+                    .into_os_string()],
+            },
+        );
+        overrides.insert(
+            STT_KOTOBA_WHISPER_ENGINE_ID.to_owned(),
+            EngineCommand {
+                program: py,
+                args: vec![engines_dir
+                    .join("stt-kotoba-whisper/entrypoint.py")
+                    .into_os_string()],
+            },
+        );
+
+        let runtime = AppRuntime::new_with_services(
+            dir.path().join("data"),
+            engines_dir,
+            Arc::new(ReadyGpu),
+            Arc::new(StubUv),
+            MediaTools::default(),
+            None,
+            Arc::new(MemorySecretStore::default()),
+            Arc::new(DisabledTranslationTransport),
+        )
+        .unwrap()
+        .with_engine_command_overrides(overrides);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let submitted = runtime
+            .submit_job(
+                SubmitJobInput {
+                    source_path: source,
+                    output_directory: output_dir,
+                    clip_range: Some(ClipRangeInput {
+                        start_ms: 0,
+                        end_ms: 1200,
+                    }),
+                    stages: vec![
+                        VideoStageInput::WatermarkRemoval {
+                            engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
+                            mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
+                            crop_padding: Some(16),
+                            dry_run_inpaint: true,
+                        },
+                        VideoStageInput::MosaicRestoration {
+                            engine_id: MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
+                            model: Some("kiyo-v4".into()),
+                            sensitivity: Some("high".into()),
+                            dry_run_restore: false,
+                        },
+                    ],
+                    hardware_tier: None,
+                    mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
+                    crop_padding: 16,
+                    codec: NvencCodec::Hevc,
+                    private_mode: false,
+                    dry_run_inpaint: true,
+                    subtitle: Some(SubtitleJobInput {
+                        stt_engine_id: STT_KOTOBA_WHISPER_ENGINE_ID.into(),
+                        source_language: "ja".into(),
+                        target_language: "ko".into(),
+                        dry_run_stt: true,
+                        remote_profile_id: None,
+                        local_profile_id: None,
+                        local_only: false,
+                        local_required_vram_mb: 0,
+                        dictionary_name: None,
+                        write_srt: true,
+                        dual_subtitles: true,
+                        soft_mux: true,
+                        approve_private_remote: false,
+                        chunk_lines: None,
+                    }),
+                },
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .unwrap();
+
+        let mut terminal = None;
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+            .await
+            .unwrap()
+        {
+            if event.state != "running" {
+                terminal = Some(event);
+                break;
+            }
+        }
+        let terminal = terminal.expect("missing terminal event");
+        assert_eq!(terminal.state, "failed");
+        assert!(!terminal.resumable);
+
+        let cp_before = runtime.sqlite.checkpoints(&submitted.id).unwrap();
+        assert_eq!(cp_before.len(), 1);
+        assert_eq!(cp_before[0].stage_id, "watermark-removal");
+
+        let listed = runtime
+            .list_jobs()
+            .unwrap()
+            .into_iter()
+            .find(|j| j.id == submitted.id)
+            .unwrap();
+        assert!(!listed.resumable);
+
+        let err = runtime.resume_job(&submitted.id, |_| {}).unwrap_err();
+        assert!(err.contains("not resumable"), "unexpected error: {err}");
+        assert_eq!(
+            runtime.sqlite.checkpoints(&submitted.id).unwrap(),
+            cp_before
+        );
     }
 }

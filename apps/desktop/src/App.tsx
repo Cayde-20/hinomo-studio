@@ -15,6 +15,8 @@ import {
   isTauriRuntime,
   listEngines,
   listJobs,
+  listTermDictionaries,
+  listTranslationProfiles,
   subscribeInstallProgress,
   subscribeJobProgress,
 } from "./lib/tauriBridge";
@@ -22,6 +24,8 @@ import type {
   EngineCatalogItem,
   EngineInstallProgressEvent,
   JobSummary,
+  TermDictionary,
+  TranslationProfileView,
 } from "./lib/types";
 import EngineSettingsPage from "./pages/EngineSettingsPage";
 import WorkbenchPage from "./pages/WorkbenchPage";
@@ -32,6 +36,12 @@ export default function App() {
   const [route, setRoute] = useState<AppRoute>("workbench");
   const [engines, setEngines] = useState<EngineCatalogItem[]>([]);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
+  const [translationProfiles, setTranslationProfiles] = useState<
+    TranslationProfileView[]
+  >([]);
+  const [termDictionaries, setTermDictionaries] = useState<TermDictionary[]>(
+    []
+  );
   const [privateMode, setPrivateMode] = useState(false);
   const [installProgress, setInstallProgress] = useState<
     Record<string, EngineInstallProgressEvent>
@@ -53,10 +63,22 @@ export default function App() {
     setJobs(items);
   }, []);
 
+  const refreshProfiles = useCallback(async () => {
+    const items = await listTranslationProfiles();
+    setTranslationProfiles(items);
+  }, []);
+
+  const refreshDictionaries = useCallback(async () => {
+    const items = await listTermDictionaries();
+    setTermDictionaries(items);
+  }, []);
+
   useEffect(() => {
     void refreshEngines();
     void refreshJobs();
-  }, [refreshEngines, refreshJobs]);
+    void refreshProfiles();
+    void refreshDictionaries();
+  }, [refreshEngines, refreshJobs, refreshProfiles, refreshDictionaries]);
 
   useEffect(() => {
     let active = true;
@@ -168,6 +190,8 @@ export default function App() {
         <WorkbenchPage
           engines={engines}
           jobs={jobs}
+          translationProfiles={translationProfiles}
+          termDictionaries={termDictionaries}
           privateMode={privateMode}
           activityLog={activityLog}
           onPrivateModeChange={setPrivateMode}
@@ -180,8 +204,12 @@ export default function App() {
       ) : (
         <EngineSettingsPage
           engines={engines}
+          translationProfiles={translationProfiles}
+          termDictionaries={termDictionaries}
           installProgress={installProgress}
           onRefreshEngines={refreshEngines}
+          onRefreshProfiles={refreshProfiles}
+          onRefreshDictionaries={refreshDictionaries}
           onAppendActivity={appendActivity}
         />
       )}

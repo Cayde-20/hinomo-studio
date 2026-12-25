@@ -33,6 +33,7 @@ export function applyJobProgressEvent(
         total: event.total,
         message: event.message,
         outputs: event.outputs,
+        untranslated_count: event.untranslated_count ?? 0,
         private_mode: event.private_mode,
         codec: null,
         failure: event.failure,
@@ -65,6 +66,10 @@ export function applyJobProgressEvent(
       total: event.total,
       message: event.message,
       outputs: event.outputs.length > 0 ? event.outputs : job.outputs,
+      untranslated_count:
+        event.state === "running"
+          ? job.untranslated_count
+          : (event.untranslated_count ?? job.untranslated_count),
       failure:
         event.state === "running" ? null : (event.failure ?? job.failure),
       stage_order:
@@ -125,6 +130,10 @@ export function mergeJobSummary(
   const merged: JobSummary = {
     ...incoming,
     outputs: incoming.outputs.length > 0 ? incoming.outputs : existing.outputs,
+    untranslated_count:
+      incoming.untranslated_count > 0
+        ? incoming.untranslated_count
+        : existing.untranslated_count,
     stage_order:
       incoming.stage_order.length > 0
         ? incoming.stage_order

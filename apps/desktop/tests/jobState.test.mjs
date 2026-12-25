@@ -16,6 +16,7 @@ function makeSummary(overrides = {}) {
     total: 1,
     message: null,
     outputs: [],
+    untranslated_count: 0,
     private_mode: false,
     codec: "hevc",
     failure: null,
@@ -37,6 +38,7 @@ function makeEvent(overrides = {}) {
     total: 1,
     message: null,
     outputs: [{ kind: "video", path: "outputs/video-1.mp4" }],
+    untranslated_count: 0,
     failure: null,
     private_mode: false,
     stage_order: ["watermark_removal", "mosaic_restoration"],
@@ -169,4 +171,41 @@ test("higher run_generation from explicit resume cleanly transitions failed -> r
   );
   assert.equal(afterStale[0].state, "running");
   assert.equal(afterStale[0].run_generation, 2);
+});
+
+test("untranslated_count is preserved when terminal event arrives before late invoke summary", () => {
+  const afterTerminal = applyJobProgressEvent(
+    [],
+    makeEvent({
+      state: "completed",
+      phase: "completed",
+      untranslated_count: 3,
+      outputs: [
+        { kind: "video", path: "outputs/video-1.mp4" },
+        { kind: "subtitle_track", path: "outputs/video-1.ko.srt" },
+      ],
+    })
+  );
+  assert.equal(afterTerminal[0].untranslated_count, 3);
+
+  const afterLateInvoke = mergeJobSummary(
+    afterTerminal,
+    makeSummary({ untranslated_count: 0 })
+  );
+  assert.equal(afterLateInvoke[0].state, "completed");
+  assert.equal(afterLateInvoke[0].untranslated_count, 3);
+
+  // Late running event for the same generation must not clear untranslated_count or terminal state.
+  const afterLateRunning = applyJobProgressEvent(
+    afterLateInvoke,
+    makeEvent({
+      state: "running",
+      phase: "stage",
+      completed: 1,
+      total: 2,
+      untranslated_count: 0,
+    })
+  );
+  assert.equal(afterLateRunning[0].state, "completed");
+  assert.equal(afterLateRunning[0].untranslated_count, 3);
 });

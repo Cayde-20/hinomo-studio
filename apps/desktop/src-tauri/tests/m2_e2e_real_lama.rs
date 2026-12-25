@@ -324,6 +324,7 @@ assert roi_after_mean < 210.0 and roi_diff > 40.0, f"watermark not removed: afte
                 codec: NvencCodec::Hevc,
                 private_mode: false,
                 dry_run_inpaint: false,
+                subtitle: None,
             },
             move |event| {
                 let _ = done_tx.send(event);

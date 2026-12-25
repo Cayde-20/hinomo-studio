@@ -160,6 +160,58 @@ export interface PreviewSampleResponse {
   frames: PreviewFramePair[];
 }
 
+export type SttEngineId = "stt-kotoba-whisper" | "stt-whisperx";
+
+export interface TranslationProfileView {
+  id: string;
+  name: string;
+  base_url: string;
+  model: string;
+  is_local: boolean;
+  has_credential: boolean;
+}
+
+export interface SaveTranslationProfileInput {
+  id?: string | null;
+  name: string;
+  base_url: string;
+  model: string;
+  is_local: boolean;
+  api_key?: string | null;
+  clear_api_key?: boolean;
+}
+
+export interface TermEntry {
+  source: string;
+  target: string;
+}
+
+export interface TermDictionary {
+  name: string;
+  entries: TermEntry[];
+}
+
+export interface SaveTermDictionaryInput {
+  name: string;
+  entries: TermEntry[];
+}
+
+export interface SubtitleJobInput {
+  stt_engine_id: SttEngineId;
+  source_language: string;
+  target_language: string;
+  dry_run_stt: boolean;
+  remote_profile_id: string | null;
+  local_profile_id: string | null;
+  local_only: boolean;
+  local_required_vram_mb: number;
+  dictionary_name: string | null;
+  write_srt: boolean;
+  dual_subtitles: boolean;
+  soft_mux: boolean;
+  approve_private_remote: boolean;
+}
+
 export interface OutputArtifact {
   kind: "video" | "subtitle_track";
   path: string;
@@ -176,6 +228,7 @@ export interface SubmitJobInput {
   codec: NvencCodec;
   private_mode: boolean;
   dry_run_inpaint: boolean;
+  subtitle?: SubtitleJobInput | null;
 }
 
 export interface JobSummary {
@@ -188,6 +241,7 @@ export interface JobSummary {
   total: number;
   message: string | null;
   outputs: OutputArtifact[];
+  untranslated_count: number;
   private_mode: boolean;
   codec: NvencCodec | null;
   failure: string | null;
@@ -206,6 +260,7 @@ export interface JobProgressEvent {
   total: number;
   message: string | null;
   outputs: OutputArtifact[];
+  untranslated_count: number;
   failure: string | null;
   private_mode: boolean;
   stage_order: Stage[];

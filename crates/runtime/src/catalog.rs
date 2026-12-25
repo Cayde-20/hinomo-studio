@@ -231,6 +231,43 @@ mod tests {
             tspan.default_params["dry_run_upscale"].as_bool(),
             Some(false)
         );
+
+        let kotoba = catalog.get("stt-kotoba-whisper").unwrap();
+        assert_eq!(
+            kotoba.entrypoint.as_deref(),
+            Some("engines/stt-kotoba-whisper/entrypoint.py")
+        );
+        assert_eq!(kotoba.default_params["device"].as_str(), Some("cuda"));
+        assert_eq!(
+            kotoba.default_params["compute_type"].as_str(),
+            Some("float16")
+        );
+        assert_eq!(kotoba.default_params["language"].as_str(), Some("ja"));
+        assert_eq!(
+            kotoba.default_params["model_id"].as_str(),
+            Some("kotoba-tech/kotoba-whisper-v2.0-faster")
+        );
+        assert_eq!(kotoba.default_params["dry_run_stt"].as_bool(), Some(false));
+
+        let whisperx = catalog.get("stt-whisperx").unwrap();
+        assert_eq!(
+            whisperx.entrypoint.as_deref(),
+            Some("engines/stt-whisperx/entrypoint.py")
+        );
+        assert_eq!(
+            whisperx.default_params["vad_method"].as_str(),
+            Some("silero")
+        );
+        assert_eq!(whisperx.default_params["diarize"].as_bool(), Some(false));
+        assert_eq!(whisperx.default_params["language"].as_str(), Some("ja"));
+        assert_eq!(
+            whisperx.default_params["model_id"].as_str(),
+            Some("large-v3")
+        );
+        assert_eq!(
+            whisperx.default_params["dry_run_stt"].as_bool(),
+            Some(false)
+        );
     }
 
     #[test]

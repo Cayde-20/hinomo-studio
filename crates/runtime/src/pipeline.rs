@@ -1,7 +1,7 @@
 use crate::{
     catalog::EngineCatalog,
     privacy::PrivateWorkspaces,
-    scheduler::{JobRequest, VideoStage},
+    scheduler::{JobRequest, SttStageSpec, SubtitleTranslationConfig, VideoStage},
     supervisor::{
         ArtifactValidation, AttemptDisposition, AttemptRequest, EngineCommand, Supervisor,
         SupervisorError,
@@ -10,7 +10,7 @@ use crate::{
 use hinomo_core::{
     domain::{
         recommended_params, ClipRange, HardwareTier, Job, OomBackoffPolicy, PreviewSample,
-        PrivateMode, SourceMedia, Stage, StageOrder,
+        PrivateMode, SourceMedia, Stage, StageOrder, SubtitleOutputOptions,
     },
     ipc::RunSpec,
 };
@@ -28,6 +28,8 @@ use uuid::Uuid;
 pub const WATERMARK_LAMA_ENGINE_ID: &str = "watermark-lama";
 pub const MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID: &str = "mosaic-kukkiri-kiyo-v4";
 pub const UPSCALE_TSPAN_ENGINE_ID: &str = "upscale-tspan";
+pub const STT_KOTOBA_WHISPER_ENGINE_ID: &str = "stt-kotoba-whisper";
+pub const STT_WHISPERX_ENGINE_ID: &str = "stt-whisperx";
 
 #[derive(Debug, Error)]
 pub enum PipelineError {
@@ -438,7 +440,197 @@ pub fn build_video_pipeline_job(spec: VideoPipelineJobSpec) -> Result<JobRequest
         job,
         stages: ordered_stages,
         translation: None,
+        stt: None,
+        stt_translation: None,
+        subtitle_output: None,
         priority: spec.priority,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct SttEngineParams {
+    pub engine_id: String,
+    pub device: String,
+    pub compute_type: String,
+    pub language: String,
+    pub model_id: String,
+    pub vad_method: Option<String>,
+    pub diarize: Option<bool>,
+    pub dry_run_stt: bool,
+    pub dry_run_delay_ms: Option<u64>,
+}
+
+impl SttEngineParams {
+    pub fn kotoba_whisper() -> Self {
+        Self {
+            engine_id: STT_KOTOBA_WHISPER_ENGINE_ID.into(),
+            device: "cuda".into(),
+            compute_type: "float16".into(),
+            language: "ja".into(),
+            model_id: "kotoba-tech/kotoba-whisper-v2.0-faster".into(),
+            vad_method: None,
+            diarize: None,
+            dry_run_stt: false,
+            dry_run_delay_ms: None,
+        }
+    }
+
+    pub fn whisperx() -> Self {
+        Self {
+            engine_id: STT_WHISPERX_ENGINE_ID.into(),
+            device: "auto".into(),
+            compute_type: "float16".into(),
+            language: "ja".into(),
+            model_id: "large-v3".into(),
+            vad_method: Some("silero".into()),
+            diarize: Some(false),
+            dry_run_stt: false,
+            dry_run_delay_ms: None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), PipelineError> {
+        if !matches!(
+            self.engine_id.as_str(),
+            STT_KOTOBA_WHISPER_ENGINE_ID | STT_WHISPERX_ENGINE_ID
+        ) {
+            return Err(PipelineError::InvalidParams(
+                "STT engine_id must be stt-kotoba-whisper or stt-whisperx",
+            ));
+        }
+        if !matches!(self.device.as_str(), "auto" | "cuda" | "cpu") {
+            return Err(PipelineError::InvalidParams(
+                "STT device must be auto, cuda or cpu",
+            ));
+        }
+        if !matches!(
+            self.compute_type.as_str(),
+            "float16" | "int8" | "int8_float16" | "float32" | "default"
+        ) {
+            return Err(PipelineError::InvalidParams("STT compute_type is invalid"));
+        }
+        if self.language.trim().is_empty() {
+            return Err(PipelineError::InvalidParams(
+                "STT language must be non-empty",
+            ));
+        }
+        if self.model_id.trim().is_empty() {
+            return Err(PipelineError::InvalidParams(
+                "STT model_id must be non-empty",
+            ));
+        }
+        if self.engine_id == STT_WHISPERX_ENGINE_ID {
+            if let Some(vad) = &self.vad_method {
+                if !matches!(vad.as_str(), "silero" | "pyannote") {
+                    return Err(PipelineError::InvalidParams(
+                        "WhisperX vad_method must be silero or pyannote",
+                    ));
+                }
+            }
+        }
+        if let Some(delay) = self.dry_run_delay_ms {
+            if delay > 5000 {
+                return Err(PipelineError::InvalidParams(
+                    "STT dry_run_delay_ms must be <= 5000",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn to_ipc_params(&self) -> Result<Map<String, Value>, PipelineError> {
+        self.validate()?;
+        let mut params = Map::new();
+        params.insert("device".into(), json!(self.device));
+        params.insert("compute_type".into(), json!(self.compute_type));
+        params.insert("language".into(), json!(self.language));
+        params.insert("model_id".into(), json!(self.model_id));
+        if let Some(vad) = &self.vad_method {
+            params.insert("vad_method".into(), json!(vad));
+        }
+        if let Some(diarize) = self.diarize {
+            params.insert("diarize".into(), json!(diarize));
+        }
+        params.insert("dry_run_stt".into(), json!(self.dry_run_stt));
+        if let Some(delay) = self.dry_run_delay_ms {
+            params.insert("dry_run_delay_ms".into(), json!(delay));
+        }
+        Ok(params)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SubtitleJobSpec {
+    pub stt_command: EngineCommand,
+    pub stt_params: SttEngineParams,
+    pub translation: Option<SubtitleTranslationConfig>,
+    pub output_options: SubtitleOutputOptions,
+    pub required_vram_mb: u64,
+}
+
+impl SubtitleJobSpec {
+    pub fn into_stt_stage(&self) -> Result<SttStageSpec, PipelineError> {
+        let params = self.stt_params.to_ipc_params()?;
+        Ok(SttStageSpec {
+            stage_id: canonical_stage_id(Stage::SpeechRecognition).to_owned(),
+            engine_id: self.stt_params.engine_id.clone(),
+            command: self.stt_command.clone(),
+            artifact_name: PathBuf::from(format!("{}.json", self.stt_params.engine_id)),
+            params,
+            required_vram_mb: self.required_vram_mb,
+        })
+    }
+}
+
+pub fn attach_subtitle_pipeline(
+    mut request: JobRequest,
+    subtitle_spec: SubtitleJobSpec,
+) -> Result<JobRequest, PipelineError> {
+    if request.translation.is_some() {
+        return Err(PipelineError::InvalidStagePlan(
+            "cannot attach STT pipeline to a Job that already has a fixed TranslationPlan",
+        ));
+    }
+    let stt_stage = subtitle_spec.into_stt_stage()?;
+    request.stt = Some(stt_stage);
+    request.stt_translation = subtitle_spec.translation;
+    request.subtitle_output = Some(subtitle_spec.output_options);
+    Ok(request)
+}
+
+pub fn build_video_and_subtitle_pipeline_job(
+    video_spec: VideoPipelineJobSpec,
+    subtitle_spec: SubtitleJobSpec,
+) -> Result<JobRequest, PipelineError> {
+    let request = build_video_pipeline_job(video_spec)?;
+    attach_subtitle_pipeline(request, subtitle_spec)
+}
+
+pub fn build_subtitle_only_job(
+    job_id: String,
+    source_media: SourceMedia,
+    clip_range: Option<ClipRange>,
+    output_directory: PathBuf,
+    private_mode: PrivateMode,
+    priority: i32,
+    subtitle_spec: SubtitleJobSpec,
+) -> Result<JobRequest, PipelineError> {
+    let stt_stage = subtitle_spec.into_stt_stage()?;
+    Ok(JobRequest {
+        job: Job {
+            id: job_id,
+            source_media,
+            clip_range,
+            stage_order: StageOrder::new(Vec::new())?,
+            output_directory,
+            private_mode,
+        },
+        stages: Vec::new(),
+        translation: None,
+        stt: Some(stt_stage),
+        stt_translation: subtitle_spec.translation,
+        subtitle_output: Some(subtitle_spec.output_options),
+        priority,
     })
 }
 
@@ -508,6 +700,9 @@ pub fn build_watermark_lama_job(spec: WatermarkLamaJobSpec) -> Result<JobRequest
         job,
         stages: vec![stage],
         translation: None,
+        stt: None,
+        stt_translation: None,
+        subtitle_output: None,
         priority: spec.priority,
     })
 }

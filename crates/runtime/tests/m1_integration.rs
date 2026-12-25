@@ -405,6 +405,9 @@ fn job(
         },
         stages,
         translation,
+        stt: None,
+        stt_translation: None,
+        subtitle_output: None,
         priority,
     }
 }

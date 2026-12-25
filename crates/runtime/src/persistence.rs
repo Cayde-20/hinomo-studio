@@ -2,9 +2,10 @@ use crate::{
     pipeline::canonical_stage_id,
     scheduler::{normalize_job_path, workspace_roots_overlap},
     supervisor::{is_link, ArtifactValidation, ValidatedArtifact},
+    translate::TranslationEndpoint,
 };
 use hinomo_core::{
-    domain::{Job, MaskPreset, OutputArtifact, Stage, TermDictionary},
+    domain::{Job, MaskPreset, OutputArtifact, Stage, TermDictionary, TranslationLocation},
     job::JobState,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -66,6 +67,16 @@ fn source_fingerprint(path: &Path) -> Result<String, StoreError> {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     Ok(format!("{size}:{hash}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StoredTranslationProfile {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub is_local: bool,
+    pub credential_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,10 +210,11 @@ impl SqliteStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let mut db = Connection::open(path)?;
         db.execute_batch("PRAGMA foreign_keys=ON;
-            CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, spec TEXT NOT NULL, plan TEXT NOT NULL DEFAULT '', source_fingerprint TEXT NOT NULL DEFAULT '', workspace TEXT NOT NULL, state TEXT NOT NULL, outputs TEXT NOT NULL DEFAULT '[]', untranslated INTEGER NOT NULL DEFAULT 0, cleanup_pending INTEGER NOT NULL DEFAULT 0, final_codec TEXT NOT NULL DEFAULT '');
+            CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, spec TEXT NOT NULL, plan TEXT NOT NULL DEFAULT '', source_fingerprint TEXT NOT NULL DEFAULT '', workspace TEXT NOT NULL, state TEXT NOT NULL, outputs TEXT NOT NULL DEFAULT '[]', untranslated INTEGER NOT NULL DEFAULT 0, cleanup_pending INTEGER NOT NULL DEFAULT 0, final_codec TEXT NOT NULL DEFAULT '', has_subtitle_pipeline INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS checkpoints (job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, stage_id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(job_id,stage_id));
             CREATE TABLE IF NOT EXISTS mask_presets (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS term_dictionaries (name TEXT PRIMARY KEY, value TEXT NOT NULL);")?;
+            CREATE TABLE IF NOT EXISTS term_dictionaries (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS translation_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL, model TEXT NOT NULL, is_local INTEGER NOT NULL DEFAULT 0, credential_id TEXT);")?;
         let has_plan: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='plan')",
             [],
@@ -249,6 +261,17 @@ impl SqliteStore {
                 [],
             )?;
         }
+        let has_subtitle_pipeline_col: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='has_subtitle_pipeline')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_subtitle_pipeline_col {
+            db.execute(
+                "ALTER TABLE jobs ADD COLUMN has_subtitle_pipeline INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(Self { db: Mutex::new(db) })
     }
 
@@ -272,6 +295,17 @@ impl SqliteStore {
         plan: &str,
         final_codec: Option<&str>,
     ) -> Result<PathBuf, StoreError> {
+        self.begin_with_plan_codec_and_subtitle(job, new_workspace, plan, final_codec, false)
+    }
+
+    pub fn begin_with_plan_codec_and_subtitle(
+        &self,
+        job: &Job,
+        new_workspace: &Path,
+        plan: &str,
+        final_codec: Option<&str>,
+        has_subtitle_pipeline: bool,
+    ) -> Result<PathBuf, StoreError> {
         if job.private_mode.0 {
             return Err(StoreError::Invalid);
         }
@@ -279,9 +313,9 @@ impl SqliteStore {
         let fingerprint = source_fingerprint(job.source_media.path())?;
         let mut db = self.db.lock().map_err(|_| StoreError::Invalid)?;
         let tx = db.transaction()?;
-        let previous: Option<(String, String, String, String, String)> = tx
+        let previous: Option<(String, String, String, String, String, bool)> = tx
             .query_row(
-                "SELECT spec,workspace,state,plan,source_fingerprint FROM jobs WHERE id=?1",
+                "SELECT spec,workspace,state,plan,source_fingerprint,has_subtitle_pipeline FROM jobs WHERE id=?1",
                 [&job.id],
                 |row| {
                     Ok((
@@ -290,15 +324,24 @@ impl SqliteStore {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get::<_, bool>(5)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((previous_spec, workspace, state, previous_plan, previous_fingerprint)) =
-            previous
+        if let Some((
+            previous_spec,
+            workspace,
+            state,
+            previous_plan,
+            previous_fingerprint,
+            previous_has_subtitle,
+        )) = previous
         {
             if previous_spec != spec
                 || previous_plan != plan
+                || previous_has_subtitle
+                || previous_has_subtitle != has_subtitle_pipeline
                 || !matches!(state.as_str(), "failed" | "interrupted")
             {
                 return Err(StoreError::Invalid);
@@ -326,8 +369,16 @@ impl SqliteStore {
         }
         let codec_value = final_codec.unwrap_or("");
         tx.execute(
-            "INSERT INTO jobs(id,spec,workspace,plan,source_fingerprint,state,final_codec) VALUES(?1,?2,?3,?4,?5,'running',?6)",
-            params![job.id, spec, new_workspace.to_string_lossy(), plan, fingerprint, codec_value],
+            "INSERT INTO jobs(id,spec,workspace,plan,source_fingerprint,state,final_codec,has_subtitle_pipeline) VALUES(?1,?2,?3,?4,?5,'running',?6,?7)",
+            params![
+                job.id,
+                spec,
+                new_workspace.to_string_lossy(),
+                plan,
+                fingerprint,
+                codec_value,
+                has_subtitle_pipeline,
+            ],
         )?;
         tx.commit()?;
         Ok(new_workspace.to_path_buf())
@@ -465,9 +516,9 @@ impl SqliteStore {
         job_id: &str,
     ) -> Result<StoredResumableJob, StoreError> {
         let db = self.db.lock().map_err(|_| StoreError::Invalid)?;
-        let row: Option<(String, String, String, String, String)> = db
+        let row: Option<(String, String, String, String, String, bool)> = db
             .query_row(
-                "SELECT spec,plan,source_fingerprint,workspace,state FROM jobs WHERE id=?1",
+                "SELECT spec,plan,source_fingerprint,workspace,state,has_subtitle_pipeline FROM jobs WHERE id=?1",
                 [job_id],
                 |row| {
                     Ok((
@@ -476,14 +527,16 @@ impl SqliteStore {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get::<_, bool>(5)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((spec, plan, fingerprint, workspace, state)) = row else {
+        let Some((spec, plan, fingerprint, workspace, state, has_subtitle_pipeline)) = row else {
             return Err(StoreError::Invalid);
         };
-        if !matches!(state.as_str(), "failed" | "interrupted")
+        if has_subtitle_pipeline
+            || !matches!(state.as_str(), "failed" | "interrupted")
             || plan.is_empty()
             || fingerprint.is_empty()
         {
@@ -508,7 +561,7 @@ impl SqliteStore {
     pub fn list_jobs(&self) -> Result<Vec<StoredJobSummary>, StoreError> {
         let db = self.db.lock().map_err(|_| StoreError::Invalid)?;
         let mut query = db.prepare(
-            "SELECT id,spec,plan,source_fingerprint,workspace,state,outputs,untranslated,final_codec FROM jobs ORDER BY rowid DESC",
+            "SELECT id,spec,plan,source_fingerprint,workspace,state,outputs,untranslated,final_codec,has_subtitle_pipeline FROM jobs ORDER BY rowid DESC",
         )?;
         let rows = query.query_map([], |row| {
             Ok((
@@ -521,6 +574,7 @@ impl SqliteStore {
                 row.get::<_, String>(6)?,
                 row.get::<_, usize>(7)?,
                 row.get::<_, String>(8)?,
+                row.get::<_, bool>(9)?,
             ))
         })?;
         let mut jobs = Vec::new();
@@ -535,6 +589,7 @@ impl SqliteStore {
                 outputs_json,
                 untranslated_count,
                 final_codec,
+                has_subtitle_pipeline,
             ) = row?;
             let job: Job = serde_json::from_str(&spec)?;
             let outputs: Vec<OutputArtifact> = serde_json::from_str(&outputs_json)?;
@@ -590,7 +645,8 @@ impl SqliteStore {
                 completed
             };
 
-            let resumable = matches!(state.as_str(), "failed" | "interrupted")
+            let resumable = !has_subtitle_pipeline
+                && matches!(state.as_str(), "failed" | "interrupted")
                 && !job.private_mode.0
                 && !fingerprint.is_empty()
                 && workspace_valid
@@ -642,6 +698,9 @@ impl SqliteStore {
         name: &str,
         dictionary: &TermDictionary,
     ) -> Result<(), StoreError> {
+        if name.trim().is_empty() {
+            return Err(StoreError::Invalid);
+        }
         self.db.lock().map_err(|_| StoreError::Invalid)?.execute(
             "INSERT OR REPLACE INTO term_dictionaries(name,value) VALUES(?1,?2)",
             params![name, serde_json::to_string(dictionary)?],
@@ -662,6 +721,124 @@ impl SqliteStore {
         Ok(value
             .map(|value| serde_json::from_str(&value))
             .transpose()?)
+    }
+    pub fn load_term_dictionary(&self, name: &str) -> Result<Option<TermDictionary>, StoreError> {
+        self.term_dictionary(name)
+    }
+    pub fn list_term_dictionaries(&self) -> Result<Vec<(String, TermDictionary)>, StoreError> {
+        let db = self.db.lock().map_err(|_| StoreError::Invalid)?;
+        let mut query = db.prepare("SELECT name,value FROM term_dictionaries ORDER BY name ASC")?;
+        let rows = query
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut items = Vec::with_capacity(rows.len());
+        for (name, value) in rows {
+            items.push((name, serde_json::from_str(&value)?));
+        }
+        Ok(items)
+    }
+    pub fn delete_term_dictionary(&self, name: &str) -> Result<bool, StoreError> {
+        let deleted = self
+            .db
+            .lock()
+            .map_err(|_| StoreError::Invalid)?
+            .execute("DELETE FROM term_dictionaries WHERE name=?1", [name])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn save_translation_profile(
+        &self,
+        profile: &StoredTranslationProfile,
+    ) -> Result<(), StoreError> {
+        if profile.id.trim().is_empty()
+            || profile.name.trim().is_empty()
+            || profile.base_url.trim().is_empty()
+            || profile.model.trim().is_empty()
+        {
+            return Err(StoreError::Invalid);
+        }
+        if let Some(credential_id) = &profile.credential_id {
+            if credential_id.trim().is_empty() || credential_id.chars().any(char::is_whitespace) {
+                return Err(StoreError::Invalid);
+            }
+        }
+        // Validate URL scheme/no embedded credentials/no query secrets and verify local vs remote honestly.
+        let endpoint = TranslationEndpoint::new(
+            &profile.base_url,
+            &profile.model,
+            profile.credential_id.clone(),
+        )
+        .map_err(|_| StoreError::Invalid)?;
+        let actual_is_local = endpoint.location() == TranslationLocation::Local;
+        if profile.is_local != actual_is_local {
+            return Err(StoreError::Invalid);
+        }
+        self.db.lock().map_err(|_| StoreError::Invalid)?.execute(
+            "INSERT OR REPLACE INTO translation_profiles(id,name,base_url,model,is_local,credential_id) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                profile.id,
+                profile.name,
+                profile.base_url,
+                profile.model,
+                profile.is_local,
+                profile.credential_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_translation_profile(
+        &self,
+        id: &str,
+    ) -> Result<Option<StoredTranslationProfile>, StoreError> {
+        self.db
+            .lock()
+            .map_err(|_| StoreError::Invalid)?
+            .query_row(
+                "SELECT id,name,base_url,model,is_local,credential_id FROM translation_profiles WHERE id=?1",
+                [id],
+                |row| {
+                    Ok(StoredTranslationProfile {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        base_url: row.get(2)?,
+                        model: row.get(3)?,
+                        is_local: row.get::<_, bool>(4)?,
+                        credential_id: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_translation_profiles(&self) -> Result<Vec<StoredTranslationProfile>, StoreError> {
+        let db = self.db.lock().map_err(|_| StoreError::Invalid)?;
+        let mut query = db.prepare(
+            "SELECT id,name,base_url,model,is_local,credential_id FROM translation_profiles ORDER BY id ASC",
+        )?;
+        let rows = query.query_map([], |row| {
+            Ok(StoredTranslationProfile {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                base_url: row.get(2)?,
+                model: row.get(3)?,
+                is_local: row.get::<_, bool>(4)?,
+                credential_id: row.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn delete_translation_profile(&self, id: &str) -> Result<bool, StoreError> {
+        let deleted = self
+            .db
+            .lock()
+            .map_err(|_| StoreError::Invalid)?
+            .execute("DELETE FROM translation_profiles WHERE id=?1", [id])?;
+        Ok(deleted > 0)
     }
 
     pub fn reconcile_startup(&self) -> Result<RecoveryReport, StoreError> {

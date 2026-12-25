@@ -144,7 +144,8 @@ byob = false
 resource_kind = "gpu"
 min_vram_mb = 4096
 pytorch_index = ""
-default_params = { device = "cuda", compute_type = "float16" }
+entrypoint = "engines/stt-kotoba-whisper/entrypoint.py"
+default_params = { device = "cuda", compute_type = "float16", language = "ja", model_id = "kotoba-tech/kotoba-whisper-v2.0-faster", dry_run_stt = false }
 
 [[engines]]
 id = "stt-whisperx"
@@ -156,4 +157,5 @@ byob = false
 resource_kind = "gpu"
 min_vram_mb = 6144
 pytorch_index = "https://download.pytorch.org/whl/cu128"
-default_params = { vad_method = "silero", diarize = false }
+entrypoint = "engines/stt-whisperx/entrypoint.py"
+default_params = { vad_method = "silero", diarize = false, language = "ja", model_id = "large-v3", dry_run_stt = false }

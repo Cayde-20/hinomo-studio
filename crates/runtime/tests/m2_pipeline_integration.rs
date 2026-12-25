@@ -396,6 +396,9 @@ async fn major_2_preview_sample_serializes_behind_active_gpu_job() {
             validation: hinomo_runtime::supervisor::ArtifactValidation::NonEmptyFile,
         }],
         translation: None,
+        stt: None,
+        stt_translation: None,
+        subtitle_output: None,
         priority: 0,
     });
 

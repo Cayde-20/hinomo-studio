@@ -51,6 +51,8 @@ pub struct MediaInfo {
     pub duration_seconds: f64,
     pub video_codec: String,
     pub audio_codecs: Vec<String>,
+    #[serde(default)]
+    pub subtitle_codecs: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -117,15 +119,22 @@ pub fn parse_ffprobe(json: &[u8]) -> Result<MediaInfo, MediaError> {
         .ok_or(MediaError::MissingVideo)?;
     let audio_codecs = response
         .streams
-        .into_iter()
+        .iter()
         .filter(|stream| stream.codec_type == "audio")
         .map(|stream| {
             stream
                 .codec_name
+                .clone()
                 .filter(|codec| !codec.is_empty())
                 .ok_or(MediaError::InvalidArtifact("audio codec missing"))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let subtitle_codecs = response
+        .streams
+        .into_iter()
+        .filter(|stream| stream.codec_type == "subtitle")
+        .filter_map(|stream| stream.codec_name.filter(|codec| !codec.is_empty()))
+        .collect::<Vec<_>>();
     Ok(MediaInfo {
         width,
         height,
@@ -133,6 +142,7 @@ pub fn parse_ffprobe(json: &[u8]) -> Result<MediaInfo, MediaError> {
         duration_seconds,
         video_codec,
         audio_codecs,
+        subtitle_codecs,
     })
 }
 
@@ -345,6 +355,45 @@ impl MediaTools {
         self.encode_command(source, destination, None, codec.encoder())
     }
 
+    pub fn extract_audio_for_stt_command(
+        &self,
+        source: &Path,
+        clip_range: Option<ClipRange>,
+        destination: &Path,
+    ) -> Result<MediaCommand, MediaError> {
+        if source == destination
+            || source.as_os_str().is_empty()
+            || destination.as_os_str().is_empty()
+        {
+            return Err(MediaError::InvalidDestination);
+        }
+        let mut args = strings(["-hide_banner", "-loglevel", "error", "-nostdin", "-n"]);
+        if let Some(range) = clip_range {
+            args.extend(strings([
+                "-ss",
+                &seconds(range.start_ms()),
+                "-t",
+                &seconds(range.duration_ms()),
+            ]));
+        }
+        args.push("-i".into());
+        args.push(source.as_os_str().into());
+        args.extend(strings([
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+        ]));
+        args.push(destination.as_os_str().into());
+        Ok(MediaCommand {
+            program: self.ffmpeg.clone(),
+            args,
+        })
+    }
+
     pub fn final_encode_with_audio_command(
         &self,
         video_source: &Path,
@@ -353,14 +402,50 @@ impl MediaTools {
         destination: &Path,
         codec: NvencCodec,
     ) -> Result<MediaCommand, MediaError> {
+        self.final_encode_with_audio_and_subtitles_command(
+            video_source,
+            audio_source,
+            clip_range,
+            None,
+            None,
+            destination,
+            codec,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn final_encode_with_audio_and_subtitles_command(
+        &self,
+        video_source: &Path,
+        audio_source: &Path,
+        clip_range: Option<ClipRange>,
+        subtitle_path: Option<&Path>,
+        subtitle_language: Option<&str>,
+        destination: &Path,
+        codec: NvencCodec,
+    ) -> Result<MediaCommand, MediaError> {
         if video_source == destination
             || audio_source == destination
+            || subtitle_path.is_some_and(|path| path == destination || path.as_os_str().is_empty())
             || video_source.as_os_str().is_empty()
             || audio_source.as_os_str().is_empty()
             || destination.as_os_str().is_empty()
         {
             return Err(MediaError::InvalidDestination);
         }
+        let subtitle_codec = if subtitle_path.is_some() {
+            let ext = destination
+                .extension()
+                .and_then(|value| value.to_str())
+                .map(str::to_ascii_lowercase);
+            match ext.as_deref() {
+                Some("mp4") => Some("mov_text"),
+                Some("mkv") => Some("srt"),
+                _ => return Err(MediaError::InvalidDestination),
+            }
+        } else {
+            None
+        };
         let mut args = strings(["-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-i"]);
         args.push(video_source.as_os_str().into());
         if let Some(range) = clip_range {
@@ -373,6 +458,10 @@ impl MediaTools {
         }
         args.push("-i".into());
         args.push(audio_source.as_os_str().into());
+        if let Some(subtitle) = subtitle_path {
+            args.push("-i".into());
+            args.push(subtitle.as_os_str().into());
+        }
         args.extend(strings([
             "-map",
             "0:v:0",
@@ -385,6 +474,15 @@ impl MediaTools {
             "-c:a",
             "copy",
         ]));
+        if let Some(sub_codec) = subtitle_codec {
+            args.extend(strings(["-map", "2:s:0", "-c:s", sub_codec]));
+            if let Some(lang) = subtitle_language
+                .map(iso_639_2_language)
+                .filter(|value| !value.is_empty())
+            {
+                args.extend(strings(["-metadata:s:s:0", &format!("language={lang}")]));
+            }
+        }
         args.push(destination.as_os_str().into());
         Ok(MediaCommand {
             program: self.ffmpeg.clone(),
@@ -484,6 +582,24 @@ impl ArtifactExpectation {
 
 fn seconds(ms: u64) -> String {
     format!("{}.{:03}", ms / 1000, ms % 1000)
+}
+
+fn iso_639_2_language(code: &str) -> String {
+    let trimmed = code.trim().to_ascii_lowercase();
+    let base = trimmed.split(['-', '_']).next().unwrap_or("");
+    match base {
+        "ja" | "jpn" => "jpn".into(),
+        "ko" | "kor" => "kor".into(),
+        "en" | "eng" => "eng".into(),
+        "zh" | "zho" | "chi" => "zho".into(),
+        "fr" | "fra" | "fre" => "fra".into(),
+        "de" | "deu" | "ger" => "deu".into(),
+        "es" | "spa" => "spa".into(),
+        other if !other.is_empty() && other.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+            other.to_owned()
+        }
+        _ => String::new(),
+    }
 }
 
 fn strings<const N: usize>(values: [&str; N]) -> Vec<OsString> {
@@ -599,5 +715,91 @@ mod tests {
         assert!(frame_args.windows(2).any(|pair| pair == ["-ss", "1.250"]));
         assert!(frame_args.windows(2).any(|pair| pair == ["-frames:v", "1"]));
         assert!(tools.extract_frame_command(audio, 0, audio).is_err());
+
+        let wav = Path::new("stt.wav");
+        let stt_cmd = tools
+            .extract_audio_for_stt_command(audio, Some(range), wav)
+            .unwrap();
+        let stt_args: Vec<_> = stt_cmd
+            .args
+            .iter()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert!(stt_args.windows(2).any(|pair| pair == ["-ss", "1.000"]));
+        assert!(stt_args.windows(2).any(|pair| pair == ["-t", "2.500"]));
+        assert!(stt_args.windows(2).any(|pair| pair == ["-ac", "1"]));
+        assert!(stt_args.windows(2).any(|pair| pair == ["-ar", "16000"]));
+        assert!(stt_args
+            .windows(2)
+            .any(|pair| pair == ["-c:a", "pcm_s16le"]));
+        assert!(tools
+            .extract_audio_for_stt_command(audio, None, audio)
+            .is_err());
+
+        let srt = Path::new("subs.srt");
+        let mp4_sub = tools
+            .final_encode_with_audio_and_subtitles_command(
+                video,
+                audio,
+                Some(range),
+                Some(srt),
+                Some("ko"),
+                Path::new("out.mp4"),
+                NvencCodec::Hevc,
+            )
+            .unwrap();
+        let mp4_args: Vec<_> = mp4_sub
+            .args
+            .iter()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert!(mp4_args.windows(2).any(|pair| pair == ["-map", "2:s:0"]));
+        assert!(mp4_args.windows(2).any(|pair| pair == ["-c:s", "mov_text"]));
+        assert!(mp4_args
+            .windows(2)
+            .any(|pair| pair == ["-metadata:s:s:0", "language=kor"]));
+
+        let mkv_sub = tools
+            .final_encode_with_audio_and_subtitles_command(
+                video,
+                audio,
+                None,
+                Some(srt),
+                Some("ja"),
+                Path::new("out.mkv"),
+                NvencCodec::Hevc,
+            )
+            .unwrap();
+        let mkv_args: Vec<_> = mkv_sub
+            .args
+            .iter()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert!(mkv_args.windows(2).any(|pair| pair == ["-c:s", "srt"]));
+        assert!(mkv_args
+            .windows(2)
+            .any(|pair| pair == ["-metadata:s:s:0", "language=jpn"]));
+        assert!(tools
+            .final_encode_with_audio_and_subtitles_command(
+                video,
+                audio,
+                None,
+                Some(srt),
+                Some("ko"),
+                Path::new("out.avi"),
+                NvencCodec::Hevc,
+            )
+            .is_err());
+        assert!(tools
+            .final_encode_with_audio_and_subtitles_command(
+                video,
+                audio,
+                None,
+                Some(srt),
+                Some("ko"),
+                srt,
+                NvencCodec::Hevc,
+            )
+            .is_err());
     }
 }

@@ -17,6 +17,7 @@ import {
 } from "@astryxdesign/core/Layout";
 import { List, ListItem } from "@astryxdesign/core/List";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
+import { Switch } from "@astryxdesign/core/Switch";
 import { Heading, Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { useToast } from "@astryxdesign/core/Toast";
@@ -27,20 +28,29 @@ import {
   ArrowLeftIcon,
   ArrowPathIcon,
   ArrowsPointingOutIcon,
+  BookOpenIcon,
   ChevronRightIcon,
   CpuChipIcon,
   FolderOpenIcon,
+  KeyIcon,
+  LanguageIcon,
   MicrophoneIcon,
+  PencilSquareIcon,
+  PlusIcon,
   SparklesIcon,
   Squares2X2Icon,
   TrashIcon,
 } from "@heroicons/react/24/outline";
 import {
+  deleteTermDictionary,
+  deleteTranslationProfile,
   formatBytes,
   installEngine,
   isTauriRuntime,
   pickDirectory,
   registerByobEngine,
+  saveTermDictionary,
+  saveTranslationProfile,
   stageLabel,
   uninstallEngine,
 } from "../lib/tauriBridge";
@@ -48,6 +58,9 @@ import type {
   EngineCatalogItem,
   EngineInstallProgressEvent,
   Stage,
+  TermDictionary,
+  TermEntry,
+  TranslationProfileView,
 } from "../lib/types";
 
 const fillViewport: CSSProperties = {
@@ -64,9 +77,13 @@ const sideNavHeading: CSSProperties = {
   marginInline: "var(--spacing-4)",
 };
 
-type CategoryKey = "all" | Stage;
+type CategoryKey =
+  | "all"
+  | Stage
+  | "translation_profiles"
+  | "term_dictionaries";
 
-const CATEGORY_ITEMS: { key: CategoryKey; label: string; icon: typeof CpuChipIcon }[] = [
+const CATEGORY_ITEMS: { key: "all" | Stage; label: string; icon: typeof CpuChipIcon }[] = [
   { key: "all", label: "All Engines", icon: Squares2X2Icon },
   { key: "watermark_removal", label: "Watermark Removal", icon: SparklesIcon },
   { key: "mosaic_restoration", label: "Mosaic Restoration", icon: CpuChipIcon },
@@ -76,15 +93,23 @@ const CATEGORY_ITEMS: { key: CategoryKey; label: string; icon: typeof CpuChipIco
 
 interface EngineSettingsPageProps {
   engines: EngineCatalogItem[];
+  translationProfiles: TranslationProfileView[];
+  termDictionaries: TermDictionary[];
   installProgress: Record<string, EngineInstallProgressEvent>;
   onRefreshEngines: () => Promise<void>;
+  onRefreshProfiles: () => Promise<void>;
+  onRefreshDictionaries: () => Promise<void>;
   onAppendActivity: (message: string) => void;
 }
 
 export default function EngineSettingsPage({
   engines,
+  translationProfiles,
+  termDictionaries,
   installProgress,
   onRefreshEngines,
+  onRefreshProfiles,
+  onRefreshDictionaries,
   onAppendActivity,
 }: EngineSettingsPageProps) {
   const showToast = useToast();
@@ -101,17 +126,46 @@ export default function EngineSettingsPage({
   const [byobPathInput, setByobPathInput] = useState("");
   const [byobLicenseAccepted, setByobLicenseAccepted] = useState(false);
 
+  const [profileDialogOpen, setProfileDialogOpen] = useState(false);
+  const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
+  const [editingHasCredential, setEditingHasCredential] = useState(false);
+  const [profileName, setProfileName] = useState("");
+  const [profileBaseUrl, setProfileBaseUrl] = useState("");
+  const [profileModel, setProfileModel] = useState("");
+  const [profileIsLocal, setProfileIsLocal] = useState(false);
+  const [profileApiKey, setProfileApiKey] = useState("");
+  const [profileClearApiKey, setProfileClearApiKey] = useState(false);
+  const [isSavingProfile, setIsSavingProfile] = useState(false);
+
+  const [dictDialogOpen, setDictDialogOpen] = useState(false);
+  const [dictName, setDictName] = useState("");
+  const [dictNameLocked, setDictNameLocked] = useState(false);
+  const [dictEntries, setDictEntries] = useState<TermEntry[]>([
+    { source: "", target: "" },
+  ]);
+  const [isSavingDict, setIsSavingDict] = useState(false);
+
+  const isEngineCategory =
+    activeCategory !== "translation_profiles" &&
+    activeCategory !== "term_dictionaries";
+
   const filteredEngines = useMemo(
     () =>
-      activeCategory === "all"
-        ? engines
-        : engines.filter((engine) => engine.stage === activeCategory),
-    [activeCategory, engines]
+      !isEngineCategory
+        ? []
+        : activeCategory === "all"
+          ? engines
+          : engines.filter((engine) => engine.stage === activeCategory),
+    [activeCategory, engines, isEngineCategory]
   );
 
   const activeCategoryLabel =
-    CATEGORY_ITEMS.find((item) => item.key === activeCategory)?.label ??
-    "All Engines";
+    activeCategory === "translation_profiles"
+      ? "Translation Profiles"
+      : activeCategory === "term_dictionaries"
+        ? "Term Dictionaries"
+        : (CATEGORY_ITEMS.find((item) => item.key === activeCategory)?.label ??
+          "All Engines");
 
   const installedCount = useMemo(
     () => engines.filter((engine) => engine.installed).length,
@@ -214,10 +268,185 @@ export default function EngineSettingsPage({
     }
   };
 
+  const resetProfileForm = () => {
+    setEditingProfileId(null);
+    setEditingHasCredential(false);
+    setProfileName("");
+    setProfileBaseUrl("");
+    setProfileModel("");
+    setProfileIsLocal(false);
+    setProfileApiKey("");
+    setProfileClearApiKey(false);
+  };
+
+  const handleOpenNewProfile = () => {
+    resetProfileForm();
+    setProfileDialogOpen(true);
+  };
+
+  const handleEditProfile = (profile: TranslationProfileView) => {
+    setEditingProfileId(profile.id);
+    setEditingHasCredential(profile.has_credential);
+    setProfileName(profile.name);
+    setProfileBaseUrl(profile.base_url);
+    setProfileModel(profile.model);
+    setProfileIsLocal(profile.is_local);
+    setProfileApiKey("");
+    setProfileClearApiKey(false);
+    setProfileDialogOpen(true);
+  };
+
+  const handleSaveProfile = async () => {
+    if (!profileName.trim() || !profileBaseUrl.trim() || !profileModel.trim()) {
+      showToast({
+        body: "Name, base URL, and model are required.",
+        type: "error",
+        uniqueID: "profile-validation",
+      });
+      return;
+    }
+    setIsSavingProfile(true);
+    try {
+      const saved = await saveTranslationProfile({
+        id: editingProfileId,
+        name: profileName.trim(),
+        base_url: profileBaseUrl.trim(),
+        model: profileModel.trim(),
+        is_local: profileIsLocal,
+        api_key: profileApiKey.trim() ? profileApiKey.trim() : null,
+        clear_api_key: profileClearApiKey,
+      });
+      setProfileApiKey("");
+      setProfileDialogOpen(false);
+      resetProfileForm();
+      await onRefreshProfiles();
+      onAppendActivity(`Saved Translation Profile ${saved.name}`);
+      showToast({
+        body: `Saved Translation Profile "${saved.name}". API key stored only in OS Keyring.`,
+        uniqueID: `profile-ok-${saved.id}`,
+      });
+    } catch (error) {
+      showToast({
+        body: error instanceof Error ? error.message : String(error),
+        type: "error",
+        uniqueID: "profile-save-err",
+      });
+    } finally {
+      setIsSavingProfile(false);
+    }
+  };
+
+  const handleDeleteProfile = async (profile: TranslationProfileView) => {
+    try {
+      await deleteTranslationProfile(profile.id);
+      await onRefreshProfiles();
+      onAppendActivity(`Deleted Translation Profile ${profile.name}`);
+      showToast({
+        body: `Deleted Translation Profile "${profile.name}".`,
+        uniqueID: `profile-del-${profile.id}`,
+      });
+    } catch (error) {
+      showToast({
+        body: error instanceof Error ? error.message : String(error),
+        type: "error",
+        uniqueID: `profile-del-err-${profile.id}`,
+      });
+    }
+  };
+
+  const handleOpenNewDictionary = () => {
+    setDictName("");
+    setDictNameLocked(false);
+    setDictEntries([{ source: "", target: "" }]);
+    setDictDialogOpen(true);
+  };
+
+  const handleEditDictionary = (dictionary: TermDictionary) => {
+    setDictName(dictionary.name);
+    setDictNameLocked(true);
+    setDictEntries(
+      dictionary.entries.length > 0
+        ? dictionary.entries.map((entry) => ({ ...entry }))
+        : [{ source: "", target: "" }]
+    );
+    setDictDialogOpen(true);
+  };
+
+  const handleSaveDictionary = async () => {
+    const cleanedEntries = dictEntries
+      .map((entry) => ({
+        source: entry.source.trim(),
+        target: entry.target.trim(),
+      }))
+      .filter((entry) => entry.source.length > 0 || entry.target.length > 0);
+    if (!dictName.trim()) {
+      showToast({
+        body: "Dictionary name is required.",
+        type: "error",
+        uniqueID: "dict-name-err",
+      });
+      return;
+    }
+    if (
+      cleanedEntries.some(
+        (entry) => entry.source.length === 0 || entry.target.length === 0
+      )
+    ) {
+      showToast({
+        body: "Each term entry requires both source and target text.",
+        type: "error",
+        uniqueID: "dict-entry-err",
+      });
+      return;
+    }
+    setIsSavingDict(true);
+    try {
+      const saved = await saveTermDictionary({
+        name: dictName.trim(),
+        entries: cleanedEntries,
+      });
+      setDictDialogOpen(false);
+      await onRefreshDictionaries();
+      onAppendActivity(
+        `Saved Term Dictionary ${saved.name} (${saved.entries.length} entries)`
+      );
+      showToast({
+        body: `Saved Term Dictionary "${saved.name}".`,
+        uniqueID: `dict-ok-${saved.name}`,
+      });
+    } catch (error) {
+      showToast({
+        body: error instanceof Error ? error.message : String(error),
+        type: "error",
+        uniqueID: "dict-save-err",
+      });
+    } finally {
+      setIsSavingDict(false);
+    }
+  };
+
+  const handleDeleteDictionary = async (name: string) => {
+    try {
+      await deleteTermDictionary(name);
+      await onRefreshDictionaries();
+      onAppendActivity(`Deleted Term Dictionary ${name}`);
+      showToast({
+        body: `Deleted Term Dictionary "${name}".`,
+        uniqueID: `dict-del-${name}`,
+      });
+    } catch (error) {
+      showToast({
+        body: error instanceof Error ? error.message : String(error),
+        type: "error",
+        uniqueID: `dict-del-err-${name}`,
+      });
+    }
+  };
+
   const navList = (
     <VStack gap={4} style={sideNavPadding}>
       <Heading level={2} accessibilityLevel={1} style={sideNavHeading}>
-        Engine Catalog
+        Settings
       </Heading>
       <List density="spacious">
         {CATEGORY_ITEMS.map((item) => {
@@ -255,6 +484,64 @@ export default function EngineSettingsPage({
         })}
       </List>
       <Divider />
+      <Heading level={4} accessibilityLevel={2} style={sideNavHeading}>
+        Subtitles & Translation
+      </Heading>
+      <List density="spacious">
+        <ListItem
+          label="Translation Profiles"
+          startContent={<Icon icon={LanguageIcon} />}
+          endContent={
+            isNarrow ? (
+              <Icon
+                icon={ChevronRightIcon}
+                size="sm"
+                color="secondary"
+                xstyle={rtlStyles.mirror}
+              />
+            ) : (
+              <Badge label={String(translationProfiles.length)} />
+            )
+          }
+          isSelected={!isNarrow && activeCategory === "translation_profiles"}
+          aria-current={
+            !isNarrow && activeCategory === "translation_profiles"
+              ? "page"
+              : undefined
+          }
+          onClick={() => {
+            setActiveCategory("translation_profiles");
+            setMobileView("detail");
+          }}
+        />
+        <ListItem
+          label="Term Dictionaries"
+          startContent={<Icon icon={BookOpenIcon} />}
+          endContent={
+            isNarrow ? (
+              <Icon
+                icon={ChevronRightIcon}
+                size="sm"
+                color="secondary"
+                xstyle={rtlStyles.mirror}
+              />
+            ) : (
+              <Badge label={String(termDictionaries.length)} />
+            )
+          }
+          isSelected={!isNarrow && activeCategory === "term_dictionaries"}
+          aria-current={
+            !isNarrow && activeCategory === "term_dictionaries"
+              ? "page"
+              : undefined
+          }
+          onClick={() => {
+            setActiveCategory("term_dictionaries");
+            setMobileView("detail");
+          }}
+        />
+      </List>
+      <Divider />
       <VStack gap={2} style={sideNavHeading}>
         <Text type="supporting" color="secondary">
           Installed: {installedCount} / {engines.length} Engines
@@ -264,7 +551,11 @@ export default function EngineSettingsPage({
           size="sm"
           variant="secondary"
           icon={<Icon icon={ArrowPathIcon} size="xsm" />}
-          onClick={() => void onRefreshEngines()}
+          onClick={() => {
+            void onRefreshEngines();
+            void onRefreshProfiles();
+            void onRefreshDictionaries();
+          }}
         />
       </VStack>
     </VStack>
@@ -325,6 +616,25 @@ export default function EngineSettingsPage({
                       </Heading>
                     </>
                   }
+                  endContent={
+                    activeCategory === "translation_profiles" ? (
+                      <Button
+                        label="Add Profile"
+                        size="sm"
+                        variant="primary"
+                        icon={<Icon icon={PlusIcon} size="xsm" />}
+                        onClick={handleOpenNewProfile}
+                      />
+                    ) : activeCategory === "term_dictionaries" ? (
+                      <Button
+                        label="Add Dictionary"
+                        size="sm"
+                        variant="primary"
+                        icon={<Icon icon={PlusIcon} size="xsm" />}
+                        onClick={handleOpenNewDictionary}
+                      />
+                    ) : undefined
+                  }
                 />
               )}
 
@@ -333,11 +643,31 @@ export default function EngineSettingsPage({
                   <VStack gap={1}>
                     <Heading level={2}>{activeCategoryLabel}</Heading>
                     <Text type="supporting" color="secondary">
-                      Each AI Engine runs in its own uv-isolated virtual
-                      environment under the app data directory without modifying
-                      your global Python setup.
+                      {activeCategory === "translation_profiles"
+                        ? "Configure OpenAI-compatible remote (HTTPS) and local loopback endpoints. API keys are stored exclusively in the OS Keyring."
+                        : activeCategory === "term_dictionaries"
+                          ? "Manage fixed source => target glossary pairs injected into dual translation prompts."
+                          : "Each AI Engine runs in its own uv-isolated virtual environment under the app data directory without modifying your global Python setup."}
                     </Text>
                   </VStack>
+                  {activeCategory === "translation_profiles" && (
+                    <Button
+                      label="Add Profile"
+                      size="sm"
+                      variant="primary"
+                      icon={<Icon icon={PlusIcon} size="xsm" />}
+                      onClick={handleOpenNewProfile}
+                    />
+                  )}
+                  {activeCategory === "term_dictionaries" && (
+                    <Button
+                      label="Add Dictionary"
+                      size="sm"
+                      variant="primary"
+                      icon={<Icon icon={PlusIcon} size="xsm" />}
+                      onClick={handleOpenNewDictionary}
+                    />
+                  )}
                 </HStack>
               )}
 
@@ -345,10 +675,147 @@ export default function EngineSettingsPage({
                 <Banner
                   status="info"
                   title="Preview mode (non-Tauri runtime)"
-                  description="Showing the 13 v1 catalog entries. Launch inside the Hinomo Studio desktop app to run uv installation, removal, and BYOB SDK registration."
+                  description="Showing preview catalog, profile, and dictionary data. Launch inside the Hinomo Studio desktop app for OS Keyring storage, SQLite persistence, and uv installation."
                 />
               )}
 
+              {activeCategory === "translation_profiles" && (
+                <VStack gap={0}>
+                  <Divider />
+                  {translationProfiles.length === 0 ? (
+                    <VStack gap={2} style={rowPadding}>
+                      <Text type="supporting" color="secondary">
+                        No Translation Profiles configured yet. Add a remote HTTPS profile (e.g. DeepSeek) or a local loopback profile (e.g. Basalt / Ollama).
+                      </Text>
+                    </VStack>
+                  ) : (
+                    translationProfiles.map((profile) => (
+                      <VStack key={profile.id} gap={0}>
+                        <VStack gap={2} style={rowPadding}>
+                          <HStack hAlign="between" vAlign="start" gap={4}>
+                            <StackItem size="fill">
+                              <VStack gap={1}>
+                                <HStack gap={2} vAlign="center">
+                                  <Text type="body" weight="semibold">
+                                    {profile.name}
+                                  </Text>
+                                  <Badge
+                                    label={profile.is_local ? "Local" : "Remote"}
+                                    variant={profile.is_local ? "info" : "purple"}
+                                  />
+                                  <Badge
+                                    label={
+                                      profile.has_credential
+                                        ? "Keyring API Key"
+                                        : "No API Key"
+                                    }
+                                    variant={
+                                      profile.has_credential
+                                        ? "success"
+                                        : "neutral"
+                                    }
+                                    icon={<Icon icon={KeyIcon} size="xsm" />}
+                                  />
+                                </HStack>
+                                <Text type="supporting" color="secondary">
+                                  Model: {profile.model} · Endpoint: {profile.base_url}
+                                </Text>
+                                <Text type="supporting" color="secondary">
+                                  ID: {profile.id}
+                                </Text>
+                              </VStack>
+                            </StackItem>
+                            <HStack gap={2} vAlign="center">
+                              <Button
+                                label="Edit"
+                                size="sm"
+                                variant="secondary"
+                                icon={<Icon icon={PencilSquareIcon} size="xsm" />}
+                                onClick={() => handleEditProfile(profile)}
+                              />
+                              <Button
+                                label="Delete"
+                                size="sm"
+                                variant="destructive"
+                                icon={<Icon icon={TrashIcon} size="xsm" />}
+                                onClick={() => void handleDeleteProfile(profile)}
+                              />
+                            </HStack>
+                          </HStack>
+                        </VStack>
+                        <Divider />
+                      </VStack>
+                    ))
+                  )}
+                </VStack>
+              )}
+
+              {activeCategory === "term_dictionaries" && (
+                <VStack gap={0}>
+                  <Divider />
+                  {termDictionaries.length === 0 ? (
+                    <VStack gap={2} style={rowPadding}>
+                      <Text type="supporting" color="secondary">
+                        No Term Dictionaries configured yet. Create a glossary to keep proper nouns and recurring expressions consistent.
+                      </Text>
+                    </VStack>
+                  ) : (
+                    termDictionaries.map((dictionary) => (
+                      <VStack key={dictionary.name} gap={0}>
+                        <VStack gap={2} style={rowPadding}>
+                          <HStack hAlign="between" vAlign="start" gap={4}>
+                            <StackItem size="fill">
+                              <VStack gap={1}>
+                                <HStack gap={2} vAlign="center">
+                                  <Text type="body" weight="semibold">
+                                    {dictionary.name}
+                                  </Text>
+                                  <Badge
+                                    label={`${dictionary.entries.length} ${dictionary.entries.length === 1 ? "term" : "terms"}`}
+                                    variant="neutral"
+                                  />
+                                </HStack>
+                                <Text type="supporting" color="secondary">
+                                  {dictionary.entries.length === 0
+                                    ? "No entries"
+                                    : dictionary.entries
+                                        .slice(0, 4)
+                                        .map((e) => `${e.source} => ${e.target}`)
+                                        .join(" · ")}
+                                  {dictionary.entries.length > 4
+                                    ? ` (+${dictionary.entries.length - 4} more)`
+                                    : ""}
+                                </Text>
+                              </VStack>
+                            </StackItem>
+                            <HStack gap={2} vAlign="center">
+                              <Button
+                                label="Edit"
+                                size="sm"
+                                variant="secondary"
+                                icon={<Icon icon={PencilSquareIcon} size="xsm" />}
+                                onClick={() => handleEditDictionary(dictionary)}
+                              />
+                              <Button
+                                label="Delete"
+                                size="sm"
+                                variant="destructive"
+                                icon={<Icon icon={TrashIcon} size="xsm" />}
+                                onClick={() =>
+                                  void handleDeleteDictionary(dictionary.name)
+                                }
+                              />
+                            </HStack>
+                          </HStack>
+                        </VStack>
+                        <Divider />
+                      </VStack>
+                    ))
+                  )}
+                </VStack>
+              )}
+
+              {isEngineCategory && (
               <VStack gap={0}>
                 <Divider />
                 {filteredEngines.map((engine) => {
@@ -533,10 +1000,211 @@ export default function EngineSettingsPage({
                   );
                 })}
               </VStack>
+              )}
             </VStack>
           </LayoutContent>
         }
       />
+
+      <Dialog
+        isOpen={profileDialogOpen}
+        onOpenChange={(open) => {
+          if (!open) {
+            setProfileDialogOpen(false);
+            resetProfileForm();
+          }
+        }}
+        purpose="form"
+        padding={4}
+      >
+        <VStack gap={4}>
+          <DialogHeader
+            title={
+              editingProfileId
+                ? "Edit Translation Profile"
+                : "Add Translation Profile"
+            }
+            subtitle="API keys are stored exclusively in the OS Keyring and never written to SQLite."
+            onOpenChange={(open) => {
+              if (!open) {
+                setProfileDialogOpen(false);
+                resetProfileForm();
+              }
+            }}
+          />
+          <VStack gap={3}>
+            <TextInput
+              label="Profile name"
+              value={profileName}
+              onChange={setProfileName}
+              placeholder="e.g. DeepSeek API or Basalt Local"
+              isRequired
+            />
+            <Switch
+              label="Local loopback endpoint (no remote data egress)"
+              value={profileIsLocal}
+              onChange={setProfileIsLocal}
+              labelPosition="start"
+              labelSpacing="spread"
+            />
+            <TextInput
+              label="Base URL (OpenAI-compatible)"
+              value={profileBaseUrl}
+              onChange={setProfileBaseUrl}
+              placeholder={
+                profileIsLocal
+                  ? "http://127.0.0.1:11434/v1/chat/completions"
+                  : "https://api.deepseek.com/v1/chat/completions"
+              }
+              type="url"
+              isRequired
+            />
+            <TextInput
+              label="Model"
+              value={profileModel}
+              onChange={setProfileModel}
+              placeholder={profileIsLocal ? "qwen2.5:14b" : "deepseek-chat"}
+              isRequired
+            />
+            <TextInput
+              label={
+                editingHasCredential
+                  ? "Replace API Key (leave blank to keep stored key)"
+                  : "API Key (optional, stored in OS Keyring)"
+              }
+              value={profileApiKey}
+              onChange={setProfileApiKey}
+              type="password"
+              autoComplete="new-password"
+              placeholder="sk-..."
+              isDisabled={profileClearApiKey}
+            />
+            {editingHasCredential && (
+              <CheckboxInput
+                label="Remove stored API key from OS Keyring"
+                value={profileClearApiKey}
+                onChange={setProfileClearApiKey}
+              />
+            )}
+          </VStack>
+          <HStack hAlign="end" gap={2}>
+            <Button
+              label="Cancel"
+              variant="ghost"
+              onClick={() => {
+                setProfileDialogOpen(false);
+                resetProfileForm();
+              }}
+            />
+            <Button
+              label="Save Profile"
+              variant="primary"
+              isLoading={isSavingProfile}
+              onClick={() => void handleSaveProfile()}
+            />
+          </HStack>
+        </VStack>
+      </Dialog>
+
+      <Dialog
+        isOpen={dictDialogOpen}
+        onOpenChange={(open) => {
+          if (!open) setDictDialogOpen(false);
+        }}
+        purpose="form"
+        padding={4}
+      >
+        <VStack gap={4}>
+          <DialogHeader
+            title={
+              dictNameLocked ? "Edit Term Dictionary" : "Add Term Dictionary"
+            }
+            subtitle="Define fixed source => target translations for proper nouns and recurring terms."
+            onOpenChange={(open) => {
+              if (!open) setDictDialogOpen(false);
+            }}
+          />
+          <VStack gap={3}>
+            <TextInput
+              label="Dictionary name"
+              value={dictName}
+              onChange={setDictName}
+              placeholder="e.g. show-glossary"
+              isReadOnly={dictNameLocked}
+              isRequired
+            />
+            {dictEntries.map((entry, index) => (
+              <HStack key={index} gap={2} vAlign="end">
+                <StackItem size="fill">
+                  <TextInput
+                    label={`Source term ${index + 1}`}
+                    value={entry.source}
+                    onChange={(value) =>
+                      setDictEntries((prev) =>
+                        prev.map((item, idx) =>
+                          idx === index ? { ...item, source: value } : item
+                        )
+                      )
+                    }
+                    placeholder="원문"
+                    size="sm"
+                  />
+                </StackItem>
+                <StackItem size="fill">
+                  <TextInput
+                    label={`Target term ${index + 1}`}
+                    value={entry.target}
+                    onChange={(value) =>
+                      setDictEntries((prev) =>
+                        prev.map((item, idx) =>
+                          idx === index ? { ...item, target: value } : item
+                        )
+                      )
+                    }
+                    placeholder="번역문"
+                    size="sm"
+                  />
+                </StackItem>
+                <Button
+                  label={`Remove term ${index + 1}`}
+                  variant="ghost"
+                  size="sm"
+                  isIconOnly
+                  isDisabled={dictEntries.length <= 1}
+                  icon={<Icon icon={TrashIcon} size="xsm" />}
+                  onClick={() =>
+                    setDictEntries((prev) =>
+                      prev.filter((_, idx) => idx !== index)
+                    )
+                  }
+                />
+              </HStack>
+            ))}
+            <Button
+              label="Add Term"
+              size="sm"
+              variant="secondary"
+              icon={<Icon icon={PlusIcon} size="xsm" />}
+              onClick={() =>
+                setDictEntries((prev) => [...prev, { source: "", target: "" }])
+              }
+            />
+          </VStack>
+          <HStack hAlign="end" gap={2}>
+            <Button
+              label="Cancel"
+              variant="ghost"
+              onClick={() => setDictDialogOpen(false)}
+            />
+            <Button
+              label="Save Dictionary"
+              variant="primary"
+              isLoading={isSavingDict}
+              onClick={() => void handleSaveDictionary()}
+            />
+          </HStack>
+        </VStack>
+      </Dialog>
 
       <Dialog
         isOpen={licenseDialogEngine !== null}

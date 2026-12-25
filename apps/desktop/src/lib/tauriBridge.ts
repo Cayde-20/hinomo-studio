@@ -13,8 +13,12 @@ import type {
   PreviewSampleInput,
   PreviewSampleResponse,
   ProbeMediaResponse,
+  SaveTermDictionaryInput,
+  SaveTranslationProfileInput,
   Stage,
   SubmitJobInput,
+  TermDictionary,
+  TranslationProfileView,
 } from "./types";
 
 declare global {
@@ -213,8 +217,8 @@ const FALLBACK_ENGINES: EngineCatalogItem[] = [
     byob: false,
     resource_kind: "gpu",
     min_vram_mb: 4096,
-    entrypoint: null,
-    installable: false,
+    entrypoint: "engines/stt-kotoba-whisper/entrypoint.py",
+    installable: true,
     installed: false,
     disk_bytes: 0,
     venv_path: null,
@@ -229,8 +233,8 @@ const FALLBACK_ENGINES: EngineCatalogItem[] = [
     byob: false,
     resource_kind: "gpu",
     min_vram_mb: 6144,
-    entrypoint: null,
-    installable: false,
+    entrypoint: "engines/stt-whisperx/entrypoint.py",
+    installable: true,
     installed: false,
     disk_bytes: 0,
     venv_path: null,
@@ -401,6 +405,117 @@ export async function listJobs(): Promise<JobSummary[]> {
     return [];
   }
   return invoke<JobSummary[]>("list_jobs");
+}
+
+let fallbackProfiles: TranslationProfileView[] = [
+  {
+    id: "preview-deepseek",
+    name: "DeepSeek (Preview)",
+    base_url: "https://api.deepseek.com/v1/chat/completions",
+    model: "deepseek-chat",
+    is_local: false,
+    has_credential: false,
+  },
+  {
+    id: "preview-local",
+    name: "Basalt Local (Preview)",
+    base_url: "http://127.0.0.1:11434/v1/chat/completions",
+    model: "qwen2.5:14b",
+    is_local: true,
+    has_credential: false,
+  },
+];
+
+let fallbackDictionaries: TermDictionary[] = [
+  {
+    name: "default-preview",
+    entries: [{ source: "星の名前", target: "별의 이름" }],
+  },
+];
+
+export async function listTranslationProfiles(): Promise<
+  TranslationProfileView[]
+> {
+  if (!isTauriRuntime()) {
+    return [...fallbackProfiles];
+  }
+  return invoke<TranslationProfileView[]>("list_translation_profiles");
+}
+
+export async function saveTranslationProfile(
+  input: SaveTranslationProfileInput
+): Promise<TranslationProfileView> {
+  if (!isTauriRuntime()) {
+    const id = input.id?.trim() || `profile-${Date.now()}`;
+    const existing = fallbackProfiles.find((item) => item.id === id);
+    const hasCredential = input.clear_api_key
+      ? false
+      : Boolean(input.api_key?.trim()) || Boolean(existing?.has_credential);
+    const saved: TranslationProfileView = {
+      id,
+      name: input.name.trim(),
+      base_url: input.base_url.trim(),
+      model: input.model.trim(),
+      is_local: input.is_local,
+      has_credential: hasCredential,
+    };
+    fallbackProfiles = [
+      ...fallbackProfiles.filter((item) => item.id !== id),
+      saved,
+    ].sort((a, b) => a.id.localeCompare(b.id));
+    return saved;
+  }
+  return invoke<TranslationProfileView>("save_translation_profile", { input });
+}
+
+export async function deleteTranslationProfile(id: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    const before = fallbackProfiles.length;
+    fallbackProfiles = fallbackProfiles.filter((item) => item.id !== id);
+    return fallbackProfiles.length < before;
+  }
+  return invoke<boolean>("delete_translation_profile", { id });
+}
+
+export async function listTermDictionaries(): Promise<TermDictionary[]> {
+  if (!isTauriRuntime()) {
+    return fallbackDictionaries.map((dict) => ({
+      name: dict.name,
+      entries: dict.entries.map((entry) => ({ ...entry })),
+    }));
+  }
+  return invoke<TermDictionary[]>("list_term_dictionaries");
+}
+
+export async function saveTermDictionary(
+  dictionary: SaveTermDictionaryInput
+): Promise<TermDictionary> {
+  if (!isTauriRuntime()) {
+    const saved: TermDictionary = {
+      name: dictionary.name.trim(),
+      entries: dictionary.entries.map((entry) => ({
+        source: entry.source.trim(),
+        target: entry.target.trim(),
+      })),
+    };
+    fallbackDictionaries = [
+      ...fallbackDictionaries.filter((item) => item.name !== saved.name),
+      saved,
+    ].sort((a, b) => a.name.localeCompare(b.name));
+    return saved;
+  }
+  return invoke<TermDictionary>("save_term_dictionary", { dictionary });
+}
+
+export async function deleteTermDictionary(name: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    const before = fallbackDictionaries.length;
+    fallbackDictionaries = fallbackDictionaries.filter(
+      (item) => item.name !== name
+    );
+    return fallbackDictionaries.length < before;
+  }
+  return invoke<boolean>("delete_term_dictionary", { name });
 }
 
 export async function subscribeInstallProgress(

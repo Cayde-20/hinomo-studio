@@ -6,7 +6,9 @@ pub use hinomo_runtime as runtime_core;
 
 use crate::runtime::{
     AppRuntime, EngineCatalogItem, EngineInstallProgressEvent, FrameResponse, HardwareTierResponse,
-    JobSummary, PreviewSampleInput, PreviewSampleResponse, ProbeMediaResponse, SubmitJobInput,
+    JobSummary, PreviewSampleInput, PreviewSampleResponse, ProbeMediaResponse,
+    SaveTermDictionaryInput, SaveTranslationProfileInput, SubmitJobInput, TermDictionaryView,
+    TranslationProfileView,
 };
 use hinomo_runtime::installer::EngineInstallStatus;
 use std::{path::PathBuf, sync::Arc};
@@ -140,6 +142,70 @@ async fn list_jobs(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<JobSummary>,
         .map_err(|_| "job list task failed".to_string())?
 }
 
+#[tauri::command]
+async fn list_translation_profiles(
+    state: State<'_, Arc<AppRuntime>>,
+) -> Result<Vec<TranslationProfileView>, String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.list_translation_profiles())
+        .await
+        .map_err(|_| "translation profile list task failed".to_string())?
+}
+
+#[tauri::command]
+async fn save_translation_profile(
+    state: State<'_, Arc<AppRuntime>>,
+    input: SaveTranslationProfileInput,
+) -> Result<TranslationProfileView, String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.save_translation_profile(input))
+        .await
+        .map_err(|_| "translation profile save task failed".to_string())?
+}
+
+#[tauri::command]
+async fn delete_translation_profile(
+    state: State<'_, Arc<AppRuntime>>,
+    id: String,
+) -> Result<bool, String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.delete_translation_profile(&id))
+        .await
+        .map_err(|_| "translation profile delete task failed".to_string())?
+}
+
+#[tauri::command]
+async fn list_term_dictionaries(
+    state: State<'_, Arc<AppRuntime>>,
+) -> Result<Vec<TermDictionaryView>, String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.list_term_dictionaries())
+        .await
+        .map_err(|_| "term dictionary list task failed".to_string())?
+}
+
+#[tauri::command]
+async fn save_term_dictionary(
+    state: State<'_, Arc<AppRuntime>>,
+    dictionary: SaveTermDictionaryInput,
+) -> Result<TermDictionaryView, String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.save_term_dictionary(dictionary))
+        .await
+        .map_err(|_| "term dictionary save task failed".to_string())?
+}
+
+#[tauri::command]
+async fn delete_term_dictionary(
+    state: State<'_, Arc<AppRuntime>>,
+    name: String,
+) -> Result<bool, String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.delete_term_dictionary(&name))
+        .await
+        .map_err(|_| "term dictionary delete task failed".to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app_runtime = Arc::new(
@@ -160,7 +226,13 @@ pub fn run() {
             submit_job,
             resume_job,
             cancel_job,
-            list_jobs
+            list_jobs,
+            list_translation_profiles,
+            save_translation_profile,
+            delete_translation_profile,
+            list_term_dictionaries,
+            save_term_dictionary,
+            delete_term_dictionary
         ])
         .run(tauri::generate_context!())
         .expect("error while running Hinomo Studio");
@@ -185,6 +257,8 @@ mod tests {
         make_state: impl Fn() -> State<'static, Arc<AppRuntime>>,
         preview: PreviewSampleInput,
         submit: SubmitJobInput,
+        profile: SaveTranslationProfileInput,
+        dictionary: SaveTermDictionaryInput,
     ) {
         let _ = probe_media(make_state(), PathBuf::new()).await;
         let _ = extract_preview_frame(make_state(), PathBuf::new(), 0).await;
@@ -198,6 +272,12 @@ mod tests {
         let _ = resume_job(app, make_state(), String::new()).await;
         let _ = cancel_job(make_state(), String::new()).await;
         let _ = list_jobs(make_state()).await;
+        let _ = list_translation_profiles(make_state()).await;
+        let _ = save_translation_profile(make_state(), profile).await;
+        let _ = delete_translation_profile(make_state(), String::new()).await;
+        let _ = list_term_dictionaries(make_state()).await;
+        let _ = save_term_dictionary(make_state(), dictionary).await;
+        let _ = delete_term_dictionary(make_state(), String::new()).await;
     }
 
     struct ReadyGpu;
@@ -330,6 +410,7 @@ mod tests {
                         codec: NvencCodec::Hevc,
                         private_mode: false,
                         dry_run_inpaint: true,
+                        subtitle: None,
                     },
                     move |event| {
                         let _ = tx.send(event);
@@ -393,6 +474,7 @@ mod tests {
                     codec: NvencCodec::Hevc,
                     private_mode: false,
                     dry_run_inpaint: true,
+                    subtitle: None,
                 },
                 move |event| {
                     let _ = tx.send(event);

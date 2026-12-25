@@ -43,8 +43,8 @@ import {
   ArrowDownIcon,
   ArrowPathIcon,
   ArrowUpIcon,
-  CheckCircleIcon,
   CpuChipIcon,
+  DocumentTextIcon,
   EyeIcon,
   FilmIcon,
   FolderOpenIcon,
@@ -80,6 +80,10 @@ import type {
   NormalizedMaskRegion,
   NvencCodec,
   PreviewSampleResponse,
+  SttEngineId,
+  SubtitleJobInput,
+  TermDictionary,
+  TranslationProfileView,
   TspanScale,
   VideoStage,
   VideoStageInput,
@@ -156,6 +160,11 @@ const SCALE_OPTIONS = [
   { label: "4x Upscale", value: "4" },
 ];
 
+const STT_ENGINE_OPTIONS = [
+  { label: "Kotoba-Whisper (faster-whisper)", value: "stt-kotoba-whisper" },
+  { label: "WhisperX (silero-vad default)", value: "stt-whisperx" },
+];
+
 const STAGE_META: Record<
   VideoStage,
   { title: string; engineId: string; engineName: string }
@@ -180,6 +189,8 @@ const STAGE_META: Record<
 interface WorkbenchPageProps {
   engines: EngineCatalogItem[];
   jobs: JobSummary[];
+  translationProfiles: TranslationProfileView[];
+  termDictionaries: TermDictionary[];
   privateMode: boolean;
   activityLog: string[];
   onPrivateModeChange: (value: boolean) => void;
@@ -210,6 +221,8 @@ function jobBadgeVariant(
 export default function WorkbenchPage({
   engines,
   jobs,
+  translationProfiles,
+  termDictionaries,
   privateMode,
   activityLog,
   onPrivateModeChange,
@@ -262,6 +275,22 @@ export default function WorkbenchPage({
   const [tspanTileOverlap, setTspanTileOverlap] = useState(32);
   const [tspanModelPath, setTspanModelPath] = useState("");
   const [dryRunUpscale, setDryRunUpscale] = useState(false);
+
+  const [subtitleEnabled, setSubtitleEnabled] = useState(false);
+  const [sttEngineId, setSttEngineId] = useState<SttEngineId>(
+    "stt-kotoba-whisper"
+  );
+  const [sourceLanguage, setSourceLanguage] = useState("ja");
+  const [targetLanguage, setTargetLanguage] = useState("ko");
+  const [dryRunStt, setDryRunStt] = useState(false);
+  const [remoteProfileId, setRemoteProfileId] = useState("");
+  const [localProfileId, setLocalProfileId] = useState("");
+  const [localOnly, setLocalOnly] = useState(false);
+  const [dictionaryName, setDictionaryName] = useState("");
+  const [writeSrt, setWriteSrt] = useState(true);
+  const [dualSubtitles, setDualSubtitles] = useState(false);
+  const [softMux, setSoftMux] = useState(false);
+  const [approvePrivateRemote, setApprovePrivateRemote] = useState(false);
 
   const [previewDurationSec, setPreviewDurationSec] = useState(2);
   const [previewResult, setPreviewResult] =
@@ -367,14 +396,62 @@ export default function WorkbenchPage({
     [stageOrder, enabledStages]
   );
 
+  const remoteProfileOptions = useMemo(
+    () => [
+      { label: "None (disabled)", value: "" },
+      ...translationProfiles
+        .filter((profile) => !profile.is_local)
+        .map((profile) => ({
+          label: `${profile.name} (${profile.model})`,
+          value: profile.id,
+        })),
+    ],
+    [translationProfiles]
+  );
+
+  const localProfileOptions = useMemo(
+    () => [
+      { label: "None (disabled)", value: "" },
+      ...translationProfiles
+        .filter((profile) => profile.is_local)
+        .map((profile) => ({
+          label: `${profile.name} (${profile.model})`,
+          value: profile.id,
+        })),
+    ],
+    [translationProfiles]
+  );
+
+  const dictionaryOptions = useMemo(
+    () => [
+      { label: "None", value: "" },
+      ...termDictionaries.map((dict) => ({
+        label: `${dict.name} (${dict.entries.length})`,
+        value: dict.name,
+      })),
+    ],
+    [termDictionaries]
+  );
+
+  useEffect(() => {
+    if (!privateMode && approvePrivateRemote) {
+      setApprovePrivateRemote(false);
+    }
+  }, [privateMode, approvePrivateRemote]);
+
   const missingActiveEngines = useMemo(
-    () =>
-      activeStageOrder
-        .map((stage) => enginesById.get(STAGE_META[stage].engineId))
+    () => {
+      const ids = activeStageOrder.map((stage) => STAGE_META[stage].engineId);
+      if (subtitleEnabled) {
+        ids.push(sttEngineId);
+      }
+      return ids
+        .map((id) => enginesById.get(id))
         .filter((engine): engine is EngineCatalogItem =>
           Boolean(engine && !engine.installed)
-        ),
-    [activeStageOrder, enginesById]
+        );
+    },
+    [activeStageOrder, enginesById, sttEngineId, subtitleEnabled]
   );
 
   const hasRunningJob = useMemo(
@@ -396,9 +473,14 @@ export default function WorkbenchPage({
   };
 
   const handleToggleStage = (stage: VideoStage, enabled: boolean) => {
-    if (!enabled && activeStageOrder.length <= 1 && enabledStages[stage]) {
+    if (
+      !enabled &&
+      !subtitleEnabled &&
+      activeStageOrder.length <= 1 &&
+      enabledStages[stage]
+    ) {
       showToast({
-        body: "At least one video Stage must remain enabled.",
+        body: "At least one video Stage or Subtitle pipeline must remain enabled.",
         type: "error",
         uniqueID: "stage-min-one",
       });
@@ -617,9 +699,9 @@ export default function WorkbenchPage({
       });
       return;
     }
-    if (activeStageOrder.length === 0) {
+    if (activeStageOrder.length === 0 && !subtitleEnabled) {
       showToast({
-        body: "Enable at least one video Stage before submitting a Job.",
+        body: "Enable at least one video Stage or the Subtitle pipeline before submitting a Job.",
         type: "error",
         uniqueID: "job-no-stages",
       });
@@ -630,6 +712,17 @@ export default function WorkbenchPage({
         body: "Add at least one Mask Region while Watermark Removal is enabled.",
         type: "error",
         uniqueID: "job-missing-mask",
+      });
+      return;
+    }
+    if (
+      subtitleEnabled &&
+      (!sourceLanguage.trim() || !targetLanguage.trim())
+    ) {
+      showToast({
+        body: "Source and target languages are required when Subtitles are enabled.",
+        type: "error",
+        uniqueID: "job-missing-lang",
       });
       return;
     }
@@ -687,6 +780,25 @@ export default function WorkbenchPage({
       }
     });
 
+    const subtitlePayload: SubtitleJobInput | null = subtitleEnabled
+      ? {
+          stt_engine_id: sttEngineId,
+          source_language: sourceLanguage.trim(),
+          target_language: targetLanguage.trim(),
+          dry_run_stt: dryRunStt,
+          remote_profile_id: remoteProfileId || null,
+          local_profile_id: localProfileId || null,
+          local_only: localOnly,
+          local_required_vram_mb: 2048,
+          dictionary_name: dictionaryName || null,
+          write_srt: writeSrt,
+          dual_subtitles: dualSubtitles,
+          soft_mux: softMux && activeStageOrder.length > 0,
+          approve_private_remote:
+            privateMode && Boolean(remoteProfileId) && approvePrivateRemote,
+        }
+      : null;
+
     setIsSubmittingJob(true);
     try {
       const summary = await submitJob({
@@ -697,18 +809,24 @@ export default function WorkbenchPage({
           : null,
         stages,
         hardware_tier: hardwareTierInfo?.tier ?? null,
-        mask_regions: maskRegions,
+        mask_regions: enabledStages.watermark_removal ? maskRegions : [],
         crop_padding: cropPadding,
         codec,
         private_mode: privateMode,
         dry_run_inpaint: dryRunInpaint,
+        subtitle: subtitlePayload,
       });
+      setApprovePrivateRemote(false);
       onJobSubmitted(summary);
       setActiveDrawerTab("queue");
+      const summaryPipeline = [
+        ...activeStageOrder.map(stageLabel),
+        ...(subtitleEnabled ? [sttEngineId] : []),
+      ].join(" -> ");
       showToast({
         body: privateMode
           ? `Job ${summary.id} started in Private Mode (no SQLite history)`
-          : `Job ${summary.id} queued (${activeStageOrder.map(stageLabel).join(" -> ")} -> NVENC ${codec.toUpperCase()})`,
+          : `Job ${summary.id} queued (${summaryPipeline})`,
         uniqueID: `job-start-${summary.id}`,
       });
     } catch (error) {
@@ -1175,6 +1293,12 @@ export default function WorkbenchPage({
                                                   variant="purple"
                                                 />
                                               )}
+                                              {job.untranslated_count > 0 && (
+                                                <Badge
+                                                  label={`Untranslated: ${job.untranslated_count}`}
+                                                  variant="warning"
+                                                />
+                                              )}
                                               {job.stage_order.length > 0 && (
                                                 <Badge
                                                   label={`${job.completed_stages.length}/${job.stage_order.length} Stages`}
@@ -1268,13 +1392,30 @@ export default function WorkbenchPage({
                                             />
                                           )}
                                           {job.outputs.map((artifact) => (
-                                            <Text
+                                            <HStack
                                               key={artifact.path}
-                                              type="supporting"
-                                              color="secondary"
+                                              gap={2}
+                                              vAlign="center"
                                             >
-                                              Output Artifact: {artifact.path}
-                                            </Text>
+                                              <Badge
+                                                label={
+                                                  artifact.kind === "video"
+                                                    ? "Video"
+                                                    : "SubtitleTrack"
+                                                }
+                                                variant={
+                                                  artifact.kind === "video"
+                                                    ? "info"
+                                                    : "teal"
+                                                }
+                                              />
+                                              <Text
+                                                type="supporting"
+                                                color="secondary"
+                                              >
+                                                {artifact.path}
+                                              </Text>
+                                            </HStack>
                                           ))}
                                           <Divider />
                                         </VStack>
@@ -1299,17 +1440,35 @@ export default function WorkbenchPage({
                                         description={`Job ${entry.jobId} · ${entry.artifact.kind}`}
                                         startContent={
                                           <Icon
-                                            icon={CheckCircleIcon}
+                                            icon={
+                                              entry.artifact.kind === "video"
+                                                ? FilmIcon
+                                                : DocumentTextIcon
+                                            }
                                             size="sm"
                                           />
                                         }
                                         endContent={
-                                          entry.privateMode ? (
+                                          <HStack gap={1} vAlign="center">
                                             <Badge
-                                              label="Private"
-                                              variant="purple"
+                                              label={
+                                                entry.artifact.kind === "video"
+                                                  ? "Video"
+                                                  : "SubtitleTrack"
+                                              }
+                                              variant={
+                                                entry.artifact.kind === "video"
+                                                  ? "info"
+                                                  : "teal"
+                                              }
                                             />
-                                          ) : undefined
+                                            {entry.privateMode && (
+                                              <Badge
+                                                label="Private"
+                                                variant="purple"
+                                              />
+                                            )}
+                                          </HStack>
                                         }
                                       />
                                     ))}
@@ -1375,6 +1534,10 @@ export default function WorkbenchPage({
                                 <SegmentedControlItem
                                   label="Pipeline"
                                   value="pipeline"
+                                />
+                                <SegmentedControlItem
+                                  label="Subtitles"
+                                  value="subtitles"
                                 />
                               </SegmentedControl>
 
@@ -1450,12 +1613,15 @@ export default function WorkbenchPage({
                                       />
                                     </HStack>
                                     <Text type="supporting" color="secondary">
-                                      {activeStageOrder
-                                        .map(
+                                      {[
+                                        ...activeStageOrder.map(
                                           (stage, idx) =>
                                             `${idx + 1}. ${STAGE_META[stage].title} (${STAGE_META[stage].engineName})`
-                                        )
-                                        .join(" -> ")}
+                                        ),
+                                        ...(subtitleEnabled
+                                          ? [`STT (${sttEngineId})`]
+                                          : []),
+                                      ].join(" -> ") || "No active stages"}
                                     </Text>
                                     {missingActiveEngines.length > 0 && (
                                       <Button
@@ -1575,7 +1741,7 @@ export default function WorkbenchPage({
                                     />
                                   </Stack>
                                 </Stack>
-                              ) : (
+                              ) : activeInspectorTab === "pipeline" ? (
                                 <VStack gap={3}>
                                   <HStack hAlign="between" vAlign="center">
                                     <Heading level={3} accessibilityLevel={2}>
@@ -1628,6 +1794,7 @@ export default function WorkbenchPage({
                                               value={isEnabled}
                                               isDisabled={
                                                 isEnabled &&
+                                                !subtitleEnabled &&
                                                 activeStageOrder.length <= 1
                                               }
                                               onChange={(checked) =>
@@ -1856,6 +2023,167 @@ export default function WorkbenchPage({
                                       }
                                       onClick={onOpenEngineSettings}
                                     />
+                                  )}
+                                </VStack>
+                              ) : null}
+
+                              {activeInspectorTab === "subtitles" && (
+                                <VStack gap={3}>
+                                  <Heading level={3} accessibilityLevel={2}>
+                                    Subtitle & Dual Translation
+                                  </Heading>
+                                  <Switch
+                                    label="Enable STT & Subtitles"
+                                    description="Works alongside video Stages or as a standalone subtitle-only Job."
+                                    value={subtitleEnabled}
+                                    onChange={setSubtitleEnabled}
+                                    labelPosition="start"
+                                    labelSpacing="spread"
+                                    size="sm"
+                                  />
+                                  {subtitleEnabled && (
+                                    <VStack gap={3}>
+                                      <Selector
+                                        label="STT Engine"
+                                        value={sttEngineId}
+                                        onChange={(val) => {
+                                          if (
+                                            val === "stt-kotoba-whisper" ||
+                                            val === "stt-whisperx"
+                                          ) {
+                                            setSttEngineId(val);
+                                          }
+                                        }}
+                                        options={STT_ENGINE_OPTIONS}
+                                        size="sm"
+                                      />
+                                      <HStack gap={2}>
+                                        <StackItem size="fill">
+                                          <TextInput
+                                            label="Source lang"
+                                            value={sourceLanguage}
+                                            onChange={setSourceLanguage}
+                                            placeholder="ja"
+                                            size="sm"
+                                          />
+                                        </StackItem>
+                                        <StackItem size="fill">
+                                          <TextInput
+                                            label="Target lang"
+                                            value={targetLanguage}
+                                            onChange={setTargetLanguage}
+                                            placeholder="ko"
+                                            size="sm"
+                                          />
+                                        </StackItem>
+                                      </HStack>
+                                      <Switch
+                                        label="Dry-run STT (synthetic cues)"
+                                        value={dryRunStt}
+                                        onChange={setDryRunStt}
+                                        labelPosition="start"
+                                        labelSpacing="spread"
+                                        size="sm"
+                                      />
+                                      <Divider />
+                                      <Selector
+                                        label="Remote Translation Profile"
+                                        value={remoteProfileId}
+                                        onChange={(val) => {
+                                          setRemoteProfileId(val ?? "");
+                                          setApprovePrivateRemote(false);
+                                        }}
+                                        options={remoteProfileOptions}
+                                        size="sm"
+                                      />
+                                      <Selector
+                                        label="Local Fallback Profile"
+                                        value={localProfileId}
+                                        onChange={(val) =>
+                                          setLocalProfileId(val ?? "")
+                                        }
+                                        options={localProfileOptions}
+                                        size="sm"
+                                      />
+                                      <Switch
+                                        label="Local Only (100% offline)"
+                                        description="Skip remote APIs and run translation exclusively on loopback."
+                                        value={localOnly}
+                                        onChange={(checked) => {
+                                          setLocalOnly(checked);
+                                          setApprovePrivateRemote(false);
+                                        }}
+                                        labelPosition="start"
+                                        labelSpacing="spread"
+                                        size="sm"
+                                      />
+                                      <Selector
+                                        label="Term Dictionary"
+                                        value={dictionaryName}
+                                        onChange={(val) =>
+                                          setDictionaryName(val ?? "")
+                                        }
+                                        options={dictionaryOptions}
+                                        size="sm"
+                                      />
+                                      <Button
+                                        label="Manage Profiles & Dictionaries"
+                                        size="sm"
+                                        variant="secondary"
+                                        onClick={onOpenEngineSettings}
+                                      />
+                                      {privateMode && remoteProfileId && !localOnly && (
+                                        <VStack gap={2}>
+                                          <Banner
+                                            status="warning"
+                                            title="Remote translation blocked in Private Mode"
+                                            description="Private Mode blocks remote API calls by default. Explicitly approve below to allow this origin for this Job only (not saved)."
+                                          />
+                                          <Switch
+                                            label="Allow Remote Translation for This Job Only (Not Saved)"
+                                            value={approvePrivateRemote}
+                                            onChange={setApprovePrivateRemote}
+                                            labelPosition="start"
+                                            labelSpacing="spread"
+                                            size="sm"
+                                          />
+                                        </VStack>
+                                      )}
+                                      <Divider />
+                                      <Heading level={4} accessibilityLevel={3}>
+                                        Subtitle Outputs
+                                      </Heading>
+                                      <Switch
+                                        label="Write external .srt"
+                                        value={writeSrt}
+                                        onChange={setWriteSrt}
+                                        labelPosition="start"
+                                        labelSpacing="spread"
+                                        size="sm"
+                                      />
+                                      <Switch
+                                        label="Dual Subtitles (.dual.srt)"
+                                        value={dualSubtitles}
+                                        onChange={setDualSubtitles}
+                                        labelPosition="start"
+                                        labelSpacing="spread"
+                                        size="sm"
+                                      />
+                                      <Switch
+                                        label="Soft Mux into video"
+                                        description={
+                                          activeStageOrder.length === 0
+                                            ? "Enable a video Stage to soft-mux subtitles into the output container."
+                                            : "Embeds mov_text (.mp4) or srt (.mkv) track without burning pixels."
+                                        }
+                                        value={softMux}
+                                        isDisabled={activeStageOrder.length === 0}
+                                        onChange={setSoftMux}
+                                        labelPosition="start"
+                                        labelSpacing="spread"
+                                        size="sm"
+                                      />
+                                    </VStack>
                                   )}
                                 </VStack>
                               )}
