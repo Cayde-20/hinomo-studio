@@ -63,6 +63,8 @@ pub enum InstallerError {
         code: Option<i32>,
         stderr_tail: String,
     },
+    #[error("Engine post-install hook failed: {0}")]
+    PostInstallFailed(&'static str),
     #[error("installation failed ({cause}) and rollback was incomplete")]
     RollbackFailed { cause: String },
     #[error("installer I/O failed: {0}")]
@@ -374,6 +376,116 @@ fn read_regular_file(path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     fs::read(path).ok()
+}
+
+fn is_kukkiri_engine(engine_id: &str) -> bool {
+    engine_id.starts_with("mosaic-kukkiri-")
+}
+
+fn verify_real_subdir(
+    root_canon: &Path,
+    base: &Path,
+    segments: &[&str],
+) -> Result<Option<PathBuf>, InstallerError> {
+    let mut current = base.to_path_buf();
+    for segment in segments {
+        current.push(segment);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if is_link(&metadata) || !metadata.is_dir() {
+                    return Err(InstallerError::PathEscape);
+                }
+                let canonical = current.canonicalize()?;
+                if !canonical.starts_with(root_canon) {
+                    return Err(InstallerError::PathEscape);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(Some(current))
+}
+
+/// M0 §3.2 Windows post-install hook for kukkiri engines:
+/// Copies `nvidia/cuda_runtime/bin/cudart64_12.dll` into `PyNvVideoCodec/` inside the
+/// isolated `.venv` and verifies the copied DLL's SHA-256 digest while refusing links/escapes.
+pub(crate) fn apply_kukkiri_windows_cuda_runtime_dll(venv: &Path) -> Result<bool, InstallerError> {
+    let venv_meta = fs::symlink_metadata(venv)?;
+    if is_link(&venv_meta) || !venv_meta.is_dir() {
+        return Err(InstallerError::PathEscape);
+    }
+    let venv_canon = venv.canonicalize()?;
+    let Some(target_dir) = verify_real_subdir(
+        &venv_canon,
+        venv,
+        &["Lib", "site-packages", "PyNvVideoCodec"],
+    )?
+    else {
+        return Ok(false);
+    };
+    let Some(source_dir) = verify_real_subdir(
+        &venv_canon,
+        venv,
+        &["Lib", "site-packages", "nvidia", "cuda_runtime", "bin"],
+    )?
+    else {
+        return Err(InstallerError::PostInstallFailed(
+            "PyNvVideoCodec requires cudart64_12.dll from nvidia-cuda-runtime-cu12, but source directory was not found",
+        ));
+    };
+    let source_dll = source_dir.join("cudart64_12.dll");
+    match fs::symlink_metadata(&source_dll) {
+        Ok(metadata) => {
+            if is_link(&metadata) || !metadata.is_file() {
+                return Err(InstallerError::PathEscape);
+            }
+            if !source_dll.canonicalize()?.starts_with(&venv_canon) {
+                return Err(InstallerError::PathEscape);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(InstallerError::PostInstallFailed(
+                "PyNvVideoCodec requires cudart64_12.dll from nvidia-cuda-runtime-cu12, but source file was not found",
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let destination_dll = target_dir.join("cudart64_12.dll");
+    match fs::symlink_metadata(&destination_dll) {
+        Ok(metadata) => {
+            if is_link(&metadata) || !metadata.is_file() {
+                return Err(InstallerError::PathEscape);
+            }
+            if !destination_dll.canonicalize()?.starts_with(&venv_canon) {
+                return Err(InstallerError::PathEscape);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let source_bytes = fs::read(&source_dll)?;
+    let expected_sha256 = sha256_hex(&source_bytes);
+    let staging = target_dir.join(format!(".cudart64_12.dll.{}.tmp", Uuid::new_v4()));
+    fs::write(&staging, &source_bytes)?;
+    fs::rename(&staging, &destination_dll).inspect_err(|_| {
+        let _ = fs::remove_file(&staging);
+    })?;
+
+    let copied_meta = fs::symlink_metadata(&destination_dll)?;
+    if is_link(&copied_meta) || !copied_meta.is_file() {
+        let _ = fs::remove_file(&destination_dll);
+        return Err(InstallerError::PathEscape);
+    }
+    let copied_bytes = fs::read(&destination_dll)?;
+    if sha256_hex(&copied_bytes) != expected_sha256 {
+        let _ = fs::remove_file(&destination_dll);
+        return Err(InstallerError::PostInstallFailed(
+            "copied cudart64_12.dll failed SHA-256 verification",
+        ));
+    }
+    Ok(true)
 }
 
 pub struct EngineInstaller {
@@ -745,6 +857,9 @@ impl EngineInstaller {
             return Err(InstallerError::EngineSourceMissing(
                 "environment has no Python interpreter",
             ));
+        }
+        if cfg!(windows) && is_kukkiri_engine(&entry.id) {
+            apply_kukkiri_windows_cuda_runtime_dll(&venv)?;
         }
         write_json_atomically(
             &directory.join(MARKER_FILE),
@@ -1371,5 +1486,203 @@ else:
         );
         assert_eq!(parse_sha256("not-a-checksum"), None);
         assert_eq!(parse_sha256(""), None);
+    }
+
+    #[test]
+    fn kukkiri_cuda_runtime_dll_copies_and_verifies_sha256() {
+        let root = tempfile::tempdir().unwrap();
+        let venv = root.path().join(".venv");
+        let src_dir = venv
+            .join("Lib")
+            .join("site-packages")
+            .join("nvidia")
+            .join("cuda_runtime")
+            .join("bin");
+        let dst_dir = venv
+            .join("Lib")
+            .join("site-packages")
+            .join("PyNvVideoCodec");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let payload = b"synthetic-cudart64_12-dll-payload-for-sha256-check";
+        fs::write(src_dir.join("cudart64_12.dll"), payload).unwrap();
+
+        assert!(apply_kukkiri_windows_cuda_runtime_dll(&venv).unwrap());
+        let copied = fs::read(dst_dir.join("cudart64_12.dll")).unwrap();
+        assert_eq!(sha256_hex(&copied), sha256_hex(payload));
+        assert_eq!(copied, payload);
+    }
+
+    #[test]
+    fn kukkiri_cuda_runtime_dll_skips_without_pynvvideocodec_and_errors_without_source() {
+        let root = tempfile::tempdir().unwrap();
+        let venv = root.path().join(".venv");
+        fs::create_dir_all(venv.join("Lib").join("site-packages")).unwrap();
+
+        // No PyNvVideoCodec directory: skips cleanly.
+        assert!(!apply_kukkiri_windows_cuda_runtime_dll(&venv).unwrap());
+
+        // PyNvVideoCodec present but nvidia/cuda_runtime/bin/cudart64_12.dll missing: error.
+        fs::create_dir_all(
+            venv.join("Lib")
+                .join("site-packages")
+                .join("PyNvVideoCodec"),
+        )
+        .unwrap();
+        assert!(matches!(
+            apply_kukkiri_windows_cuda_runtime_dll(&venv),
+            Err(InstallerError::PostInstallFailed(_))
+        ));
+
+        // Source directory present but DLL file missing: error.
+        fs::create_dir_all(
+            venv.join("Lib")
+                .join("site-packages")
+                .join("nvidia")
+                .join("cuda_runtime")
+                .join("bin"),
+        )
+        .unwrap();
+        assert!(matches!(
+            apply_kukkiri_windows_cuda_runtime_dll(&venv),
+            Err(InstallerError::PostInstallFailed(_))
+        ));
+    }
+
+    #[test]
+    fn kukkiri_cuda_runtime_dll_rejects_links_and_path_escape() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("cudart64_12.dll"), b"outside-dll").unwrap();
+
+        // 1) PyNvVideoCodec is a junction/symlink pointing outside the venv.
+        let venv1 = root.path().join("venv1");
+        let src1 = venv1
+            .join("Lib")
+            .join("site-packages")
+            .join("nvidia")
+            .join("cuda_runtime")
+            .join("bin");
+        fs::create_dir_all(&src1).unwrap();
+        fs::write(src1.join("cudart64_12.dll"), b"inside-dll").unwrap();
+        make_directory_link(
+            &venv1
+                .join("Lib")
+                .join("site-packages")
+                .join("PyNvVideoCodec"),
+            &outside,
+        );
+        assert!(matches!(
+            apply_kukkiri_windows_cuda_runtime_dll(&venv1),
+            Err(InstallerError::PathEscape)
+        ));
+        assert_eq!(
+            fs::read(outside.join("cudart64_12.dll")).unwrap(),
+            b"outside-dll"
+        );
+
+        // 2) nvidia/cuda_runtime/bin is a junction/symlink pointing outside the venv.
+        let venv2 = root.path().join("venv2");
+        let site2 = venv2.join("Lib").join("site-packages");
+        fs::create_dir_all(site2.join("PyNvVideoCodec")).unwrap();
+        fs::create_dir_all(site2.join("nvidia").join("cuda_runtime")).unwrap();
+        make_directory_link(
+            &site2.join("nvidia").join("cuda_runtime").join("bin"),
+            &outside,
+        );
+        assert!(matches!(
+            apply_kukkiri_windows_cuda_runtime_dll(&venv2),
+            Err(InstallerError::PathEscape)
+        ));
+        assert!(!site2
+            .join("PyNvVideoCodec")
+            .join("cudart64_12.dll")
+            .exists());
+    }
+
+    #[tokio::test]
+    async fn kukkiri_install_runs_windows_cuda_dll_post_install_hook() {
+        let root = tempfile::tempdir().unwrap();
+        let engine_dir = root.path().join("engines").join("mosaic-kukkiri-kiyo-v4");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::write(
+            engine_dir.join("pyproject.toml"),
+            "[project]\nname = \"hinomo-mosaic-kukkiri-kiyo-v4\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(engine_dir.join("entrypoint.py"), "").unwrap();
+
+        let fake_dir = root.path().join("fake-uv");
+        fs::create_dir_all(&fake_dir).unwrap();
+        let fake_script = r#"
+import os, sys
+from pathlib import Path
+args = sys.argv[1:]
+exe = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+if args[0] == "venv":
+    venv = Path(args[-1])
+    (venv / exe).parent.mkdir(parents=True)
+    (venv / exe).write_bytes(b"fake-python")
+else:
+    venv = Path(os.environ["UV_PROJECT_ENVIRONMENT"])
+    src = venv / "Lib" / "site-packages" / "nvidia" / "cuda_runtime" / "bin"
+    dst = venv / "Lib" / "site-packages" / "PyNvVideoCodec"
+    src.mkdir(parents=True, exist_ok=True)
+    dst.mkdir(parents=True, exist_ok=True)
+    (src / "cudart64_12.dll").write_bytes(b"kukkiri-cudart-12")
+"#;
+        fs::write(fake_dir.join("uv_fake.py"), fake_script).unwrap();
+        let python = std::env::var("HINOMO_PYTHON").unwrap_or_else(|_| "python".into());
+        let uv = if cfg!(windows) {
+            let wrapper = fake_dir.join("uv.cmd");
+            fs::write(
+                &wrapper,
+                format!(
+                    "@echo off\r\n\"{python}\" \"{}\" %*\r\n",
+                    fake_dir.join("uv_fake.py").display()
+                ),
+            )
+            .unwrap();
+            wrapper
+        } else {
+            let wrapper = fake_dir.join("uv");
+            fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\nexec \"{python}\" \"{}\" \"$@\"\n",
+                    fake_dir.join("uv_fake.py").display()
+                ),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            wrapper
+        };
+
+        let installer = EngineInstaller::new(
+            root.path().join("data"),
+            root.path().join("engines"),
+            EngineCatalog::builtin().unwrap(),
+            MockUv::new(Some(uv)),
+        );
+        let status = installer
+            .install("mosaic-kukkiri-kiyo-v4", true, |_| {})
+            .await
+            .unwrap();
+        assert!(status.installed);
+        if cfg!(windows) {
+            let copied = status
+                .venv_path
+                .unwrap()
+                .join("Lib")
+                .join("site-packages")
+                .join("PyNvVideoCodec")
+                .join("cudart64_12.dll");
+            assert_eq!(fs::read(copied).unwrap(), b"kukkiri-cudart-12");
+        }
     }
 }

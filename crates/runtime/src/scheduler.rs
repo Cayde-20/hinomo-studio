@@ -1,6 +1,6 @@
 use crate::{
     catalog::EngineCatalog,
-    persistence::{MemoryStore, RecoveryReport, SqliteStore, StoreError},
+    persistence::{MemoryStore, RecoveryReport, SqliteStore, StoreError, StoredStagePlan},
     pipeline::{
         extract_preview_pairs, PipelineError, PreviewSampleRequest, PreviewSampleResult,
         WATERMARK_LAMA_ENGINE_ID,
@@ -14,8 +14,8 @@ use crate::{
 };
 use hinomo_core::{
     domain::{
-        Job, OomBackoffDelta, OomBackoffPolicy, OomDecision, OomParameters, OutputArtifact,
-        OutputArtifactKind, SourceMedia, Stage, SubtitleTrack, TranslationLocation,
+        BatchConstraint, Job, OomBackoffDelta, OomBackoffPolicy, OomDecision, OomParameters,
+        OutputArtifact, OutputArtifactKind, SourceMedia, Stage, SubtitleTrack, TranslationLocation,
     },
     ipc::{EngineErrorCode, EventBody, IpcEvent, RunSpec},
     job::{JobBranch, JobState, JobStateMachine},
@@ -24,6 +24,7 @@ use hinomo_core::{
 use hinomo_media::{ArtifactExpectation, MediaTools, NvencCodec};
 use serde_json::{Map, Value};
 use std::{
+    collections::HashSet,
     ffi::OsString,
     fs, io,
     num::NonZeroU32,
@@ -57,6 +58,10 @@ pub enum SchedulerError {
     GpuUnavailable,
     #[error("Job state transition rejected")]
     State,
+    #[error("Job is not resumable")]
+    NotResumable,
+    #[error("Job is already active")]
+    JobAlreadyActive,
     #[error("Job storage failed: {0}")]
     Store(#[from] StoreError),
     #[error("Job workspace I/O failed")]
@@ -170,7 +175,37 @@ struct SchedulerInner {
     hook: Arc<dyn CompletionHook>,
     recovery: RecoveryReport,
     catalog: EngineCatalog,
+    active_jobs: Mutex<HashSet<String>>,
     _lock: fs::File,
+}
+
+struct ActiveJobGuard {
+    inner: Arc<SchedulerInner>,
+    job_id: String,
+}
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.inner.active_jobs.lock() {
+            active.remove(&self.job_id);
+        }
+    }
+}
+
+impl SchedulerInner {
+    fn try_claim_job(self: &Arc<Self>, job_id: &str) -> Result<ActiveJobGuard, SchedulerError> {
+        if job_id.is_empty() {
+            return Err(SchedulerError::InvalidJob);
+        }
+        let mut active = self.active_jobs.lock().map_err(|_| SchedulerError::State)?;
+        if !active.insert(job_id.to_owned()) {
+            return Err(SchedulerError::JobAlreadyActive);
+        }
+        Ok(ActiveJobGuard {
+            inner: self.clone(),
+            job_id: job_id.to_owned(),
+        })
+    }
 }
 
 impl Scheduler {
@@ -210,6 +245,7 @@ impl Scheduler {
                 hook,
                 recovery,
                 catalog,
+                active_jobs: Mutex::new(HashSet::new()),
                 _lock: lock,
             }),
         })
@@ -236,11 +272,80 @@ impl Scheduler {
     }
 
     pub fn submit_with_options(&self, request: JobRequest, options: SubmitOptions) -> JobHandle {
+        let claim = self.inner.try_claim_job(&request.job.id);
+        match claim {
+            Ok(guard) => self.submit_claimed(request, options, guard),
+            Err(error) => {
+                let cancel = CancellationToken::new();
+                let worker = tokio::spawn(async move { Err(error) });
+                JobHandle { cancel, worker }
+            }
+        }
+    }
+
+    fn submit_claimed(
+        &self,
+        request: JobRequest,
+        options: SubmitOptions,
+        guard: ActiveJobGuard,
+    ) -> JobHandle {
         let cancel = CancellationToken::new();
         let inner = self.inner.clone();
         let token = cancel.clone();
-        let worker = tokio::spawn(async move { inner.run(request, options, token).await });
+        let worker = tokio::spawn(async move {
+            let _active_guard = guard;
+            inner.run(request, options, token).await
+        });
         JobHandle { cancel, worker }
+    }
+
+    pub fn resume_job(
+        &self,
+        job_id: &str,
+        options: SubmitOptions,
+    ) -> Result<JobHandle, SchedulerError> {
+        let guard = self.inner.try_claim_job(job_id)?;
+        let stored = self
+            .inner
+            .sqlite
+            .load_resumable_job(job_id)
+            .map_err(|_| SchedulerError::NotResumable)?;
+        let stages = stored
+            .stages
+            .into_iter()
+            .map(|stage| {
+                let batch_constraint = if stage.backoff == "FourNPlusOne" {
+                    BatchConstraint::FourNPlusOne
+                } else {
+                    BatchConstraint::Any
+                };
+                let backoff = OomBackoffPolicy {
+                    batch_constraint,
+                    min_tile_size: stage.min_tile_size.unwrap_or(1).max(1),
+                };
+                VideoStage {
+                    stage: stage.stage,
+                    stage_id: stage.stage_id,
+                    engine_id: stage.engine_id,
+                    command: EngineCommand {
+                        program: stage.program,
+                        args: stage.args,
+                    },
+                    artifact_name: stage.artifact_name,
+                    params: stage.params,
+                    backoff,
+                    required_vram_mb: stage.required_vram_mb,
+                    validation: stage.validation,
+                }
+            })
+            .collect();
+        let request = JobRequest {
+            job: stored.job,
+            stages,
+            translation: None,
+            priority: 0,
+        };
+        Ok(self.submit_claimed(request, options, guard))
     }
 
     pub async fn run_preview_sample(
@@ -485,6 +590,7 @@ impl SchedulerInner {
             stage.params.remove("backoff");
             stage.backoff = stage
                 .backoff
+                .with_engine_floor(&stage.engine_id)
                 .with_effective_constraint(defaults)
                 .with_effective_constraint(&stage.params);
         }
@@ -521,12 +627,40 @@ impl SchedulerInner {
         } else {
             let proposed = self.work_root.join(Uuid::new_v4().to_string());
             fs::create_dir(&proposed)?;
-            let plan = serde_json::to_string(&request.stages.iter().map(|stage| serde_json::json!({"stage":stage.stage,"stage_id":stage.stage_id,"engine_id":stage.engine_id,"program":stage.command.program,"args":stage.command.args,"artifact_name":stage.artifact_name,"params":stage.params,"validation":stage.validation,"backoff":format!("{:?}",stage.backoff.batch_constraint),"required_vram_mb":stage.required_vram_mb})).collect::<Vec<_>>()).map_err(|_| SchedulerError::InvalidJob)?;
+            let stored_plan: Vec<StoredStagePlan> = request
+                .stages
+                .iter()
+                .map(|stage| StoredStagePlan {
+                    stage: stage.stage,
+                    stage_id: stage.stage_id.clone(),
+                    engine_id: stage.engine_id.clone(),
+                    program: stage.command.program.clone(),
+                    args: stage.command.args.clone(),
+                    artifact_name: stage.artifact_name.clone(),
+                    params: stage.params.clone(),
+                    validation: stage.validation.clone(),
+                    backoff: format!("{:?}", stage.backoff.batch_constraint),
+                    min_tile_size: (stage.backoff.min_tile_size > 1)
+                        .then_some(stage.backoff.min_tile_size),
+                    required_vram_mb: stage.required_vram_mb,
+                })
+                .collect();
+            let plan =
+                serde_json::to_string(&stored_plan).map_err(|_| SchedulerError::InvalidJob)?;
             let sqlite = self.sqlite.clone();
             let registered_job = job.clone();
             let proposed_workspace = proposed.clone();
+            let final_codec = options
+                .final_encode
+                .as_ref()
+                .map(|cfg| cfg.codec.codec_name().to_owned());
             let registration = tokio::task::spawn_blocking(move || {
-                sqlite.begin_with_plan(&registered_job, &proposed_workspace, &plan)
+                sqlite.begin_with_plan_and_codec(
+                    &registered_job,
+                    &proposed_workspace,
+                    &plan,
+                    final_codec.as_deref(),
+                )
             })
             .await
             .map_err(|_| SchedulerError::Worker)?;
@@ -767,6 +901,20 @@ impl SchedulerInner {
                             .await
                             .is_ok()
                         {
+                            if let Some(tx) = progress {
+                                let _ = tx.send(JobProgressUpdate {
+                                    job_id: request.job.id.clone(),
+                                    stage_id: stage.stage_id.clone(),
+                                    phase: "checkpoint_reused".into(),
+                                    completed: 1,
+                                    total: 1,
+                                    message: if request.job.private_mode.0 {
+                                        None
+                                    } else {
+                                        Some("skipped stage using saved checkpoint".into())
+                                    },
+                                });
+                            }
                             artifact = Some(previous);
                             continue;
                         }
@@ -876,6 +1024,20 @@ impl SchedulerInner {
                                     for (key, value) in reduced.as_object().unwrap() {
                                         if !value.is_null() {
                                             params.insert(key.clone(), value.clone());
+                                        }
+                                    }
+                                    if let Some(new_tile) = delta.after.tile_size {
+                                        if let Some(overlap) =
+                                            params.get("tile_overlap").and_then(Value::as_u64)
+                                        {
+                                            let max_overlap =
+                                                u64::from((new_tile / 2).saturating_sub(1));
+                                            if overlap > max_overlap {
+                                                params.insert(
+                                                    "tile_overlap".into(),
+                                                    serde_json::json!(max_overlap),
+                                                );
+                                            }
                                         }
                                     }
                                     params.insert(

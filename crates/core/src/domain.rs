@@ -327,6 +327,60 @@ impl HardwareTier {
             _ => Self::Gb24Plus,
         }
     }
+
+    pub fn recommended_params(self, engine_id: &str) -> serde_json::Map<String, serde_json::Value> {
+        recommended_params(engine_id, self)
+    }
+}
+
+pub fn recommended_params(
+    engine_id: &str,
+    tier: HardwareTier,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut params = serde_json::Map::new();
+    match engine_id {
+        "watermark-lama" => {
+            let crop_padding = match tier {
+                HardwareTier::Below8Gb | HardwareTier::Gb8 => 32,
+                HardwareTier::Gb12 | HardwareTier::Gb16 | HardwareTier::Gb24Plus => 64,
+            };
+            params.insert("crop_padding".into(), serde_json::json!(crop_padding));
+        }
+        "mosaic-kukkiri-kiyo-v4" => {
+            params.insert("model".into(), serde_json::json!("kiyo-v4"));
+            params.insert("sensitivity".into(), serde_json::json!("high"));
+        }
+        "upscale-tspan" => {
+            let tile_size = match tier {
+                HardwareTier::Below8Gb | HardwareTier::Gb8 => 256,
+                HardwareTier::Gb12 => 384,
+                HardwareTier::Gb16 => 512,
+                HardwareTier::Gb24Plus => 768,
+            };
+            params.insert("scale".into(), serde_json::json!(2));
+            params.insert("tile_size".into(), serde_json::json!(tile_size));
+            params.insert("tile_overlap".into(), serde_json::json!(32));
+        }
+        "upscale-seedvr2-3b" => {
+            let (tile, overlap, batch, swap) = match tier {
+                HardwareTier::Below8Gb => (256u32, 32u32, 1u32, 16u32),
+                HardwareTier::Gb8 => (256, 32, 1, 12),
+                HardwareTier::Gb12 => (384, 48, 5, 8),
+                HardwareTier::Gb16 => (512, 64, 5, 0),
+                HardwareTier::Gb24Plus => (768, 64, 9, 0),
+            };
+            params.insert("precision".into(), serde_json::json!("fp8"));
+            params.insert("vae_encode_tile_size".into(), serde_json::json!(tile));
+            params.insert("vae_decode_tile_size".into(), serde_json::json!(tile));
+            params.insert("vae_overlap".into(), serde_json::json!(overlap));
+            params.insert("batch_size".into(), serde_json::json!(batch));
+            params.insert("blocks_to_swap".into(), serde_json::json!(swap));
+            params.insert("batch_constraint".into(), serde_json::json!("4n+1"));
+            params.insert("attention".into(), serde_json::json!("sdpa"));
+        }
+        _ => {}
+    }
+    params
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,12 +410,50 @@ pub enum OomDecision {
     Fail,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OomBackoffPolicy {
     pub batch_constraint: BatchConstraint,
+    pub min_tile_size: u32,
+}
+
+impl Default for OomBackoffPolicy {
+    fn default() -> Self {
+        Self {
+            batch_constraint: BatchConstraint::Any,
+            min_tile_size: 1,
+        }
+    }
 }
 
 impl OomBackoffPolicy {
+    pub fn for_engine(engine_id: &str) -> Self {
+        match engine_id {
+            "upscale-tspan" => Self {
+                batch_constraint: BatchConstraint::Any,
+                min_tile_size: 64,
+            },
+            "upscale-seedvr2-3b" | "upscale-seedvr2-7b" => Self {
+                batch_constraint: BatchConstraint::FourNPlusOne,
+                min_tile_size: 128,
+            },
+            _ => Self::default(),
+        }
+    }
+
+    pub fn with_engine_floor(mut self, engine_id: &str) -> Self {
+        let floor = Self::for_engine(engine_id);
+        self.min_tile_size = self.min_tile_size.max(floor.min_tile_size);
+        if floor.batch_constraint == BatchConstraint::FourNPlusOne {
+            self.batch_constraint = BatchConstraint::FourNPlusOne;
+        }
+        self
+    }
+
+    pub fn with_min_tile_size(mut self, min_tile_size: u32) -> Self {
+        self.min_tile_size = min_tile_size.max(1);
+        self
+    }
+
     pub fn effective_params(
         defaults: &serde_json::Map<String, serde_json::Value>,
         specified: &serde_json::Map<String, serde_json::Value>,
@@ -389,9 +481,17 @@ impl OomBackoffPolicy {
         if attempt != 1 {
             return OomDecision::Fail;
         }
-        let halve = |value: u32| if value > 1 { value / 2 } else { value };
+        let min_tile = self.min_tile_size.max(1);
+        let halve_tile = |value: u32| {
+            if value > min_tile {
+                (value / 2).max(min_tile)
+            } else {
+                value
+            }
+        };
+        let halve_batch = |value: u32| if value > 1 { value / 2 } else { value };
         let batch_size = params.batch_size.map(|value| {
-            let reduced = halve(value);
+            let reduced = halve_batch(value);
             match self.batch_constraint {
                 BatchConstraint::Any => reduced,
                 BatchConstraint::FourNPlusOne if reduced > 0 => 1 + ((reduced - 1) / 4) * 4,
@@ -399,9 +499,9 @@ impl OomBackoffPolicy {
             }
         });
         let after = OomParameters {
-            tile_size: params.tile_size.map(halve),
-            vae_encode_tile_size: params.vae_encode_tile_size.map(halve),
-            vae_decode_tile_size: params.vae_decode_tile_size.map(halve),
+            tile_size: params.tile_size.map(halve_tile),
+            vae_encode_tile_size: params.vae_encode_tile_size.map(halve_tile),
+            vae_decode_tile_size: params.vae_decode_tile_size.map(halve_tile),
             batch_size,
         };
         if after == params {
@@ -475,6 +575,7 @@ mod tests {
         };
         let policy = OomBackoffPolicy {
             batch_constraint: BatchConstraint::FourNPlusOne,
+            ..Default::default()
         };
         assert_eq!(
             policy.after_oom(1, params),
@@ -519,5 +620,101 @@ mod tests {
         assert!(MaskRegion::new(u32::MAX, 0, 1, 1).is_err());
         assert!(MaskRegion::new(10, 10, 0, 10).is_err());
         assert!(MaskRegion::new(10, 10, 20, 20).unwrap().fits(30, 30));
+    }
+
+    #[test]
+    fn hardware_tier_recommended_params_cover_v1_engines() {
+        assert_eq!(
+            recommended_params("watermark-lama", HardwareTier::Gb8)["crop_padding"],
+            32
+        );
+        assert_eq!(
+            recommended_params("watermark-lama", HardwareTier::Gb12)["crop_padding"],
+            64
+        );
+        let kukkiri = recommended_params("mosaic-kukkiri-kiyo-v4", HardwareTier::Gb16);
+        assert_eq!(kukkiri["model"], "kiyo-v4");
+        assert_eq!(kukkiri["sensitivity"], "high");
+
+        for (tier, expected_tile) in [
+            (HardwareTier::Below8Gb, 256),
+            (HardwareTier::Gb8, 256),
+            (HardwareTier::Gb12, 384),
+            (HardwareTier::Gb16, 512),
+            (HardwareTier::Gb24Plus, 768),
+        ] {
+            let tspan = tier.recommended_params("upscale-tspan");
+            assert_eq!(tspan["scale"], 2);
+            assert_eq!(tspan["tile_size"], expected_tile);
+            assert_eq!(tspan["tile_overlap"], 32);
+        }
+
+        let seed16 = recommended_params("upscale-seedvr2-3b", HardwareTier::Gb16);
+        assert_eq!(seed16["vae_encode_tile_size"], 512);
+        assert_eq!(seed16["vae_decode_tile_size"], 512);
+        assert_eq!(seed16["vae_overlap"], 64);
+        assert_eq!(seed16["batch_size"], 5);
+        assert_eq!(seed16["blocks_to_swap"], 0);
+
+        let seed8 = recommended_params("upscale-seedvr2-3b", HardwareTier::Gb8);
+        assert_eq!(seed8["vae_encode_tile_size"], 256);
+        assert_eq!(seed8["batch_size"], 1);
+        assert!(seed8["blocks_to_swap"].as_u64().unwrap() > 0);
+
+        let seed24 = recommended_params("upscale-seedvr2-3b", HardwareTier::Gb24Plus);
+        assert_eq!(seed24["vae_encode_tile_size"], 768);
+        assert_eq!(seed24["batch_size"], 9);
+        assert_eq!(seed24["blocks_to_swap"], 0);
+
+        assert!(recommended_params("unknown-engine", HardwareTier::Gb16).is_empty());
+    }
+
+    #[test]
+    fn tspan_oom_backoff_halves_tile_size_with_minimum_floor() {
+        let policy = OomBackoffPolicy::for_engine("upscale-tspan");
+        assert_eq!(policy.min_tile_size, 64);
+        let initial = OomParameters {
+            tile_size: Some(512),
+            vae_encode_tile_size: None,
+            vae_decode_tile_size: None,
+            batch_size: None,
+        };
+        assert_eq!(
+            policy.after_oom(1, initial),
+            OomDecision::Retry(OomBackoffDelta {
+                before: initial,
+                after: OomParameters {
+                    tile_size: Some(256),
+                    vae_encode_tile_size: None,
+                    vae_decode_tile_size: None,
+                    batch_size: None,
+                },
+            })
+        );
+        let near_floor = OomParameters {
+            tile_size: Some(96),
+            vae_encode_tile_size: None,
+            vae_decode_tile_size: None,
+            batch_size: None,
+        };
+        assert_eq!(
+            policy.after_oom(1, near_floor),
+            OomDecision::Retry(OomBackoffDelta {
+                before: near_floor,
+                after: OomParameters {
+                    tile_size: Some(64),
+                    vae_encode_tile_size: None,
+                    vae_decode_tile_size: None,
+                    batch_size: None,
+                },
+            })
+        );
+        let at_floor = OomParameters {
+            tile_size: Some(64),
+            vae_encode_tile_size: None,
+            vae_decode_tile_size: None,
+            batch_size: None,
+        };
+        assert_eq!(policy.after_oom(1, at_floor), OomDecision::Fail);
     }
 }

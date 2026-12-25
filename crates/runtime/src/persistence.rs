@@ -1,14 +1,16 @@
 use crate::{
+    pipeline::canonical_stage_id,
     scheduler::{normalize_job_path, workspace_roots_overlap},
-    supervisor::{is_link, ValidatedArtifact},
+    supervisor::{is_link, ArtifactValidation, ValidatedArtifact},
 };
 use hinomo_core::{
-    domain::{Job, MaskPreset, OutputArtifact, TermDictionary},
+    domain::{Job, MaskPreset, OutputArtifact, Stage, TermDictionary},
     job::JobState,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::{
     collections::HashMap,
+    ffi::OsString,
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
@@ -72,6 +74,28 @@ pub struct StoredCheckpoint {
     pub path: PathBuf,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct StoredStagePlan {
+    pub stage: Stage,
+    pub stage_id: String,
+    pub engine_id: String,
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub artifact_name: PathBuf,
+    pub params: serde_json::Map<String, serde_json::Value>,
+    pub validation: ArtifactValidation,
+    pub backoff: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_tile_size: Option<u32>,
+    pub required_vram_mb: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredResumableJob {
+    pub job: Job,
+    pub stages: Vec<StoredStagePlan>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct StoredJobSummary {
     pub id: String,
@@ -81,6 +105,10 @@ pub struct StoredJobSummary {
     pub outputs: Vec<OutputArtifact>,
     pub untranslated_count: usize,
     pub private_mode: bool,
+    pub stage_order: Vec<Stage>,
+    pub completed_stages: Vec<Stage>,
+    pub resumable: bool,
+    pub final_codec: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -171,7 +199,7 @@ impl SqliteStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let mut db = Connection::open(path)?;
         db.execute_batch("PRAGMA foreign_keys=ON;
-            CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, spec TEXT NOT NULL, plan TEXT NOT NULL DEFAULT '', source_fingerprint TEXT NOT NULL DEFAULT '', workspace TEXT NOT NULL, state TEXT NOT NULL, outputs TEXT NOT NULL DEFAULT '[]', untranslated INTEGER NOT NULL DEFAULT 0, cleanup_pending INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, spec TEXT NOT NULL, plan TEXT NOT NULL DEFAULT '', source_fingerprint TEXT NOT NULL DEFAULT '', workspace TEXT NOT NULL, state TEXT NOT NULL, outputs TEXT NOT NULL DEFAULT '[]', untranslated INTEGER NOT NULL DEFAULT 0, cleanup_pending INTEGER NOT NULL DEFAULT 0, final_codec TEXT NOT NULL DEFAULT '');
             CREATE TABLE IF NOT EXISTS checkpoints (job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, stage_id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(job_id,stage_id));
             CREATE TABLE IF NOT EXISTS mask_presets (name TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS term_dictionaries (name TEXT PRIMARY KEY, value TEXT NOT NULL);")?;
@@ -210,6 +238,17 @@ impl SqliteStore {
             )?;
             tx.commit()?;
         }
+        let has_final_codec: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='final_codec')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_final_codec {
+            db.execute(
+                "ALTER TABLE jobs ADD COLUMN final_codec TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
         Ok(Self { db: Mutex::new(db) })
     }
 
@@ -222,6 +261,16 @@ impl SqliteStore {
         job: &Job,
         new_workspace: &Path,
         plan: &str,
+    ) -> Result<PathBuf, StoreError> {
+        self.begin_with_plan_and_codec(job, new_workspace, plan, None)
+    }
+
+    pub fn begin_with_plan_and_codec(
+        &self,
+        job: &Job,
+        new_workspace: &Path,
+        plan: &str,
+        final_codec: Option<&str>,
     ) -> Result<PathBuf, StoreError> {
         if job.private_mode.0 {
             return Err(StoreError::Invalid);
@@ -275,9 +324,10 @@ impl SqliteStore {
             tx.commit()?;
             return Ok(path);
         }
+        let codec_value = final_codec.unwrap_or("");
         tx.execute(
-            "INSERT INTO jobs(id,spec,workspace,plan,source_fingerprint,state) VALUES(?1,?2,?3,?4,?5,'running')",
-            params![job.id, spec, new_workspace.to_string_lossy(), plan, fingerprint],
+            "INSERT INTO jobs(id,spec,workspace,plan,source_fingerprint,state,final_codec) VALUES(?1,?2,?3,?4,?5,'running',?6)",
+            params![job.id, spec, new_workspace.to_string_lossy(), plan, fingerprint, codec_value],
         )?;
         tx.commit()?;
         Ok(new_workspace.to_path_buf())
@@ -410,24 +460,144 @@ impl SqliteStore {
         )?)
     }
 
+    pub(crate) fn load_resumable_job(
+        &self,
+        job_id: &str,
+    ) -> Result<StoredResumableJob, StoreError> {
+        let db = self.db.lock().map_err(|_| StoreError::Invalid)?;
+        let row: Option<(String, String, String, String, String)> = db
+            .query_row(
+                "SELECT spec,plan,source_fingerprint,workspace,state FROM jobs WHERE id=?1",
+                [job_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((spec, plan, fingerprint, workspace, state)) = row else {
+            return Err(StoreError::Invalid);
+        };
+        if !matches!(state.as_str(), "failed" | "interrupted")
+            || plan.is_empty()
+            || fingerprint.is_empty()
+        {
+            return Err(StoreError::Invalid);
+        }
+        let workspace_path = PathBuf::from(&workspace);
+        match fs::symlink_metadata(&workspace_path) {
+            Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => {}
+            _ => return Err(StoreError::Invalid),
+        }
+        let job: Job = serde_json::from_str(&spec)?;
+        if job.private_mode.0 {
+            return Err(StoreError::Invalid);
+        }
+        let stages: Vec<StoredStagePlan> = serde_json::from_str(&plan)?;
+        if stages.is_empty() {
+            return Err(StoreError::Invalid);
+        }
+        Ok(StoredResumableJob { job, stages })
+    }
+
     pub fn list_jobs(&self) -> Result<Vec<StoredJobSummary>, StoreError> {
         let db = self.db.lock().map_err(|_| StoreError::Invalid)?;
-        let mut query =
-            db.prepare("SELECT id,spec,state,outputs,untranslated FROM jobs ORDER BY rowid DESC")?;
+        let mut query = db.prepare(
+            "SELECT id,spec,plan,source_fingerprint,workspace,state,outputs,untranslated,final_codec FROM jobs ORDER BY rowid DESC",
+        )?;
         let rows = query.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
-                row.get::<_, usize>(4)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, usize>(7)?,
+                row.get::<_, String>(8)?,
             ))
         })?;
         let mut jobs = Vec::new();
         for row in rows {
-            let (id, spec, state, outputs_json, untranslated_count) = row?;
+            let (
+                id,
+                spec,
+                plan,
+                fingerprint,
+                workspace,
+                state,
+                outputs_json,
+                untranslated_count,
+                final_codec,
+            ) = row?;
             let job: Job = serde_json::from_str(&spec)?;
             let outputs: Vec<OutputArtifact> = serde_json::from_str(&outputs_json)?;
+            let stage_order = job.stage_order.stages().to_vec();
+            let parsed_plan = if plan.is_empty() {
+                None
+            } else {
+                serde_json::from_str::<Vec<StoredStagePlan>>(&plan).ok()
+            };
+            let workspace_path = Path::new(&workspace);
+            let workspace_valid = fs::symlink_metadata(workspace_path)
+                .is_ok_and(|metadata| metadata.is_dir() && !is_link(&metadata));
+
+            let completed_stages = if state == "completed" {
+                stage_order.clone()
+            } else if state == "cancelled" || !workspace_valid {
+                Vec::new()
+            } else {
+                let mut cp_query = db.prepare(
+                    "SELECT stage_id,path FROM checkpoints WHERE job_id=?1 ORDER BY rowid",
+                )?;
+                let checkpoints: Vec<StoredCheckpoint> = cp_query
+                    .query_map([&id], |cp_row| {
+                        Ok(StoredCheckpoint {
+                            stage_id: cp_row.get(0)?,
+                            path: PathBuf::from(cp_row.get::<_, String>(1)?),
+                        })
+                    })?
+                    .collect::<Result<_, _>>()?;
+                let mut completed = Vec::new();
+                for &stage in &stage_order {
+                    let expected_stage_id = parsed_plan
+                        .as_ref()
+                        .and_then(|stages| {
+                            stages
+                                .iter()
+                                .find(|entry| entry.stage == stage)
+                                .map(|entry| entry.stage_id.as_str())
+                        })
+                        .unwrap_or_else(|| canonical_stage_id(stage));
+                    let valid = checkpoints
+                        .iter()
+                        .find(|entry| entry.stage_id == expected_stage_id)
+                        .is_some_and(|entry| {
+                            ValidatedArtifact::from_existing(workspace_path, &entry.path).is_ok()
+                        });
+                    if valid {
+                        completed.push(stage);
+                    } else {
+                        break;
+                    }
+                }
+                completed
+            };
+
+            let resumable = matches!(state.as_str(), "failed" | "interrupted")
+                && !job.private_mode.0
+                && !fingerprint.is_empty()
+                && workspace_valid
+                && parsed_plan
+                    .as_ref()
+                    .is_some_and(|stages| !stages.is_empty());
+
             jobs.push(StoredJobSummary {
                 id,
                 source_media: job.source_media.path().to_path_buf(),
@@ -436,6 +606,10 @@ impl SqliteStore {
                 outputs,
                 untranslated_count,
                 private_mode: job.private_mode.0,
+                stage_order,
+                completed_stages,
+                resumable,
+                final_codec: (!final_codec.is_empty()).then_some(final_codec),
             });
         }
         Ok(jobs)

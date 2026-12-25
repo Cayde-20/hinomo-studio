@@ -5,6 +5,59 @@ export type Stage =
   | "speech_recognition"
   | "subtitle_translation";
 
+export type VideoStage =
+  | "watermark_removal"
+  | "mosaic_restoration"
+  | "upscaling";
+
+export type StageOrder = VideoStage[];
+
+export type HardwareTier =
+  | "below8_gb"
+  | "gb8"
+  | "gb12"
+  | "gb16"
+  | "gb24_plus";
+
+export interface HardwareTierInfo {
+  detected: boolean;
+  tier: HardwareTier;
+  tier_key: string;
+  tier_label: string;
+  total_vram_mb: number;
+  available_vram_mb: number;
+  recommended_params: Record<string, Record<string, unknown>>;
+}
+
+export type MosaicSensitivity = "low" | "medium" | "high";
+
+export type TspanScale = 2 | 4;
+
+export type VideoStageInput =
+  | {
+      stage: "watermark_removal";
+      engine_id: "watermark-lama";
+      mask_regions: NormalizedMaskRegion[];
+      crop_padding?: number;
+      dry_run_inpaint: boolean;
+    }
+  | {
+      stage: "mosaic_restoration";
+      engine_id: "mosaic-kukkiri-kiyo-v4";
+      model?: "kiyo-v4";
+      sensitivity?: MosaicSensitivity;
+      dry_run_restore: boolean;
+    }
+  | {
+      stage: "upscaling";
+      engine_id: "upscale-tspan";
+      scale?: TspanScale;
+      tile_size?: number;
+      tile_overlap?: number;
+      model_path: string | null;
+      dry_run_upscale: boolean;
+    };
+
 export type ResourceKind = "gpu" | "io";
 
 export type NvencCodec = "hevc" | "av1" | "h264";
@@ -116,6 +169,8 @@ export interface SubmitJobInput {
   source_path: string;
   output_directory: string;
   clip_range: ClipRangeInput | null;
+  stages: VideoStageInput[];
+  hardware_tier: HardwareTier | null;
   mask_regions: NormalizedMaskRegion[];
   crop_padding: number;
   codec: NvencCodec;
@@ -136,10 +191,15 @@ export interface JobSummary {
   private_mode: boolean;
   codec: NvencCodec | null;
   failure: string | null;
+  stage_order: Stage[];
+  completed_stages: Stage[];
+  resumable: boolean;
+  run_generation: number;
 }
 
 export interface JobProgressEvent {
   job_id: string;
+  stage_id: string;
   state: string;
   phase: string;
   completed: number;
@@ -148,4 +208,8 @@ export interface JobProgressEvent {
   outputs: OutputArtifact[];
   failure: string | null;
   private_mode: boolean;
+  stage_order: Stage[];
+  completed_stages: Stage[];
+  resumable: boolean;
+  run_generation: number;
 }

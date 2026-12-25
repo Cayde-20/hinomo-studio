@@ -1,6 +1,6 @@
 use crate::catalog::EngineCatalog;
 use async_trait::async_trait;
-use hinomo_core::domain::OomBackoffDelta;
+use hinomo_core::domain::{HardwareTier, OomBackoffDelta};
 use hinomo_core::ipc::{
     stage_completion_gate, AttemptEventFilter, CommandBody, EngineErrorCode, EventBody, IpcCommand,
     IpcEvent, IpcHeader, ProtocolVersion, RunSpec,
@@ -37,6 +37,34 @@ pub enum RecoveryError {
 #[async_trait]
 pub trait GpuMonitor: Send + Sync {
     async fn available_vram_mb(&self) -> Result<u64, RecoveryError>;
+    async fn total_vram_mb(&self) -> Result<u64, RecoveryError> {
+        self.available_vram_mb().await
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct DetectedHardwareTier {
+    pub tier: HardwareTier,
+    pub total_vram_mb: u64,
+    pub available_vram_mb: u64,
+}
+
+pub async fn detect_hardware_tier(
+    monitor: &dyn GpuMonitor,
+) -> Result<DetectedHardwareTier, RecoveryError> {
+    let total_vram_mb = monitor.total_vram_mb().await?;
+    let available_vram_mb = monitor.available_vram_mb().await.unwrap_or(total_vram_mb);
+    Ok(DetectedHardwareTier {
+        tier: HardwareTier::from_vram_mb(total_vram_mb),
+        total_vram_mb,
+        available_vram_mb,
+    })
+}
+
+pub async fn detect_hardware_tier_or_default(monitor: &dyn GpuMonitor) -> HardwareTier {
+    detect_hardware_tier(monitor)
+        .await
+        .map_or(HardwareTier::Below8Gb, |detected| detected.tier)
 }
 
 pub struct NvidiaSmi {
@@ -53,12 +81,14 @@ impl Default for NvidiaSmi {
     }
 }
 
-#[async_trait]
-impl GpuMonitor for NvidiaSmi {
-    async fn available_vram_mb(&self) -> Result<u64, RecoveryError> {
+impl NvidiaSmi {
+    async fn query_metric_mb(&self, field: &str) -> Result<u64, RecoveryError> {
         let output = Command::new(&self.executable)
             .arg(format!("--id={}", self.gpu_index))
-            .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
+            .args([
+                format!("--query-gpu={field}"),
+                "--format=csv,noheader,nounits".to_string(),
+            ])
             .kill_on_drop(true)
             .output()
             .await
@@ -70,6 +100,17 @@ impl GpuMonitor for NvidiaSmi {
             .trim()
             .parse()
             .map_err(|_| RecoveryError::QueryFailed)
+    }
+}
+
+#[async_trait]
+impl GpuMonitor for NvidiaSmi {
+    async fn available_vram_mb(&self) -> Result<u64, RecoveryError> {
+        self.query_metric_mb("memory.free").await
+    }
+
+    async fn total_vram_mb(&self) -> Result<u64, RecoveryError> {
+        self.query_metric_mb("memory.total").await
     }
 }
 
@@ -100,7 +141,7 @@ pub struct EngineCommand {
     pub args: Vec<OsString>,
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ArtifactValidation {
     #[default]
     NonEmptyFile,

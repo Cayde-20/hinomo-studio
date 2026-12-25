@@ -206,6 +206,31 @@ mod tests {
             Some(17)
         );
         assert_eq!(ltx.default_params["staged_passes"].as_integer(), Some(3));
+
+        let kukkiri = catalog.get("mosaic-kukkiri-kiyo-v4").unwrap();
+        assert_eq!(
+            kukkiri.entrypoint.as_deref(),
+            Some("engines/mosaic-kukkiri-kiyo-v4/entrypoint.py")
+        );
+        assert_eq!(kukkiri.default_params["model"].as_str(), Some("kiyo-v4"));
+        assert_eq!(kukkiri.default_params["sensitivity"].as_str(), Some("high"));
+        assert_eq!(
+            kukkiri.default_params["dry_run_restore"].as_bool(),
+            Some(false)
+        );
+
+        let tspan = catalog.get("upscale-tspan").unwrap();
+        assert_eq!(
+            tspan.entrypoint.as_deref(),
+            Some("engines/upscale-tspan/entrypoint.py")
+        );
+        assert_eq!(tspan.default_params["scale"].as_integer(), Some(2));
+        assert_eq!(tspan.default_params["tile_size"].as_integer(), Some(512));
+        assert_eq!(tspan.default_params["tile_overlap"].as_integer(), Some(32));
+        assert_eq!(
+            tspan.default_params["dry_run_upscale"].as_bool(),
+            Some(false)
+        );
     }
 
     #[test]

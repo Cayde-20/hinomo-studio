@@ -46,7 +46,8 @@ byob = false
 resource_kind = "gpu"
 min_vram_mb = 6000
 pytorch_index = "https://download.pytorch.org/whl/cu130"
-default_params = { model = "kiyo-v4", sensitivity = "high" }
+entrypoint = "engines/mosaic-kukkiri-kiyo-v4/entrypoint.py"
+default_params = { model = "kiyo-v4", sensitivity = "high", dry_run_restore = false }
 
 [[engines]]
 id = "mosaic-kukkiri-kiyo-ltx-v12"
@@ -82,7 +83,8 @@ byob = false
 resource_kind = "gpu"
 min_vram_mb = 4096
 pytorch_index = "https://download.pytorch.org/whl/cu128"
-default_params = { }
+entrypoint = "engines/upscale-tspan/entrypoint.py"
+default_params = { scale = 2, tile_size = 512, tile_overlap = 32, dry_run_upscale = false }
 
 [[engines]]
 id = "upscale-flashvsr-plus"

@@ -1,4 +1,5 @@
 use crate::{
+    catalog::EngineCatalog,
     privacy::PrivateWorkspaces,
     scheduler::{JobRequest, VideoStage},
     supervisor::{
@@ -8,14 +9,15 @@ use crate::{
 };
 use hinomo_core::{
     domain::{
-        ClipRange, Job, OomBackoffPolicy, PreviewSample, PrivateMode, SourceMedia, Stage,
-        StageOrder,
+        recommended_params, ClipRange, HardwareTier, Job, OomBackoffPolicy, PreviewSample,
+        PrivateMode, SourceMedia, Stage, StageOrder,
     },
     ipc::RunSpec,
 };
 use hinomo_media::{ArtifactExpectation, MediaError, MediaTools};
 use serde_json::{json, Map, Value};
 use std::{
+    collections::HashMap,
     num::NonZeroU32,
     path::{Path, PathBuf},
 };
@@ -24,11 +26,17 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub const WATERMARK_LAMA_ENGINE_ID: &str = "watermark-lama";
+pub const MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID: &str = "mosaic-kukkiri-kiyo-v4";
+pub const UPSCALE_TSPAN_ENGINE_ID: &str = "upscale-tspan";
 
 #[derive(Debug, Error)]
 pub enum PipelineError {
     #[error("mask_regions must contain at least one valid normalized [x, y, w, h] region within 0..=1 bounds")]
     InvalidMaskRegions,
+    #[error("invalid Engine parameters: {0}")]
+    InvalidParams(&'static str),
+    #[error("invalid Stage pipeline plan: {0}")]
+    InvalidStagePlan(&'static str),
     #[error("GPU ownership could not be safely released")]
     GpuUnavailable,
     #[error("invalid domain input: {0}")]
@@ -55,6 +63,18 @@ pub struct WatermarkLamaParams {
 }
 
 impl WatermarkLamaParams {
+    pub fn for_tier(mask_regions: Vec<[f64; 4]>, tier: HardwareTier) -> Self {
+        let crop_padding = recommended_params(WATERMARK_LAMA_ENGINE_ID, tier)
+            .get("crop_padding")
+            .and_then(Value::as_u64)
+            .unwrap_or(64) as u32;
+        Self {
+            mask_regions,
+            crop_padding,
+            dry_run_inpaint: false,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), PipelineError> {
         if self.mask_regions.is_empty() {
             return Err(PipelineError::InvalidMaskRegions);
@@ -82,6 +102,344 @@ impl WatermarkLamaParams {
         params.insert("dry_run_inpaint".into(), json!(self.dry_run_inpaint));
         Ok(params)
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct MosaicKukkiriParams {
+    pub model: String,
+    pub sensitivity: String,
+    pub dry_run_restore: bool,
+}
+
+impl Default for MosaicKukkiriParams {
+    fn default() -> Self {
+        Self {
+            model: "kiyo-v4".into(),
+            sensitivity: "high".into(),
+            dry_run_restore: false,
+        }
+    }
+}
+
+impl MosaicKukkiriParams {
+    pub fn for_tier(tier: HardwareTier) -> Self {
+        let defaults = recommended_params(MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, tier);
+        Self {
+            model: defaults
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("kiyo-v4")
+                .to_owned(),
+            sensitivity: defaults
+                .get("sensitivity")
+                .and_then(Value::as_str)
+                .unwrap_or("high")
+                .to_owned(),
+            dry_run_restore: false,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), PipelineError> {
+        if self.model != "kiyo-v4" {
+            return Err(PipelineError::InvalidParams(
+                "mosaic model must be 'kiyo-v4'",
+            ));
+        }
+        if !matches!(self.sensitivity.as_str(), "low" | "medium" | "high") {
+            return Err(PipelineError::InvalidParams(
+                "mosaic sensitivity must be low, medium or high",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn to_ipc_params(&self) -> Result<Map<String, Value>, PipelineError> {
+        self.validate()?;
+        let mut params = Map::new();
+        params.insert("model".into(), json!(self.model));
+        params.insert("sensitivity".into(), json!(self.sensitivity));
+        params.insert("dry_run_restore".into(), json!(self.dry_run_restore));
+        Ok(params)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UpscaleTspanParams {
+    pub scale: u32,
+    pub tile_size: u32,
+    pub tile_overlap: u32,
+    pub model_path: Option<PathBuf>,
+    pub dry_run_upscale: bool,
+}
+
+impl Default for UpscaleTspanParams {
+    fn default() -> Self {
+        Self {
+            scale: 2,
+            tile_size: 512,
+            tile_overlap: 32,
+            model_path: None,
+            dry_run_upscale: false,
+        }
+    }
+}
+
+impl UpscaleTspanParams {
+    pub fn for_tier(tier: HardwareTier) -> Self {
+        let defaults = recommended_params(UPSCALE_TSPAN_ENGINE_ID, tier);
+        Self {
+            scale: defaults.get("scale").and_then(Value::as_u64).unwrap_or(2) as u32,
+            tile_size: defaults
+                .get("tile_size")
+                .and_then(Value::as_u64)
+                .unwrap_or(512) as u32,
+            tile_overlap: defaults
+                .get("tile_overlap")
+                .and_then(Value::as_u64)
+                .unwrap_or(32) as u32,
+            model_path: None,
+            dry_run_upscale: false,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), PipelineError> {
+        if !matches!(self.scale, 2 | 4) {
+            return Err(PipelineError::InvalidParams("TSPAN scale must be 2 or 4"));
+        }
+        if !(64..=2048).contains(&self.tile_size) {
+            return Err(PipelineError::InvalidParams(
+                "TSPAN tile_size must be between 64 and 2048",
+            ));
+        }
+        if self.tile_overlap.saturating_mul(2) >= self.tile_size {
+            return Err(PipelineError::InvalidParams(
+                "TSPAN tile_overlap must be less than tile_size / 2",
+            ));
+        }
+        if let Some(path) = &self.model_path {
+            if path.as_os_str().is_empty() {
+                return Err(PipelineError::InvalidParams(
+                    "TSPAN model_path cannot be empty",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn to_ipc_params(&self) -> Result<Map<String, Value>, PipelineError> {
+        self.validate()?;
+        let mut params = Map::new();
+        params.insert("scale".into(), json!(self.scale));
+        params.insert("tile_size".into(), json!(self.tile_size));
+        params.insert("tile_overlap".into(), json!(self.tile_overlap));
+        if let Some(path) = &self.model_path {
+            params.insert("model_path".into(), json!(path.to_string_lossy()));
+        }
+        params.insert("dry_run_upscale".into(), json!(self.dry_run_upscale));
+        Ok(params)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoStageSpec {
+    pub stage: Stage,
+    pub engine_id: String,
+    pub engine_command: EngineCommand,
+    pub params: Map<String, Value>,
+    pub stage_id: Option<String>,
+    pub artifact_name: Option<PathBuf>,
+    pub required_vram_mb: u64,
+    pub validation: Option<ArtifactValidation>,
+}
+
+impl VideoStageSpec {
+    pub fn watermark_lama(
+        engine_command: EngineCommand,
+        params: WatermarkLamaParams,
+    ) -> Result<Self, PipelineError> {
+        Ok(Self {
+            stage: Stage::WatermarkRemoval,
+            engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
+            engine_command,
+            params: params.to_ipc_params()?,
+            stage_id: None,
+            artifact_name: Some(PathBuf::from("watermark-lama.mkv")),
+            required_vram_mb: 0,
+            validation: None,
+        })
+    }
+
+    pub fn mosaic_kukkiri_kiyo_v4(
+        engine_command: EngineCommand,
+        params: MosaicKukkiriParams,
+    ) -> Result<Self, PipelineError> {
+        Ok(Self {
+            stage: Stage::MosaicRestoration,
+            engine_id: MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
+            engine_command,
+            params: params.to_ipc_params()?,
+            stage_id: None,
+            artifact_name: Some(PathBuf::from("mosaic-kukkiri-kiyo-v4.mkv")),
+            required_vram_mb: 0,
+            validation: None,
+        })
+    }
+
+    pub fn upscale_tspan(
+        engine_command: EngineCommand,
+        params: UpscaleTspanParams,
+    ) -> Result<Self, PipelineError> {
+        Ok(Self {
+            stage: Stage::Upscaling,
+            engine_id: UPSCALE_TSPAN_ENGINE_ID.into(),
+            engine_command,
+            params: params.to_ipc_params()?,
+            stage_id: None,
+            artifact_name: Some(PathBuf::from("upscale-tspan.mkv")),
+            required_vram_mb: 0,
+            validation: None,
+        })
+    }
+
+    pub fn custom(
+        stage: Stage,
+        engine_id: impl Into<String>,
+        engine_command: EngineCommand,
+        params: Map<String, Value>,
+    ) -> Self {
+        Self {
+            stage,
+            engine_id: engine_id.into(),
+            engine_command,
+            params,
+            stage_id: None,
+            artifact_name: None,
+            required_vram_mb: 0,
+            validation: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoPipelineJobSpec {
+    pub job_id: String,
+    pub source_media: SourceMedia,
+    pub clip_range: Option<ClipRange>,
+    pub stage_order: StageOrder,
+    pub stages: Vec<VideoStageSpec>,
+    pub output_directory: PathBuf,
+    pub private_mode: PrivateMode,
+    pub hardware_tier: Option<HardwareTier>,
+    pub priority: i32,
+}
+
+pub(crate) fn canonical_stage_id(stage: Stage) -> &'static str {
+    match stage {
+        Stage::WatermarkRemoval => "watermark-removal",
+        Stage::MosaicRestoration => "mosaic-restoration",
+        Stage::Upscaling => "upscaling",
+        Stage::SpeechRecognition => "speech-recognition",
+        Stage::SubtitleTranslation => "subtitle-translation",
+    }
+}
+
+pub fn build_video_pipeline_job(spec: VideoPipelineJobSpec) -> Result<JobRequest, PipelineError> {
+    let order = spec.stage_order.stages();
+    if order.is_empty() {
+        return Err(PipelineError::InvalidStagePlan(
+            "Stage Order must contain at least one video Stage",
+        ));
+    }
+    if spec.stages.len() != order.len() {
+        return Err(PipelineError::InvalidStagePlan(
+            "stage specs must match Stage Order one-to-one",
+        ));
+    }
+
+    let catalog = EngineCatalog::builtin()
+        .map_err(|_| PipelineError::InvalidStagePlan("built-in Engine catalog unavailable"))?;
+    let mut by_stage: HashMap<Stage, VideoStageSpec> = HashMap::with_capacity(spec.stages.len());
+    for stage_spec in spec.stages {
+        if !stage_spec.stage.is_video() {
+            return Err(PipelineError::InvalidStagePlan(
+                "video pipeline only accepts video Stages",
+            ));
+        }
+        if stage_spec.engine_id.trim().is_empty() {
+            return Err(PipelineError::InvalidStagePlan(
+                "each Stage requires a non-empty Engine ID",
+            ));
+        }
+        if let Some(entry) = catalog.get(&stage_spec.engine_id) {
+            if entry.stage != stage_spec.stage {
+                return Err(PipelineError::InvalidStagePlan(
+                    "Engine does not match its Stage",
+                ));
+            }
+        }
+        if by_stage.insert(stage_spec.stage, stage_spec).is_some() {
+            return Err(PipelineError::InvalidStagePlan(
+                "duplicate Stage spec in pipeline",
+            ));
+        }
+    }
+
+    let mut ordered_stages = Vec::with_capacity(order.len());
+    for &stage in order {
+        let stage_spec = by_stage
+            .remove(&stage)
+            .ok_or(PipelineError::InvalidStagePlan(
+                "missing Stage spec for Stage Order entry",
+            ))?;
+        let mut merged_params = match spec.hardware_tier {
+            Some(tier) => recommended_params(&stage_spec.engine_id, tier),
+            None => Map::new(),
+        };
+        merged_params.extend(stage_spec.params);
+
+        let stage_id = stage_spec
+            .stage_id
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| canonical_stage_id(stage).to_owned());
+        let artifact_name = stage_spec
+            .artifact_name
+            .unwrap_or_else(|| PathBuf::from(format!("{}.mkv", stage_spec.engine_id)));
+        let validation = stage_spec.validation.unwrap_or_else(|| {
+            ArtifactValidation::Media(ArtifactExpectation {
+                video_codec: Some("ffv1".into()),
+                ..Default::default()
+            })
+        });
+        let backoff = OomBackoffPolicy::for_engine(&stage_spec.engine_id);
+
+        ordered_stages.push(VideoStage {
+            stage,
+            stage_id,
+            engine_id: stage_spec.engine_id,
+            command: stage_spec.engine_command,
+            artifact_name,
+            params: merged_params,
+            backoff,
+            required_vram_mb: stage_spec.required_vram_mb,
+            validation,
+        });
+    }
+
+    let job = Job {
+        id: spec.job_id,
+        source_media: spec.source_media,
+        clip_range: spec.clip_range,
+        stage_order: spec.stage_order,
+        output_directory: spec.output_directory,
+        private_mode: spec.private_mode,
+    };
+
+    Ok(JobRequest {
+        job,
+        stages: ordered_stages,
+        translation: None,
+        priority: spec.priority,
+    })
 }
 
 #[derive(Debug, Clone)]

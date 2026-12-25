@@ -1,7 +1,10 @@
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use hinomo_core::{
-    domain::{ClipRange, OutputArtifact, PreviewSample, PrivateMode, SourceMedia, Stage},
+    domain::{
+        recommended_params, ClipRange, HardwareTier, OutputArtifact, PreviewSample, PrivateMode,
+        SourceMedia, Stage, StageOrder,
+    },
     job::JobState,
 };
 use hinomo_media::{MediaInfo, MediaTools, NvencCodec};
@@ -13,11 +16,17 @@ use hinomo_runtime::{
     },
     persistence::SqliteStore,
     pipeline::{
-        build_watermark_lama_job, PreviewSampleRequest, WatermarkLamaJobSpec, WatermarkLamaParams,
-        WATERMARK_LAMA_ENGINE_ID,
+        build_video_pipeline_job, MosaicKukkiriParams, PreviewSampleRequest, UpscaleTspanParams,
+        VideoPipelineJobSpec, VideoStageSpec, WatermarkLamaParams,
+        MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, UPSCALE_TSPAN_ENGINE_ID, WATERMARK_LAMA_ENGINE_ID,
     },
-    scheduler::{FinalEncodeConfig, JobProgressUpdate, NoCompletionHook, Scheduler, SubmitOptions},
-    supervisor::{EngineCommand, GpuMonitor, NvidiaSmi, Supervisor, SupervisorConfig},
+    scheduler::{
+        FinalEncodeConfig, JobHandle, JobProgressUpdate, NoCompletionHook, Scheduler, SubmitOptions,
+    },
+    supervisor::{
+        detect_hardware_tier as runtime_detect_hardware_tier, EngineCommand, GpuMonitor, NvidiaSmi,
+        Supervisor, SupervisorConfig,
+    },
     translate::{
         TranslateError, TranslationRequest, TranslationResponse, TranslationService,
         TranslationTransport,
@@ -25,10 +34,14 @@ use hinomo_runtime::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    cmp::Reverse,
+    collections::{BTreeMap, HashMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::sync::mpsc;
@@ -124,11 +137,65 @@ pub struct PreviewSampleResponse {
     pub frames: Vec<PreviewFramePairDto>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct HardwareTierResponse {
+    pub detected: bool,
+    pub tier: HardwareTier,
+    pub tier_key: String,
+    pub tier_label: String,
+    pub total_vram_mb: u64,
+    pub available_vram_mb: u64,
+    pub recommended_params: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum VideoStageInput {
+    WatermarkRemoval {
+        #[serde(default = "default_lama_engine_id")]
+        engine_id: String,
+        mask_regions: Vec<[f64; 4]>,
+        #[serde(default)]
+        crop_padding: Option<u32>,
+        #[serde(default)]
+        dry_run_inpaint: bool,
+    },
+    MosaicRestoration {
+        #[serde(default = "default_kukkiri_engine_id")]
+        engine_id: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        sensitivity: Option<String>,
+        #[serde(default)]
+        dry_run_restore: bool,
+    },
+    Upscaling {
+        #[serde(default = "default_tspan_engine_id")]
+        engine_id: String,
+        #[serde(default)]
+        scale: Option<u32>,
+        #[serde(default)]
+        tile_size: Option<u32>,
+        #[serde(default)]
+        tile_overlap: Option<u32>,
+        #[serde(default)]
+        model_path: Option<PathBuf>,
+        #[serde(default)]
+        dry_run_upscale: bool,
+    },
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SubmitJobInput {
     pub source_path: PathBuf,
     pub output_directory: PathBuf,
     pub clip_range: Option<ClipRangeInput>,
+    #[serde(default)]
+    pub stages: Vec<VideoStageInput>,
+    #[serde(default)]
+    pub hardware_tier: Option<HardwareTier>,
+    #[serde(default)]
     pub mask_regions: Vec<[f64; 4]>,
     #[serde(default = "default_crop_padding")]
     pub crop_padding: u32,
@@ -154,11 +221,16 @@ pub struct JobSummary {
     pub private_mode: bool,
     pub codec: Option<NvencCodec>,
     pub failure: Option<String>,
+    pub stage_order: Vec<Stage>,
+    pub completed_stages: Vec<Stage>,
+    pub resumable: bool,
+    pub run_generation: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct JobProgressEvent {
     pub job_id: String,
+    pub stage_id: String,
     pub state: String,
     pub phase: String,
     pub completed: u64,
@@ -167,10 +239,70 @@ pub struct JobProgressEvent {
     pub outputs: Vec<OutputArtifact>,
     pub failure: Option<String>,
     pub private_mode: bool,
+    pub stage_order: Vec<Stage>,
+    pub completed_stages: Vec<Stage>,
+    pub resumable: bool,
+    pub run_generation: u64,
+}
+
+fn default_lama_engine_id() -> String {
+    WATERMARK_LAMA_ENGINE_ID.to_owned()
+}
+
+fn default_kukkiri_engine_id() -> String {
+    MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.to_owned()
+}
+
+fn default_tspan_engine_id() -> String {
+    UPSCALE_TSPAN_ENGINE_ID.to_owned()
 }
 
 fn default_crop_padding() -> u32 {
     64
+}
+
+fn parse_nvenc_codec(name: Option<&str>) -> Option<NvencCodec> {
+    match name? {
+        "hevc" => Some(NvencCodec::Hevc),
+        "av1" => Some(NvencCodec::Av1),
+        "h264" => Some(NvencCodec::H264),
+        _ => None,
+    }
+}
+
+fn hardware_tier_key(tier: HardwareTier) -> &'static str {
+    match tier {
+        HardwareTier::Below8Gb => "tier_below_8gb",
+        HardwareTier::Gb8 => "tier_8gb",
+        HardwareTier::Gb12 => "tier_12gb",
+        HardwareTier::Gb16 => "tier_16gb",
+        HardwareTier::Gb24Plus => "tier_24gb_plus",
+    }
+}
+
+fn hardware_tier_label(tier: HardwareTier) -> &'static str {
+    match tier {
+        HardwareTier::Below8Gb => "<8 GB",
+        HardwareTier::Gb8 => "8 GB",
+        HardwareTier::Gb12 => "12 GB",
+        HardwareTier::Gb16 => "16 GB",
+        HardwareTier::Gb24Plus => "24 GB+",
+    }
+}
+
+fn preset_map_for_tier(
+    tier: HardwareTier,
+) -> BTreeMap<String, serde_json::Map<String, serde_json::Value>> {
+    let mut map = BTreeMap::new();
+    for engine_id in [
+        WATERMARK_LAMA_ENGINE_ID,
+        MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID,
+        UPSCALE_TSPAN_ENGINE_ID,
+        "upscale-seedvr2-3b",
+    ] {
+        map.insert(engine_id.to_owned(), recommended_params(engine_id, tier));
+    }
+    map
 }
 
 fn default_frame_samples() -> usize {
@@ -245,9 +377,11 @@ pub fn resolve_engines_dir() -> PathBuf {
     PathBuf::from("engines")
 }
 
+#[derive(Clone)]
 struct ActiveJob {
     summary: JobSummary,
     cancel: Option<CancellationToken>,
+    submit_order: u64,
 }
 
 pub struct AppRuntime {
@@ -256,9 +390,11 @@ pub struct AppRuntime {
     installer: Arc<EngineInstaller>,
     sqlite: Arc<SqliteStore>,
     scheduler: Scheduler,
+    gpu_monitor: Arc<dyn GpuMonitor>,
     media_tools: MediaTools,
     jobs: Arc<Mutex<HashMap<String, ActiveJob>>>,
-    engine_command_override: Option<EngineCommand>,
+    next_job_order: AtomicU64,
+    engine_command_overrides: HashMap<String, EngineCommand>,
 }
 
 impl AppRuntime {
@@ -300,7 +436,7 @@ impl AppRuntime {
         );
         let work_root = data_dir.join("work");
         let private_root = data_dir.join("private");
-        let supervisor = Supervisor::new(gpu_monitor, SupervisorConfig::default());
+        let supervisor = Supervisor::new(gpu_monitor.clone(), SupervisorConfig::default());
         let translation = TranslationService::new(
             Arc::new(DisabledTranslationTransport),
             Duration::from_secs(30),
@@ -315,25 +451,70 @@ impl AppRuntime {
         )
         .map_err(|error| error.to_string())?;
 
+        let mut engine_command_overrides = HashMap::new();
+        if let Some(command) = engine_command_override {
+            engine_command_overrides.insert(WATERMARK_LAMA_ENGINE_ID.to_owned(), command);
+        }
+
         Ok(Self {
             engines_dir,
             catalog,
             installer,
             sqlite,
             scheduler,
+            gpu_monitor,
             media_tools,
             jobs: Arc::new(Mutex::new(HashMap::new())),
-            engine_command_override,
+            next_job_order: AtomicU64::new(1),
+            engine_command_overrides,
         })
     }
 
-    fn resolve_lama_command(&self) -> Result<EngineCommand, String> {
-        if let Some(command) = &self.engine_command_override {
+    pub fn with_engine_command_overrides(
+        mut self,
+        overrides: HashMap<String, EngineCommand>,
+    ) -> Self {
+        self.engine_command_overrides.extend(overrides);
+        self
+    }
+
+    fn resolve_engine_command(&self, engine_id: &str) -> Result<EngineCommand, String> {
+        if let Some(command) = self.engine_command_overrides.get(engine_id) {
             return Ok(command.clone());
         }
         self.installer
-            .resolve_engine_command(WATERMARK_LAMA_ENGINE_ID)
+            .resolve_engine_command(engine_id)
             .map_err(|error| error.to_string())
+    }
+
+    fn resolve_lama_command(&self) -> Result<EngineCommand, String> {
+        self.resolve_engine_command(WATERMARK_LAMA_ENGINE_ID)
+    }
+
+    pub async fn detect_hardware_tier(&self) -> HardwareTierResponse {
+        match runtime_detect_hardware_tier(self.gpu_monitor.as_ref()).await {
+            Ok(detected) => HardwareTierResponse {
+                detected: true,
+                tier: detected.tier,
+                tier_key: hardware_tier_key(detected.tier).to_owned(),
+                tier_label: hardware_tier_label(detected.tier).to_owned(),
+                total_vram_mb: detected.total_vram_mb,
+                available_vram_mb: detected.available_vram_mb,
+                recommended_params: preset_map_for_tier(detected.tier),
+            },
+            Err(_) => {
+                let fallback = HardwareTier::Below8Gb;
+                HardwareTierResponse {
+                    detected: false,
+                    tier: fallback,
+                    tier_key: hardware_tier_key(fallback).to_owned(),
+                    tier_label: hardware_tier_label(fallback).to_owned(),
+                    total_vram_mb: 0,
+                    available_vram_mb: 0,
+                    recommended_params: preset_map_for_tier(fallback),
+                }
+            }
+        }
     }
 
     pub async fn probe_media(&self, path: PathBuf) -> Result<ProbeMediaResponse, String> {
@@ -484,6 +665,371 @@ impl AppRuntime {
         })
     }
 
+    fn build_stage_specs(
+        &self,
+        input: &SubmitJobInput,
+    ) -> Result<(StageOrder, Vec<VideoStageSpec>), String> {
+        let stage_inputs = if input.stages.is_empty() {
+            vec![VideoStageInput::WatermarkRemoval {
+                engine_id: WATERMARK_LAMA_ENGINE_ID.to_owned(),
+                mask_regions: input.mask_regions.clone(),
+                crop_padding: Some(input.crop_padding),
+                dry_run_inpaint: input.dry_run_inpaint,
+            }]
+        } else {
+            input.stages.clone()
+        };
+
+        let mut order = Vec::with_capacity(stage_inputs.len());
+        let mut specs = Vec::with_capacity(stage_inputs.len());
+        for stage_input in stage_inputs {
+            match stage_input {
+                VideoStageInput::WatermarkRemoval {
+                    engine_id,
+                    mask_regions,
+                    crop_padding,
+                    dry_run_inpaint,
+                } => {
+                    if engine_id != WATERMARK_LAMA_ENGINE_ID {
+                        return Err(format!("unsupported watermark Engine: {engine_id}"));
+                    }
+                    let command = self.resolve_engine_command(&engine_id)?;
+                    let effective_padding = crop_padding.unwrap_or_else(|| {
+                        input
+                            .hardware_tier
+                            .and_then(|tier| {
+                                recommended_params(WATERMARK_LAMA_ENGINE_ID, tier)
+                                    .get("crop_padding")
+                                    .and_then(serde_json::Value::as_u64)
+                            })
+                            .unwrap_or(64) as u32
+                    });
+                    WatermarkLamaParams {
+                        mask_regions: mask_regions.clone(),
+                        crop_padding: effective_padding,
+                        dry_run_inpaint,
+                    }
+                    .validate()
+                    .map_err(|error| error.to_string())?;
+                    let mut params = serde_json::Map::new();
+                    params.insert("mask_regions".into(), serde_json::json!(mask_regions));
+                    if let Some(padding) = crop_padding {
+                        params.insert("crop_padding".into(), serde_json::json!(padding));
+                    }
+                    params.insert("dry_run_inpaint".into(), serde_json::json!(dry_run_inpaint));
+                    let mut spec =
+                        VideoStageSpec::custom(Stage::WatermarkRemoval, engine_id, command, params);
+                    spec.artifact_name = Some(PathBuf::from("watermark-lama.mkv"));
+                    order.push(Stage::WatermarkRemoval);
+                    specs.push(spec);
+                }
+                VideoStageInput::MosaicRestoration {
+                    engine_id,
+                    model,
+                    sensitivity,
+                    dry_run_restore,
+                } => {
+                    if engine_id != MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID {
+                        return Err(format!("unsupported mosaic Engine: {engine_id}"));
+                    }
+                    let command = self.resolve_engine_command(&engine_id)?;
+                    let defaults = input
+                        .hardware_tier
+                        .map(|tier| recommended_params(MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, tier))
+                        .unwrap_or_default();
+                    let effective_model = model.clone().unwrap_or_else(|| {
+                        defaults
+                            .get("model")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("kiyo-v4")
+                            .to_owned()
+                    });
+                    let effective_sensitivity = sensitivity.clone().unwrap_or_else(|| {
+                        defaults
+                            .get("sensitivity")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("high")
+                            .to_owned()
+                    });
+                    MosaicKukkiriParams {
+                        model: effective_model,
+                        sensitivity: effective_sensitivity,
+                        dry_run_restore,
+                    }
+                    .validate()
+                    .map_err(|error| error.to_string())?;
+                    let mut params = serde_json::Map::new();
+                    if let Some(model) = model {
+                        params.insert("model".into(), serde_json::json!(model));
+                    }
+                    if let Some(sensitivity) = sensitivity {
+                        params.insert("sensitivity".into(), serde_json::json!(sensitivity));
+                    }
+                    params.insert("dry_run_restore".into(), serde_json::json!(dry_run_restore));
+                    let mut spec = VideoStageSpec::custom(
+                        Stage::MosaicRestoration,
+                        engine_id,
+                        command,
+                        params,
+                    );
+                    spec.artifact_name = Some(PathBuf::from("mosaic-kukkiri-kiyo-v4.mkv"));
+                    order.push(Stage::MosaicRestoration);
+                    specs.push(spec);
+                }
+                VideoStageInput::Upscaling {
+                    engine_id,
+                    scale,
+                    tile_size,
+                    tile_overlap,
+                    model_path,
+                    dry_run_upscale,
+                } => {
+                    if engine_id != UPSCALE_TSPAN_ENGINE_ID {
+                        return Err(format!("unsupported upscaling Engine: {engine_id}"));
+                    }
+                    let command = self.resolve_engine_command(&engine_id)?;
+                    let defaults = input
+                        .hardware_tier
+                        .map(|tier| recommended_params(UPSCALE_TSPAN_ENGINE_ID, tier))
+                        .unwrap_or_default();
+                    let effective_scale = scale.unwrap_or_else(|| {
+                        defaults
+                            .get("scale")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(2) as u32
+                    });
+                    let effective_tile_size = tile_size.unwrap_or_else(|| {
+                        defaults
+                            .get("tile_size")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(512) as u32
+                    });
+                    let effective_tile_overlap = tile_overlap.unwrap_or_else(|| {
+                        defaults
+                            .get("tile_overlap")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(32) as u32
+                    });
+                    UpscaleTspanParams {
+                        scale: effective_scale,
+                        tile_size: effective_tile_size,
+                        tile_overlap: effective_tile_overlap,
+                        model_path: model_path.clone(),
+                        dry_run_upscale,
+                    }
+                    .validate()
+                    .map_err(|error| error.to_string())?;
+                    let mut params = serde_json::Map::new();
+                    if let Some(scale) = scale {
+                        params.insert("scale".into(), serde_json::json!(scale));
+                    }
+                    if let Some(tile_size) = tile_size {
+                        params.insert("tile_size".into(), serde_json::json!(tile_size));
+                    }
+                    if let Some(tile_overlap) = tile_overlap {
+                        params.insert("tile_overlap".into(), serde_json::json!(tile_overlap));
+                    }
+                    if let Some(path) = model_path {
+                        params.insert(
+                            "model_path".into(),
+                            serde_json::json!(path.to_string_lossy()),
+                        );
+                    }
+                    params.insert("dry_run_upscale".into(), serde_json::json!(dry_run_upscale));
+                    let mut spec =
+                        VideoStageSpec::custom(Stage::Upscaling, engine_id, command, params);
+                    spec.artifact_name = Some(PathBuf::from("upscale-tspan.mkv"));
+                    order.push(Stage::Upscaling);
+                    specs.push(spec);
+                }
+            }
+        }
+        let stage_order = StageOrder::new(order).map_err(|error| error.to_string())?;
+        Ok((stage_order, specs))
+    }
+
+    fn attach_job_runner<F>(
+        &self,
+        initial_summary: JobSummary,
+        submit_order: u64,
+        handle: JobHandle,
+        mut progress_rx: mpsc::UnboundedReceiver<JobProgressUpdate>,
+        on_event: F,
+    ) -> Result<JobSummary, String>
+    where
+        F: Fn(JobProgressEvent) + Send + Sync + 'static,
+    {
+        let job_id = initial_summary.id.clone();
+        let private_mode = initial_summary.private_mode;
+        let stage_order = initial_summary.stage_order.clone();
+        let run_generation = initial_summary.run_generation;
+        let cancel_token = handle.cancel_token();
+        {
+            let mut guard = self
+                .jobs
+                .lock()
+                .map_err(|_| "job registry lock poisoned".to_string())?;
+            guard.insert(
+                job_id.clone(),
+                ActiveJob {
+                    summary: initial_summary.clone(),
+                    cancel: Some(cancel_token),
+                    submit_order,
+                },
+            );
+        }
+
+        let jobs_ref = self.jobs.clone();
+        let emitter = Arc::new(on_event);
+        let emitter_progress = emitter.clone();
+        let progress_job_id = job_id.clone();
+        let progress_stage_order = stage_order.clone();
+        let progress_handle = tokio::spawn(async move {
+            while let Some(update) = progress_rx.recv().await {
+                let completed_stages = if let Ok(mut guard) = jobs_ref.lock() {
+                    if let Some(entry) = guard.get_mut(&progress_job_id) {
+                        if entry.summary.run_generation == run_generation {
+                            entry.summary.phase = update.phase.clone();
+                            entry.summary.completed = update.completed;
+                            entry.summary.total = update.total;
+                            entry.summary.message = update.message.clone();
+                        }
+                        entry.summary.completed_stages.clone()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                emitter_progress(JobProgressEvent {
+                    job_id: update.job_id,
+                    stage_id: update.stage_id,
+                    state: "running".into(),
+                    phase: update.phase,
+                    completed: update.completed,
+                    total: update.total,
+                    message: update.message,
+                    outputs: Vec::new(),
+                    failure: None,
+                    private_mode,
+                    stage_order: progress_stage_order.clone(),
+                    completed_stages,
+                    resumable: false,
+                    run_generation,
+                });
+            }
+        });
+
+        let jobs_finish = self.jobs.clone();
+        let sqlite_finish = self.sqlite.clone();
+        let finish_job_id = job_id.clone();
+        let finish_stage_order = stage_order;
+        tokio::spawn(async move {
+            let outcome = handle.wait().await;
+            let _ = progress_handle.await;
+
+            let (completed_stages, resumable) = if private_mode {
+                (Vec::new(), false)
+            } else {
+                let lookup_id = finish_job_id.clone();
+                let sqlite = sqlite_finish.clone();
+                tokio::task::spawn_blocking(move || {
+                    sqlite.list_jobs().ok().and_then(|jobs| {
+                        jobs.into_iter()
+                            .find(|job| job.id == lookup_id)
+                            .map(|job| (job.completed_stages, job.resumable))
+                    })
+                })
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| (Vec::new(), false))
+            };
+
+            let event = match outcome {
+                Ok(result) => {
+                    let state = state_label(result.state).to_string();
+                    let final_completed_stages = if result.state == JobState::Completed {
+                        finish_stage_order.clone()
+                    } else {
+                        completed_stages
+                    };
+                    let event = JobProgressEvent {
+                        job_id: finish_job_id.clone(),
+                        stage_id: state.clone(),
+                        state: state.clone(),
+                        phase: state.clone(),
+                        completed: 1,
+                        total: 1,
+                        message: None,
+                        outputs: result.outputs.clone(),
+                        failure: result.failure.clone(),
+                        private_mode,
+                        stage_order: finish_stage_order.clone(),
+                        completed_stages: final_completed_stages.clone(),
+                        resumable,
+                        run_generation,
+                    };
+                    if let Ok(mut guard) = jobs_finish.lock() {
+                        if let Some(entry) = guard.get_mut(&finish_job_id) {
+                            if entry.summary.run_generation == run_generation {
+                                entry.summary.state = state;
+                                entry.summary.phase = event.phase.clone();
+                                entry.summary.completed = 1;
+                                entry.summary.total = 1;
+                                entry.summary.outputs = result.outputs;
+                                entry.summary.failure = result.failure;
+                                entry.summary.completed_stages = final_completed_stages;
+                                entry.summary.resumable = resumable;
+                                entry.cancel = None;
+                            }
+                        }
+                    }
+                    event
+                }
+                Err(error) => {
+                    let message = if private_mode {
+                        "Job failed in Private Mode".to_string()
+                    } else {
+                        error.to_string()
+                    };
+                    let event = JobProgressEvent {
+                        job_id: finish_job_id.clone(),
+                        stage_id: "failed".into(),
+                        state: "failed".into(),
+                        phase: "failed".into(),
+                        completed: 0,
+                        total: 1,
+                        message: None,
+                        outputs: Vec::new(),
+                        failure: Some(message.clone()),
+                        private_mode,
+                        stage_order: finish_stage_order.clone(),
+                        completed_stages: completed_stages.clone(),
+                        resumable,
+                        run_generation,
+                    };
+                    if let Ok(mut guard) = jobs_finish.lock() {
+                        if let Some(entry) = guard.get_mut(&finish_job_id) {
+                            if entry.summary.run_generation == run_generation {
+                                entry.summary.state = "failed".into();
+                                entry.summary.phase = "failed".into();
+                                entry.summary.failure = Some(message);
+                                entry.summary.completed_stages = completed_stages;
+                                entry.summary.resumable = resumable;
+                                entry.cancel = None;
+                            }
+                        }
+                    }
+                    event
+                }
+            };
+            emitter(event);
+        });
+
+        Ok(initial_summary)
+    }
+
     pub fn submit_job<F>(&self, input: SubmitJobInput, on_event: F) -> Result<JobSummary, String>
     where
         F: Fn(JobProgressEvent) + Send + Sync + 'static,
@@ -493,23 +1039,21 @@ impl AppRuntime {
             SourceMedia::new(&input.source_path).map_err(|error| error.to_string())?;
         let clip_range = input
             .clip_range
+            .as_ref()
             .map(|range| ClipRange::new(range.start_ms, range.end_ms))
             .transpose()
             .map_err(|error| error.to_string())?;
-        let command = self.resolve_lama_command()?;
-        let params = WatermarkLamaParams {
-            mask_regions: input.mask_regions,
-            crop_padding: input.crop_padding,
-            dry_run_inpaint: input.dry_run_inpaint,
-        };
-        let request = build_watermark_lama_job(WatermarkLamaJobSpec {
+        let (stage_order, stages) = self.build_stage_specs(&input)?;
+        let stage_order_vec = stage_order.stages().to_vec();
+        let request = build_video_pipeline_job(VideoPipelineJobSpec {
             job_id: job_id.clone(),
             source_media,
             clip_range,
+            stage_order,
+            stages,
             output_directory: input.output_directory.clone(),
             private_mode: PrivateMode(input.private_mode),
-            engine_command: command,
-            params,
+            hardware_tier: input.hardware_tier,
             priority: 0,
         })
         .map_err(|error| error.to_string())?;
@@ -523,7 +1067,7 @@ impl AppRuntime {
             }
         };
 
-        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<JobProgressUpdate>();
+        let (progress_tx, progress_rx) = mpsc::unbounded_channel::<JobProgressUpdate>();
         let handle = self.scheduler.submit_with_options(
             request,
             SubmitOptions {
@@ -536,7 +1080,7 @@ impl AppRuntime {
         );
 
         let initial_summary = JobSummary {
-            id: job_id.clone(),
+            id: job_id,
             source_media: if input.private_mode {
                 "[private]".into()
             } else {
@@ -552,116 +1096,181 @@ impl AppRuntime {
             private_mode: input.private_mode,
             codec: Some(input.codec),
             failure: None,
+            stage_order: stage_order_vec,
+            completed_stages: Vec::new(),
+            resumable: false,
+            run_generation: 1,
         };
 
-        let cancel_token = handle.cancel_token();
-        {
+        let submit_order = self.next_job_order.fetch_add(1, Ordering::Relaxed);
+        self.attach_job_runner(initial_summary, submit_order, handle, progress_rx, on_event)
+    }
+
+    fn rollback_resume_reservation(
+        &self,
+        job_id: &str,
+        reserved_generation: u64,
+        previous: Option<ActiveJob>,
+    ) {
+        if let Ok(mut guard) = self.jobs.lock() {
+            if guard
+                .get(job_id)
+                .is_some_and(|entry| entry.summary.run_generation == reserved_generation)
+            {
+                match previous {
+                    Some(prev) => {
+                        guard.insert(job_id.to_owned(), prev);
+                    }
+                    None => {
+                        guard.remove(job_id);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn resume_job<F>(&self, job_id: &str, on_event: F) -> Result<JobSummary, String>
+    where
+        F: Fn(JobProgressEvent) + Send + Sync + 'static,
+    {
+        let submit_order = self.next_job_order.fetch_add(1, Ordering::Relaxed);
+        // Atomically reserve the job slot and bump run_generation under the jobs mutex
+        // so concurrent double-resume calls cannot race past the "running" guard.
+        let (previous_entry, next_generation, previous_codec) = {
             let mut guard = self
                 .jobs
                 .lock()
                 .map_err(|_| "job registry lock poisoned".to_string())?;
+            let existing = guard.get(job_id).cloned();
+            if let Some(entry) = &existing {
+                if entry.summary.state == "running" {
+                    return Err("Job is already running".into());
+                }
+                if entry.summary.private_mode {
+                    return Err("Private Mode Jobs cannot be resumed".into());
+                }
+            }
+            let prev_gen = existing
+                .as_ref()
+                .map_or(0, |entry| entry.summary.run_generation);
+            let next_gen = prev_gen.saturating_add(1).max(1);
+            let prev_codec = existing.as_ref().and_then(|entry| entry.summary.codec);
+            let placeholder_summary = match &existing {
+                Some(entry) => {
+                    let mut summary = entry.summary.clone();
+                    summary.state = "running".into();
+                    summary.phase = "resuming".into();
+                    summary.completed = 0;
+                    summary.total = 1;
+                    summary.message = Some("resuming from saved checkpoint".into());
+                    summary.failure = None;
+                    summary.resumable = false;
+                    summary.run_generation = next_gen;
+                    summary
+                }
+                None => JobSummary {
+                    id: job_id.to_owned(),
+                    source_media: String::new(),
+                    output_directory: PathBuf::new(),
+                    state: "running".into(),
+                    phase: "resuming".into(),
+                    completed: 0,
+                    total: 1,
+                    message: Some("resuming from saved checkpoint".into()),
+                    outputs: Vec::new(),
+                    private_mode: false,
+                    codec: prev_codec,
+                    failure: None,
+                    stage_order: Vec::new(),
+                    completed_stages: Vec::new(),
+                    resumable: false,
+                    run_generation: next_gen,
+                },
+            };
             guard.insert(
-                job_id.clone(),
+                job_id.to_owned(),
                 ActiveJob {
-                    summary: initial_summary.clone(),
-                    cancel: Some(cancel_token),
+                    summary: placeholder_summary,
+                    cancel: None,
+                    submit_order,
                 },
             );
+            (existing, next_gen, prev_codec)
+        };
+
+        let stored = match self
+            .sqlite
+            .list_jobs()
+            .map_err(|error| error.to_string())
+            .and_then(|jobs| {
+                jobs.into_iter()
+                    .find(|job| job.id == job_id)
+                    .ok_or_else(|| "Job is not persisted or cannot be resumed".to_string())
+            }) {
+            Ok(stored) => stored,
+            Err(error) => {
+                self.rollback_resume_reservation(job_id, next_generation, previous_entry);
+                return Err(error);
+            }
+        };
+        if !stored.resumable {
+            self.rollback_resume_reservation(job_id, next_generation, previous_entry);
+            return Err(format!(
+                "Job {} in state '{}' is not resumable",
+                stored.id, stored.state
+            ));
         }
 
-        let jobs_ref = self.jobs.clone();
-        let emitter = Arc::new(on_event);
-        let emitter_progress = emitter.clone();
-        let progress_job_id = job_id.clone();
-        let private_mode = input.private_mode;
-        let progress_handle = tokio::spawn(async move {
-            while let Some(update) = progress_rx.recv().await {
-                if let Ok(mut guard) = jobs_ref.lock() {
-                    if let Some(entry) = guard.get_mut(&progress_job_id) {
-                        entry.summary.phase = update.phase.clone();
-                        entry.summary.completed = update.completed;
-                        entry.summary.total = update.total;
-                        entry.summary.message = update.message.clone();
-                    }
-                }
-                emitter_progress(JobProgressEvent {
-                    job_id: update.job_id,
-                    state: "running".into(),
-                    phase: update.phase,
-                    completed: update.completed,
-                    total: update.total,
-                    message: update.message,
-                    outputs: Vec::new(),
-                    failure: None,
-                    private_mode,
-                });
+        let codec = previous_codec
+            .or_else(|| parse_nvenc_codec(stored.final_codec.as_deref()))
+            .unwrap_or_default();
+        let tauri_handle;
+        let _rt_guard = match tokio::runtime::Handle::try_current() {
+            Ok(_) => None,
+            Err(_) => {
+                tauri_handle = tauri::async_runtime::handle();
+                Some(tauri_handle.inner().enter())
             }
-        });
+        };
 
-        let jobs_finish = self.jobs.clone();
-        let finish_job_id = job_id.clone();
-        tokio::spawn(async move {
-            let outcome = handle.wait().await;
-            let _ = progress_handle.await;
-            let event = match outcome {
-                Ok(result) => {
-                    let state = state_label(result.state).to_string();
-                    let event = JobProgressEvent {
-                        job_id: finish_job_id.clone(),
-                        state: state.clone(),
-                        phase: state.clone(),
-                        completed: 1,
-                        total: 1,
-                        message: None,
-                        outputs: result.outputs.clone(),
-                        failure: result.failure.clone(),
-                        private_mode,
-                    };
-                    if let Ok(mut guard) = jobs_finish.lock() {
-                        if let Some(entry) = guard.get_mut(&finish_job_id) {
-                            entry.summary.state = state;
-                            entry.summary.phase = event.phase.clone();
-                            entry.summary.completed = 1;
-                            entry.summary.total = 1;
-                            entry.summary.outputs = result.outputs;
-                            entry.summary.failure = result.failure;
-                            entry.cancel = None;
-                        }
-                    }
-                    event
-                }
-                Err(error) => {
-                    let message = if private_mode {
-                        "Job failed in Private Mode".to_string()
-                    } else {
-                        error.to_string()
-                    };
-                    let event = JobProgressEvent {
-                        job_id: finish_job_id.clone(),
-                        state: "failed".into(),
-                        phase: "failed".into(),
-                        completed: 0,
-                        total: 1,
-                        message: None,
-                        outputs: Vec::new(),
-                        failure: Some(message.clone()),
-                        private_mode,
-                    };
-                    if let Ok(mut guard) = jobs_finish.lock() {
-                        if let Some(entry) = guard.get_mut(&finish_job_id) {
-                            entry.summary.state = "failed".into();
-                            entry.summary.phase = "failed".into();
-                            entry.summary.failure = Some(message);
-                            entry.cancel = None;
-                        }
-                    }
-                    event
-                }
-            };
-            emitter(event);
-        });
+        let (progress_tx, progress_rx) = mpsc::unbounded_channel::<JobProgressUpdate>();
+        let handle = match self.scheduler.resume_job(
+            job_id,
+            SubmitOptions {
+                final_encode: Some(FinalEncodeConfig {
+                    codec,
+                    media_tools: self.media_tools.clone(),
+                }),
+                progress: Some(progress_tx),
+            },
+        ) {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.rollback_resume_reservation(job_id, next_generation, previous_entry);
+                return Err(error.to_string());
+            }
+        };
 
-        Ok(initial_summary)
+        let initial_summary = JobSummary {
+            id: stored.id,
+            source_media: stored.source_media.to_string_lossy().into_owned(),
+            output_directory: stored.output_directory,
+            state: "running".into(),
+            phase: "resuming".into(),
+            completed: 0,
+            total: 1,
+            message: Some("resuming from saved checkpoint".into()),
+            outputs: Vec::new(),
+            private_mode: false,
+            codec: Some(codec),
+            failure: None,
+            stage_order: stored.stage_order,
+            completed_stages: stored.completed_stages,
+            resumable: false,
+            run_generation: next_generation,
+        };
+
+        self.attach_job_runner(initial_summary, submit_order, handle, progress_rx, on_event)
     }
 
     pub fn cancel_job(&self, job_id: &str) -> Result<bool, String> {
@@ -679,20 +1288,45 @@ impl AppRuntime {
     }
 
     pub fn list_jobs(&self) -> Result<Vec<JobSummary>, String> {
-        let mut combined = Vec::new();
-        let mut seen = HashSet::new();
-        {
+        let stored_jobs = self.sqlite.list_jobs().map_err(|error| error.to_string())?;
+        let stored_index: HashMap<&str, usize> = stored_jobs
+            .iter()
+            .enumerate()
+            .map(|(idx, job)| (job.id.as_str(), idx))
+            .collect();
+
+        let mut active_entries: Vec<(u64, JobSummary)> = {
             let guard = self
                 .jobs
                 .lock()
                 .map_err(|_| "job registry lock poisoned".to_string())?;
-            for entry in guard.values() {
-                seen.insert(entry.summary.id.clone());
-                combined.push(entry.summary.clone());
+            guard
+                .values()
+                .map(|entry| (entry.submit_order, entry.summary.clone()))
+                .collect()
+        };
+        active_entries.sort_by_key(|(order, _)| Reverse(*order));
+
+        let mut combined = Vec::with_capacity(active_entries.len() + stored_jobs.len());
+        let mut seen = HashSet::new();
+        for (_, mut summary) in active_entries {
+            seen.insert(summary.id.clone());
+            if summary.state != "running" {
+                if let Some(&idx) = stored_index.get(summary.id.as_str()) {
+                    let stored = &stored_jobs[idx];
+                    summary.completed_stages = stored.completed_stages.clone();
+                    summary.resumable = stored.resumable;
+                    if summary.codec.is_none() {
+                        summary.codec = parse_nvenc_codec(stored.final_codec.as_deref());
+                    }
+                }
             }
+            combined.push(summary);
         }
-        for stored in self.sqlite.list_jobs().map_err(|error| error.to_string())? {
+        // Preserve SQLite's ORDER BY rowid DESC deterministic newest-first order.
+        for stored in stored_jobs {
             if seen.insert(stored.id.clone()) {
+                let codec = parse_nvenc_codec(stored.final_codec.as_deref());
                 combined.push(JobSummary {
                     id: stored.id,
                     source_media: stored.source_media.to_string_lossy().into_owned(),
@@ -704,8 +1338,12 @@ impl AppRuntime {
                     message: None,
                     outputs: stored.outputs,
                     private_mode: stored.private_mode,
-                    codec: None,
+                    codec,
                     failure: None,
+                    stage_order: stored.stage_order,
+                    completed_stages: stored.completed_stages,
+                    resumable: stored.resumable,
+                    run_generation: 0,
                 });
             }
         }
@@ -941,6 +1579,8 @@ mod tests {
                     source_path: source,
                     output_directory: output_dir.clone(),
                     clip_range: None,
+                    stages: Vec::new(),
+                    hardware_tier: None,
                     mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
                     crop_padding: 16,
                     codec: NvencCodec::Hevc,
@@ -1030,6 +1670,8 @@ mod tests {
                         start_ms: 0,
                         end_ms: 1500,
                     }),
+                    stages: Vec::new(),
+                    hardware_tier: None,
                     mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
                     crop_padding: 16,
                     codec: NvencCodec::Hevc,
@@ -1072,5 +1714,1005 @@ mod tests {
         assert_eq!(summary.state, "completed");
         assert_eq!(summary.phase, "completed");
         assert_eq!(summary.outputs.len(), 1);
+    }
+
+    struct FailingGpu;
+    #[async_trait]
+    impl GpuMonitor for FailingGpu {
+        async fn available_vram_mb(&self) -> Result<u64, RecoveryError> {
+            Err(RecoveryError::QueryFailed)
+        }
+    }
+
+    fn all_engine_overrides(engines_dir: &Path) -> HashMap<String, EngineCommand> {
+        let py = python_for_tests();
+        let mut map = HashMap::new();
+        for id in [
+            WATERMARK_LAMA_ENGINE_ID,
+            MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID,
+            UPSCALE_TSPAN_ENGINE_ID,
+        ] {
+            map.insert(
+                id.to_owned(),
+                EngineCommand {
+                    program: py.clone(),
+                    args: vec![engines_dir.join(id).join("entrypoint.py").into_os_string()],
+                },
+            );
+        }
+        map
+    }
+
+    #[tokio::test]
+    async fn detect_hardware_tier_returns_presets_and_safe_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::new(
+            dir.path().join("data-ok"),
+            test_engines_dir(),
+            Arc::new(ReadyGpu),
+            Arc::new(StubUv),
+            MediaTools::default(),
+            None,
+        )
+        .unwrap();
+        let detected = runtime.detect_hardware_tier().await;
+        assert!(detected.detected);
+        assert_eq!(detected.tier, HardwareTier::Gb16);
+        assert_eq!(detected.tier_key, "tier_16gb");
+        assert_eq!(detected.total_vram_mb, 16384);
+        assert_eq!(
+            detected.recommended_params[WATERMARK_LAMA_ENGINE_ID]["crop_padding"],
+            64
+        );
+        assert_eq!(
+            detected.recommended_params[UPSCALE_TSPAN_ENGINE_ID]["tile_size"],
+            512
+        );
+        assert_eq!(
+            detected.recommended_params["upscale-seedvr2-3b"]["batch_size"],
+            5
+        );
+
+        let fallback_runtime = AppRuntime::new(
+            dir.path().join("data-fail"),
+            test_engines_dir(),
+            Arc::new(FailingGpu),
+            Arc::new(StubUv),
+            MediaTools::default(),
+            None,
+        )
+        .unwrap();
+        let fallback = fallback_runtime.detect_hardware_tier().await;
+        assert!(!fallback.detected);
+        assert_eq!(fallback.tier, HardwareTier::Below8Gb);
+        assert_eq!(
+            fallback.recommended_params[UPSCALE_TSPAN_ENGINE_ID]["tile_size"],
+            256
+        );
+    }
+
+    #[tokio::test]
+    async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
+        if !lama_deps_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mp4");
+        let output_dir = dir.path().join("outputs");
+        fs::create_dir(&output_dir).unwrap();
+        make_test_video(&source, 2);
+
+        let engines_dir = test_engines_dir();
+        let runtime = AppRuntime::new(
+            dir.path().join("data"),
+            engines_dir.clone(),
+            Arc::new(ReadyGpu),
+            Arc::new(StubUv),
+            MediaTools::default(),
+            None,
+        )
+        .unwrap()
+        .with_engine_command_overrides(all_engine_overrides(&engines_dir));
+
+        // 1) Default 3-stage order: Watermark -> Mosaic -> Upscale (2x => 320x240)
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let submitted1 = runtime
+            .submit_job(
+                SubmitJobInput {
+                    source_path: source.clone(),
+                    output_directory: output_dir.clone(),
+                    clip_range: Some(ClipRangeInput {
+                        start_ms: 0,
+                        end_ms: 1000,
+                    }),
+                    stages: vec![
+                        VideoStageInput::WatermarkRemoval {
+                            engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
+                            mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
+                            crop_padding: Some(16),
+                            dry_run_inpaint: true,
+                        },
+                        VideoStageInput::MosaicRestoration {
+                            engine_id: MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
+                            model: Some("kiyo-v4".into()),
+                            sensitivity: Some("high".into()),
+                            dry_run_restore: true,
+                        },
+                        VideoStageInput::Upscaling {
+                            engine_id: UPSCALE_TSPAN_ENGINE_ID.into(),
+                            scale: Some(2),
+                            tile_size: Some(512),
+                            tile_overlap: Some(32),
+                            model_path: None,
+                            dry_run_upscale: true,
+                        },
+                    ],
+                    hardware_tier: Some(HardwareTier::Gb16),
+                    mask_regions: Vec::new(),
+                    crop_padding: 64,
+                    codec: NvencCodec::Hevc,
+                    private_mode: false,
+                    dry_run_inpaint: false,
+                },
+                move |event| {
+                    let _ = tx1.send(event);
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            submitted1.stage_order,
+            vec![
+                Stage::WatermarkRemoval,
+                Stage::MosaicRestoration,
+                Stage::Upscaling
+            ]
+        );
+
+        let mut events1 = Vec::new();
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(60), rx1.recv())
+            .await
+            .expect("timed out waiting for 3-stage job")
+        {
+            events1.push(event);
+        }
+        let terminal1 = events1.last().unwrap();
+        assert_eq!(terminal1.state, "completed", "{terminal1:?}");
+        assert_eq!(terminal1.completed_stages, submitted1.stage_order);
+        assert!(!terminal1.resumable);
+        let info1 = MediaTools::default()
+            .probe(&terminal1.outputs[0].path)
+            .unwrap();
+        assert_eq!((info1.width, info1.height), (320, 240));
+        assert_eq!(info1.audio_codecs, vec!["aac"]);
+
+        // 2) Custom 2-stage order: Upscale -> Mosaic (no watermark stage)
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let submitted2 = runtime
+            .submit_job(
+                SubmitJobInput {
+                    source_path: source,
+                    output_directory: output_dir,
+                    clip_range: Some(ClipRangeInput {
+                        start_ms: 0,
+                        end_ms: 1000,
+                    }),
+                    stages: vec![
+                        VideoStageInput::Upscaling {
+                            engine_id: UPSCALE_TSPAN_ENGINE_ID.into(),
+                            scale: Some(2),
+                            tile_size: Some(256),
+                            tile_overlap: Some(32),
+                            model_path: None,
+                            dry_run_upscale: true,
+                        },
+                        VideoStageInput::MosaicRestoration {
+                            engine_id: MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
+                            model: Some("kiyo-v4".into()),
+                            sensitivity: Some("medium".into()),
+                            dry_run_restore: true,
+                        },
+                    ],
+                    hardware_tier: Some(HardwareTier::Gb8),
+                    mask_regions: Vec::new(),
+                    crop_padding: 32,
+                    codec: NvencCodec::Hevc,
+                    private_mode: false,
+                    dry_run_inpaint: false,
+                },
+                move |event| {
+                    let _ = tx2.send(event);
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            submitted2.stage_order,
+            vec![Stage::Upscaling, Stage::MosaicRestoration]
+        );
+        let mut stage_ids = Vec::new();
+        let mut terminal2 = None;
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(60), rx2.recv())
+            .await
+            .expect("timed out waiting for custom order job")
+        {
+            if event.phase == "stage" && stage_ids.last() != Some(&event.stage_id) {
+                stage_ids.push(event.stage_id.clone());
+            }
+            if event.state != "running" {
+                terminal2 = Some(event);
+            }
+        }
+        assert_eq!(stage_ids, vec!["upscaling", "mosaic-restoration"]);
+        let terminal2 = terminal2.unwrap();
+        assert_eq!(terminal2.state, "completed");
+        let info2 = MediaTools::default()
+            .probe(&terminal2.outputs[0].path)
+            .unwrap();
+        assert_eq!((info2.width, info2.height), (320, 240));
+    }
+
+    #[tokio::test]
+    async fn resume_job_skips_completed_stage_one_and_drains_progress() {
+        if !lama_deps_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mp4");
+        let output_dir = dir.path().join("outputs");
+        fs::create_dir(&output_dir).unwrap();
+        make_test_video(&source, 2);
+
+        let engines_dir = test_engines_dir();
+        let stage1_log = dir.path().join("stage1_calls.log");
+        let stage1_wrapper = dir.path().join("stage1_wrapper.py");
+        fs::write(
+            &stage1_wrapper,
+            format!(
+                r#"
+import runpy
+from pathlib import Path
+with Path({log:?}).open("a", encoding="utf-8") as handle:
+    handle.write("run\n")
+runpy.run_path({target:?}, run_name="__main__")
+"#,
+                log = stage1_log.to_string_lossy(),
+                target = engines_dir
+                    .join("watermark-lama")
+                    .join("entrypoint.py")
+                    .to_string_lossy(),
+            ),
+        )
+        .unwrap();
+
+        let stage2_flag = dir.path().join("fail_stage2.flag");
+        fs::write(&stage2_flag, b"fail-once").unwrap();
+        let stage2_wrapper = dir.path().join("stage2_wrapper.py");
+        fs::write(
+            &stage2_wrapper,
+            format!(
+                r#"
+import runpy, sys
+from pathlib import Path
+if Path({flag:?}).exists():
+    sys.path.insert(0, {sdk:?})
+    import hinomo_ipc
+    session = hinomo_ipc.EngineSession()
+    session.receive_run()
+    session.emit("ready")
+    session.error("ENGINE_CRASH", "injected stage 2 failure")
+    raise SystemExit(1)
+runpy.run_path({target:?}, run_name="__main__")
+"#,
+                flag = stage2_flag.to_string_lossy(),
+                sdk = engines_dir.join("sdk").to_string_lossy(),
+                target = engines_dir
+                    .join("mosaic-kukkiri-kiyo-v4")
+                    .join("entrypoint.py")
+                    .to_string_lossy(),
+            ),
+        )
+        .unwrap();
+
+        let mut overrides = all_engine_overrides(&engines_dir);
+        overrides.insert(
+            WATERMARK_LAMA_ENGINE_ID.into(),
+            EngineCommand {
+                program: python_for_tests(),
+                args: vec![stage1_wrapper.into_os_string()],
+            },
+        );
+        overrides.insert(
+            MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
+            EngineCommand {
+                program: python_for_tests(),
+                args: vec![stage2_wrapper.into_os_string()],
+            },
+        );
+
+        let runtime = AppRuntime::new(
+            dir.path().join("data"),
+            engines_dir,
+            Arc::new(ReadyGpu),
+            Arc::new(StubUv),
+            MediaTools::default(),
+            None,
+        )
+        .unwrap()
+        .with_engine_command_overrides(overrides);
+
+        // First run: Stage 1 completes, Stage 2 fails.
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let submitted = runtime
+            .submit_job(
+                SubmitJobInput {
+                    source_path: source,
+                    output_directory: output_dir,
+                    clip_range: Some(ClipRangeInput {
+                        start_ms: 0,
+                        end_ms: 1000,
+                    }),
+                    stages: vec![
+                        VideoStageInput::WatermarkRemoval {
+                            engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
+                            mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
+                            crop_padding: Some(16),
+                            dry_run_inpaint: true,
+                        },
+                        VideoStageInput::MosaicRestoration {
+                            engine_id: MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
+                            model: Some("kiyo-v4".into()),
+                            sensitivity: Some("high".into()),
+                            dry_run_restore: true,
+                        },
+                        VideoStageInput::Upscaling {
+                            engine_id: UPSCALE_TSPAN_ENGINE_ID.into(),
+                            scale: Some(2),
+                            tile_size: Some(512),
+                            tile_overlap: Some(32),
+                            model_path: None,
+                            dry_run_upscale: true,
+                        },
+                    ],
+                    hardware_tier: Some(HardwareTier::Gb16),
+                    mask_regions: Vec::new(),
+                    crop_padding: 64,
+                    codec: NvencCodec::Hevc,
+                    private_mode: false,
+                    dry_run_inpaint: false,
+                },
+                move |event| {
+                    let _ = tx1.send(event);
+                },
+            )
+            .unwrap();
+        assert_eq!(submitted.run_generation, 1);
+
+        let mut first_events = Vec::new();
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(60), rx1.recv())
+            .await
+            .expect("timed out waiting for failed job")
+        {
+            first_events.push(event);
+        }
+        let first_terminal = first_events.last().unwrap();
+        assert_eq!(first_terminal.state, "failed");
+        assert_eq!(
+            first_terminal.completed_stages,
+            vec![Stage::WatermarkRemoval]
+        );
+        assert!(first_terminal.resumable);
+        assert_eq!(fs::read_to_string(&stage1_log).unwrap().lines().count(), 1);
+
+        let listed_failed = runtime.list_jobs().unwrap();
+        let failed_summary = listed_failed
+            .iter()
+            .find(|job| job.id == submitted.id)
+            .unwrap();
+        assert_eq!(failed_summary.state, "failed");
+        assert!(failed_summary.resumable);
+        assert_eq!(
+            failed_summary.completed_stages,
+            vec![Stage::WatermarkRemoval]
+        );
+
+        // Clear Stage 2 sentinel and resume via AppRuntime::resume_job.
+        fs::remove_file(&stage2_flag).unwrap();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let resumed_summary = runtime
+            .resume_job(&submitted.id, move |event| {
+                let _ = tx2.send(event);
+            })
+            .unwrap();
+        assert_eq!(resumed_summary.id, submitted.id);
+        assert_eq!(resumed_summary.state, "running");
+        assert_eq!(resumed_summary.run_generation, 2);
+
+        let mut resumed_events = Vec::new();
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(60), rx2.recv())
+            .await
+            .expect("timed out waiting for resumed job")
+        {
+            resumed_events.push(event);
+        }
+        assert!(resumed_events.iter().all(|event| event.run_generation == 2));
+        let terminal_idx = resumed_events
+            .iter()
+            .position(|event| event.state != "running")
+            .expect("expected terminal event after resume");
+        assert_eq!(
+            terminal_idx,
+            resumed_events.len() - 1,
+            "progress events must fully drain before terminal event: {resumed_events:?}"
+        );
+        assert!(resumed_events.iter().any(
+            |event| event.phase == "checkpoint_reused" && event.stage_id == "watermark-removal"
+        ));
+
+        let terminal = &resumed_events[terminal_idx];
+        assert_eq!(terminal.state, "completed");
+        assert!(!terminal.resumable);
+        assert_eq!(terminal.outputs.len(), 1);
+        assert_eq!(
+            fs::read_to_string(&stage1_log).unwrap().lines().count(),
+            1,
+            "Stage 1 must NOT be re-executed when resuming from checkpoint"
+        );
+
+        let info = MediaTools::default()
+            .probe(&terminal.outputs[0].path)
+            .unwrap();
+        assert_eq!((info.width, info.height), (320, 240));
+        assert_eq!(info.audio_codecs, vec!["aac"]);
+
+        let listed_done = runtime.list_jobs().unwrap();
+        let done_summary = listed_done
+            .iter()
+            .find(|job| job.id == submitted.id)
+            .unwrap();
+        assert_eq!(done_summary.state, "completed");
+        assert!(!done_summary.resumable);
+
+        // Completed or unknown jobs cannot be resumed.
+        assert!(runtime.resume_job(&submitted.id, |_| {}).is_err());
+        assert!(runtime.resume_job("nonexistent-job", |_| {}).is_err());
+    }
+
+    #[tokio::test]
+    async fn major_1_app_runtime_concurrent_double_resume_prevents_state_corruption_and_keeps_cancel_working(
+    ) {
+        if !lama_deps_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("long.mp4");
+        let output_dir = dir.path().join("outputs");
+        fs::create_dir(&output_dir).unwrap();
+        make_test_video(&source, 15);
+
+        let engines_dir = test_engines_dir();
+        let stage2_flag = dir.path().join("fail_stage2.flag");
+        fs::write(&stage2_flag, b"fail").unwrap();
+        let stage2_wrapper = dir.path().join("stage2_race_wrapper.py");
+        fs::write(
+            &stage2_wrapper,
+            format!(
+                r#"
+import runpy, sys
+from pathlib import Path
+if Path({flag:?}).exists():
+    sys.path.insert(0, {sdk:?})
+    import hinomo_ipc
+    session = hinomo_ipc.EngineSession()
+    session.receive_run()
+    session.emit("ready")
+    session.error("ENGINE_CRASH", "injected stage 2 failure")
+    raise SystemExit(1)
+runpy.run_path({target:?}, run_name="__main__")
+"#,
+                flag = stage2_flag.to_string_lossy(),
+                sdk = engines_dir.join("sdk").to_string_lossy(),
+                target = engines_dir
+                    .join("mosaic-kukkiri-kiyo-v4")
+                    .join("entrypoint.py")
+                    .to_string_lossy(),
+            ),
+        )
+        .unwrap();
+
+        let mut overrides = all_engine_overrides(&engines_dir);
+        overrides.insert(
+            MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
+            EngineCommand {
+                program: python_for_tests(),
+                args: vec![stage2_wrapper.into_os_string()],
+            },
+        );
+
+        let runtime = Arc::new(
+            AppRuntime::new(
+                dir.path().join("data"),
+                engines_dir,
+                Arc::new(ReadyGpu),
+                Arc::new(StubUv),
+                MediaTools::default(),
+                None,
+            )
+            .unwrap()
+            .with_engine_command_overrides(overrides),
+        );
+
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let submitted = runtime
+            .submit_job(
+                SubmitJobInput {
+                    source_path: source,
+                    output_directory: output_dir,
+                    clip_range: None,
+                    stages: vec![
+                        VideoStageInput::WatermarkRemoval {
+                            engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
+                            mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
+                            crop_padding: Some(16),
+                            dry_run_inpaint: true,
+                        },
+                        VideoStageInput::MosaicRestoration {
+                            engine_id: MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
+                            model: Some("kiyo-v4".into()),
+                            sensitivity: Some("high".into()),
+                            dry_run_restore: true,
+                        },
+                    ],
+                    hardware_tier: Some(HardwareTier::Gb16),
+                    mask_regions: Vec::new(),
+                    crop_padding: 64,
+                    codec: NvencCodec::Hevc,
+                    private_mode: false,
+                    dry_run_inpaint: false,
+                },
+                move |event| {
+                    let _ = tx1.send(event);
+                },
+            )
+            .unwrap();
+
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(60), rx1.recv())
+            .await
+            .expect("timed out waiting for initial failure")
+        {
+            if event.state != "running" {
+                assert_eq!(event.state, "failed");
+                break;
+            }
+        }
+
+        fs::remove_file(&stage2_flag).unwrap();
+
+        // Race two OS threads calling AppRuntime::resume_job simultaneously at a Barrier.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let rt_handle = tokio::runtime::Handle::current();
+        let mut threads = Vec::new();
+        for _ in 0..2 {
+            let rt = runtime.clone();
+            let job_id = submitted.id.clone();
+            let b = barrier.clone();
+            let handle = rt_handle.clone();
+            threads.push(std::thread::spawn(move || {
+                let _guard = handle.enter();
+                let (tx, rx) = mpsc::unbounded_channel();
+                b.wait();
+                let res = rt.resume_job(&job_id, move |event| {
+                    let _ = tx.send(event);
+                });
+                (res, rx)
+            }));
+        }
+
+        let (res_a, rx_a) = threads.pop().unwrap().join().unwrap();
+        let (res_b, rx_b) = threads.pop().unwrap().join().unwrap();
+        let (winner_summary, mut winner_rx, loser_err) = match (res_a, res_b) {
+            (Ok(summary), Err(err)) => (summary, rx_a, err),
+            (Err(err), Ok(summary)) => (summary, rx_b, err),
+            (Ok(_), Ok(_)) => panic!("both concurrent resume_job calls succeeded"),
+            (Err(e1), Err(e2)) => panic!("both concurrent resume_job calls failed: {e1}; {e2}"),
+        };
+        assert_eq!(winner_summary.state, "running");
+        assert_eq!(winner_summary.run_generation, 2);
+        assert!(
+            loser_err.contains("already running") || loser_err.contains("already active"),
+            "unexpected loser error: {loser_err}"
+        );
+
+        // Wait for at least one running progress event, verify state was not corrupted, then cancel.
+        let mut cancelled = false;
+        let mut terminal = None;
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(60), winner_rx.recv())
+            .await
+            .expect("timed out waiting for winner events")
+        {
+            if !cancelled && event.state == "running" && event.completed > 0 {
+                let listed = runtime.list_jobs().unwrap();
+                let current = listed.iter().find(|j| j.id == submitted.id).unwrap();
+                assert_eq!(
+                    current.state, "running",
+                    "losing resume corrupted winning job state"
+                );
+                assert!(
+                    runtime.cancel_job(&submitted.id).unwrap(),
+                    "cancel_job must return Ok(true) on active resumed job"
+                );
+                cancelled = true;
+            }
+            if event.state != "running" {
+                terminal = Some(event);
+                break;
+            }
+        }
+        assert!(cancelled, "job finished before cancel could be exercised");
+        assert_eq!(terminal.unwrap().state, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn minor_1_hardware_tier_presets_apply_when_stage_params_omitted() {
+        if !lama_deps_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("short.mp4");
+        let output_dir = dir.path().join("outputs");
+        fs::create_dir(&output_dir).unwrap();
+        make_test_video(&source, 1);
+
+        let engines_dir = test_engines_dir();
+        let params_log = dir.path().join("tspan_received_params.json");
+        let spy_wrapper = dir.path().join("tspan_spy.py");
+        fs::write(
+            &spy_wrapper,
+            format!(
+                r#"
+import importlib.util, json, sys
+from pathlib import Path
+sys.path.insert(0, {sdk:?})
+import hinomo_ipc
+session = hinomo_ipc.EngineSession()
+spec = session.receive_run()
+session.emit("ready")
+Path({log:?}).write_text(json.dumps(spec["params"]), encoding="utf-8")
+loader = importlib.util.spec_from_file_location("tspan_entry", {target:?})
+mod = importlib.util.module_from_spec(loader)
+loader.loader.exec_module(mod)
+raise SystemExit(mod.run(session, mod.parse_request(spec)))
+"#,
+                sdk = engines_dir.join("sdk").to_string_lossy(),
+                log = params_log.to_string_lossy(),
+                target = engines_dir
+                    .join("upscale-tspan")
+                    .join("entrypoint.py")
+                    .to_string_lossy(),
+            ),
+        )
+        .unwrap();
+
+        let mut overrides = all_engine_overrides(&engines_dir);
+        overrides.insert(
+            UPSCALE_TSPAN_ENGINE_ID.into(),
+            EngineCommand {
+                program: python_for_tests(),
+                args: vec![spy_wrapper.into_os_string()],
+            },
+        );
+
+        let runtime = AppRuntime::new(
+            dir.path().join("data"),
+            engines_dir,
+            Arc::new(ReadyGpu),
+            Arc::new(StubUv),
+            MediaTools::default(),
+            None,
+        )
+        .unwrap()
+        .with_engine_command_overrides(overrides);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        runtime
+            .submit_job(
+                SubmitJobInput {
+                    source_path: source,
+                    output_directory: output_dir,
+                    clip_range: None,
+                    stages: vec![VideoStageInput::Upscaling {
+                        engine_id: UPSCALE_TSPAN_ENGINE_ID.into(),
+                        scale: None,
+                        tile_size: None,
+                        tile_overlap: None,
+                        model_path: None,
+                        dry_run_upscale: true,
+                    }],
+                    hardware_tier: Some(HardwareTier::Gb8),
+                    mask_regions: Vec::new(),
+                    crop_padding: 64,
+                    codec: NvencCodec::Hevc,
+                    private_mode: false,
+                    dry_run_inpaint: false,
+                },
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .unwrap();
+
+        let mut terminal = None;
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+            .await
+            .expect("timed out waiting for tier preset job")
+        {
+            if event.state != "running" {
+                terminal = Some(event);
+                break;
+            }
+        }
+        assert_eq!(terminal.unwrap().state, "completed");
+
+        let received: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&params_log).unwrap()).unwrap();
+        assert_eq!(
+            received["tile_size"], 256,
+            "Gb8 HardwareTier preset must set tile_size=256 when omitted: {received}"
+        );
+        assert_eq!(received["scale"], 2);
+        assert_eq!(received["tile_overlap"], 32);
+    }
+
+    #[tokio::test]
+    async fn minor_2_restart_resume_preserves_original_nvenc_codec() {
+        if !lama_deps_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let source = dir.path().join("short.mp4");
+        let output_dir = dir.path().join("outputs");
+        fs::create_dir(&output_dir).unwrap();
+        make_test_video(&source, 1);
+
+        let engines_dir = test_engines_dir();
+        let stage2_flag = dir.path().join("fail_stage2.flag");
+        fs::write(&stage2_flag, b"fail").unwrap();
+        let stage2_wrapper = dir.path().join("stage2_codec_wrapper.py");
+        fs::write(
+            &stage2_wrapper,
+            format!(
+                r#"
+import runpy, sys
+from pathlib import Path
+if Path({flag:?}).exists():
+    sys.path.insert(0, {sdk:?})
+    import hinomo_ipc
+    session = hinomo_ipc.EngineSession()
+    session.receive_run()
+    session.emit("ready")
+    session.error("ENGINE_CRASH", "injected stage 2 failure")
+    raise SystemExit(1)
+runpy.run_path({target:?}, run_name="__main__")
+"#,
+                flag = stage2_flag.to_string_lossy(),
+                sdk = engines_dir.join("sdk").to_string_lossy(),
+                target = engines_dir
+                    .join("mosaic-kukkiri-kiyo-v4")
+                    .join("entrypoint.py")
+                    .to_string_lossy(),
+            ),
+        )
+        .unwrap();
+
+        let make_overrides = || {
+            let mut overrides = all_engine_overrides(&engines_dir);
+            overrides.insert(
+                MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
+                EngineCommand {
+                    program: python_for_tests(),
+                    args: vec![stage2_wrapper.clone().into_os_string()],
+                },
+            );
+            overrides
+        };
+
+        // Run 1: submit with NvencCodec::H264, fail at Stage 2, then drop AppRuntime (simulate restart).
+        let job_id = {
+            let runtime = AppRuntime::new(
+                data_dir.clone(),
+                engines_dir.clone(),
+                Arc::new(ReadyGpu),
+                Arc::new(StubUv),
+                MediaTools::default(),
+                None,
+            )
+            .unwrap()
+            .with_engine_command_overrides(make_overrides());
+
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let submitted = runtime
+                .submit_job(
+                    SubmitJobInput {
+                        source_path: source,
+                        output_directory: output_dir,
+                        clip_range: None,
+                        stages: vec![
+                            VideoStageInput::WatermarkRemoval {
+                                engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
+                                mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
+                                crop_padding: Some(16),
+                                dry_run_inpaint: true,
+                            },
+                            VideoStageInput::MosaicRestoration {
+                                engine_id: MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
+                                model: None,
+                                sensitivity: None,
+                                dry_run_restore: true,
+                            },
+                        ],
+                        hardware_tier: Some(HardwareTier::Gb16),
+                        mask_regions: Vec::new(),
+                        crop_padding: 64,
+                        codec: NvencCodec::H264,
+                        private_mode: false,
+                        dry_run_inpaint: false,
+                    },
+                    move |event| {
+                        let _ = tx.send(event);
+                    },
+                )
+                .unwrap();
+            while let Some(event) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .expect("timed out waiting for stage 2 failure")
+            {
+                if event.state != "running" {
+                    assert_eq!(event.state, "failed");
+                    break;
+                }
+            }
+            submitted.id
+        };
+
+        // Run 2: brand new AppRuntime after simulated restart -> resume_job must preserve H264 codec.
+        fs::remove_file(&stage2_flag).unwrap();
+        let restarted = AppRuntime::new(
+            data_dir,
+            engines_dir.clone(),
+            Arc::new(ReadyGpu),
+            Arc::new(StubUv),
+            MediaTools::default(),
+            None,
+        )
+        .unwrap()
+        .with_engine_command_overrides(make_overrides());
+
+        let listed_before = restarted.list_jobs().unwrap();
+        let stored_entry = listed_before.iter().find(|j| j.id == job_id).unwrap();
+        assert_eq!(stored_entry.codec, Some(NvencCodec::H264));
+        assert!(stored_entry.resumable);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let resumed = restarted
+            .resume_job(&job_id, move |event| {
+                let _ = tx.send(event);
+            })
+            .unwrap();
+        assert_eq!(resumed.codec, Some(NvencCodec::H264));
+
+        let mut terminal = None;
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+            .await
+            .expect("timed out waiting for restarted resume completion")
+        {
+            if event.state != "running" {
+                terminal = Some(event);
+                break;
+            }
+        }
+        let terminal = terminal.unwrap();
+        assert_eq!(terminal.state, "completed");
+        let info = MediaTools::default()
+            .probe(&terminal.outputs[0].path)
+            .unwrap();
+        assert_eq!(
+            info.video_codec, "h264",
+            "resumed job after restart must preserve original H264 codec"
+        );
+    }
+
+    #[tokio::test]
+    async fn minor_4_list_jobs_preserves_deterministic_newest_first_order() {
+        if !lama_deps_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let source = dir.path().join("short.mp4");
+        let output_dir = dir.path().join("outputs");
+        fs::create_dir(&output_dir).unwrap();
+        make_test_video(&source, 1);
+
+        let engines_dir = test_engines_dir();
+        let mut submitted_ids = Vec::new();
+        {
+            let runtime = AppRuntime::new(
+                data_dir.clone(),
+                engines_dir.clone(),
+                Arc::new(ReadyGpu),
+                Arc::new(StubUv),
+                MediaTools::default(),
+                None,
+            )
+            .unwrap()
+            .with_engine_command_overrides(all_engine_overrides(&engines_dir));
+
+            for _ in 0..3 {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let summary = runtime
+                    .submit_job(
+                        SubmitJobInput {
+                            source_path: source.clone(),
+                            output_directory: output_dir.clone(),
+                            clip_range: None,
+                            stages: vec![VideoStageInput::MosaicRestoration {
+                                engine_id: MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
+                                model: None,
+                                sensitivity: None,
+                                dry_run_restore: true,
+                            }],
+                            hardware_tier: Some(HardwareTier::Gb16),
+                            mask_regions: Vec::new(),
+                            crop_padding: 64,
+                            codec: NvencCodec::Hevc,
+                            private_mode: false,
+                            dry_run_inpaint: false,
+                        },
+                        move |event| {
+                            let _ = tx.send(event);
+                        },
+                    )
+                    .unwrap();
+                submitted_ids.push(summary.id);
+                while let Some(event) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                    .await
+                    .expect("timed out")
+                {
+                    if event.state != "running" {
+                        assert_eq!(event.state, "completed");
+                        break;
+                    }
+                }
+            }
+
+            let in_memory_ids: Vec<String> = runtime
+                .list_jobs()
+                .unwrap()
+                .into_iter()
+                .map(|j| j.id)
+                .collect();
+            let expected: Vec<String> = submitted_ids.iter().rev().cloned().collect();
+            assert_eq!(in_memory_ids, expected);
+        }
+
+        // After restart, SQLite ORDER BY rowid DESC order must also remain deterministic newest-first.
+        let restarted = AppRuntime::new(
+            data_dir,
+            engines_dir,
+            Arc::new(ReadyGpu),
+            Arc::new(StubUv),
+            MediaTools::default(),
+            None,
+        )
+        .unwrap();
+        let expected: Vec<String> = submitted_ids.iter().rev().cloned().collect();
+        for _ in 0..5 {
+            let persisted_ids: Vec<String> = restarted
+                .list_jobs()
+                .unwrap()
+                .into_iter()
+                .map(|j| j.id)
+                .collect();
+            assert_eq!(persisted_ids, expected);
+        }
     }
 }

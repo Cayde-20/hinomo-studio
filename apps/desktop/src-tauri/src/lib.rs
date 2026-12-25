@@ -5,8 +5,8 @@ pub use hinomo_media as media;
 pub use hinomo_runtime as runtime_core;
 
 use crate::runtime::{
-    AppRuntime, EngineCatalogItem, EngineInstallProgressEvent, FrameResponse, JobSummary,
-    PreviewSampleInput, PreviewSampleResponse, ProbeMediaResponse, SubmitJobInput,
+    AppRuntime, EngineCatalogItem, EngineInstallProgressEvent, FrameResponse, HardwareTierResponse,
+    JobSummary, PreviewSampleInput, PreviewSampleResponse, ProbeMediaResponse, SubmitJobInput,
 };
 use hinomo_runtime::installer::EngineInstallStatus;
 use std::{path::PathBuf, sync::Arc};
@@ -94,6 +94,13 @@ async fn run_preview_sample(
 }
 
 #[tauri::command]
+async fn detect_hardware_tier(
+    state: State<'_, Arc<AppRuntime>>,
+) -> Result<HardwareTierResponse, String> {
+    Ok(state.detect_hardware_tier().await)
+}
+
+#[tauri::command]
 async fn submit_job(
     app: AppHandle,
     state: State<'_, Arc<AppRuntime>>,
@@ -102,6 +109,22 @@ async fn submit_job(
     state.submit_job(request, move |event| {
         let _ = app.emit("job-progress", event);
     })
+}
+
+#[tauri::command]
+async fn resume_job(
+    app: AppHandle,
+    state: State<'_, Arc<AppRuntime>>,
+    job_id: String,
+) -> Result<JobSummary, String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        runtime.resume_job(&job_id, move |event| {
+            let _ = app.emit("job-progress", event);
+        })
+    })
+    .await
+    .map_err(|_| "job resume task failed".to_string())?
 }
 
 #[tauri::command]
@@ -132,8 +155,10 @@ pub fn run() {
             install_engine,
             uninstall_engine,
             register_byob_engine,
+            detect_hardware_tier,
             run_preview_sample,
             submit_job,
+            resume_job,
             cancel_job,
             list_jobs
         ])
@@ -157,16 +182,22 @@ mod tests {
     #[allow(dead_code)]
     async fn _assert_commands_are_async(
         app: AppHandle,
-        s1: State<'_, Arc<AppRuntime>>,
-        s2: State<'_, Arc<AppRuntime>>,
-        s3: State<'_, Arc<AppRuntime>>,
-        s4: State<'_, Arc<AppRuntime>>,
-        request: SubmitJobInput,
+        make_state: impl Fn() -> State<'static, Arc<AppRuntime>>,
+        preview: PreviewSampleInput,
+        submit: SubmitJobInput,
     ) {
-        let _ = submit_job(app, s1, request).await;
-        let _ = cancel_job(s2, String::new()).await;
-        let _ = list_jobs(s3).await;
-        let _ = register_byob_engine(s4, String::new(), PathBuf::new(), false).await;
+        let _ = probe_media(make_state(), PathBuf::new()).await;
+        let _ = extract_preview_frame(make_state(), PathBuf::new(), 0).await;
+        let _ = list_engines(make_state()).await;
+        let _ = install_engine(app.clone(), make_state(), String::new(), false).await;
+        let _ = uninstall_engine(make_state(), String::new()).await;
+        let _ = register_byob_engine(make_state(), String::new(), PathBuf::new(), false).await;
+        let _ = detect_hardware_tier(make_state()).await;
+        let _ = run_preview_sample(make_state(), preview).await;
+        let _ = submit_job(app.clone(), make_state(), submit).await;
+        let _ = resume_job(app, make_state(), String::new()).await;
+        let _ = cancel_job(make_state(), String::new()).await;
+        let _ = list_jobs(make_state()).await;
     }
 
     struct ReadyGpu;
@@ -292,6 +323,8 @@ mod tests {
                         source_path: long_source,
                         output_directory: cancel_output_dir.clone(),
                         clip_range: None,
+                        stages: Vec::new(),
+                        hardware_tier: None,
                         mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
                         crop_padding: 16,
                         codec: NvencCodec::Hevc,
@@ -353,6 +386,8 @@ mod tests {
                         start_ms: 0,
                         end_ms: 1000,
                     }),
+                    stages: Vec::new(),
+                    hardware_tier: None,
                     mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
                     crop_padding: 16,
                     codec: NvencCodec::Hevc,

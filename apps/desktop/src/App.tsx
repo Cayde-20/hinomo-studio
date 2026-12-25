@@ -10,6 +10,7 @@ import {
   ShieldCheckIcon,
   WrenchScrewdriverIcon,
 } from "@heroicons/react/24/outline";
+import { applyJobProgressEvent, mergeJobSummary } from "./lib/jobState";
 import {
   isTauriRuntime,
   listEngines,
@@ -26,8 +27,6 @@ import EngineSettingsPage from "./pages/EngineSettingsPage";
 import WorkbenchPage from "./pages/WorkbenchPage";
 
 type AppRoute = "workbench" | "engines";
-
-const TERMINAL_JOB_STATES = new Set(["completed", "failed", "cancelled"]);
 
 export default function App() {
   const [route, setRoute] = useState<AppRoute>("workbench");
@@ -80,47 +79,7 @@ export default function App() {
 
     void subscribeJobProgress((event) => {
       if (!active) return;
-      setJobs((prev) => {
-        const exists = prev.some((job) => job.id === event.job_id);
-        if (!exists) {
-          return [
-            {
-              id: event.job_id,
-              source_media: event.private_mode ? "[private]" : "",
-              output_directory: "",
-              state: event.state,
-              phase: event.phase,
-              completed: event.completed,
-              total: event.total,
-              message: event.message,
-              outputs: event.outputs,
-              private_mode: event.private_mode,
-              codec: null,
-              failure: event.failure,
-            },
-            ...prev,
-          ];
-        }
-        return prev.map((job) => {
-          if (job.id !== event.job_id) return job;
-          if (
-            TERMINAL_JOB_STATES.has(job.state) &&
-            event.state === "running"
-          ) {
-            return job;
-          }
-          return {
-            ...job,
-            state: event.state,
-            phase: event.phase,
-            completed: event.completed,
-            total: event.total,
-            message: event.message,
-            outputs: event.outputs.length > 0 ? event.outputs : job.outputs,
-            failure: event.failure ?? job.failure,
-          };
-        });
-      });
+      setJobs((prev) => applyJobProgressEvent(prev, event));
       if (event.state !== "running") {
         appendActivity(`Job ${event.job_id} finished with state: ${event.state}`);
       }
@@ -141,12 +100,20 @@ export default function App() {
 
   const handleJobSubmitted = useCallback(
     (summary: JobSummary) => {
-      setJobs((prev) => [summary, ...prev.filter((item) => item.id !== summary.id)]);
+      setJobs((prev) => mergeJobSummary(prev, summary));
       appendActivity(
         summary.private_mode
           ? `Submitted Job ${summary.id} (Private Mode)`
           : `Submitted Job ${summary.id}`
       );
+    },
+    [appendActivity]
+  );
+
+  const handleJobResumed = useCallback(
+    (summary: JobSummary) => {
+      setJobs((prev) => mergeJobSummary(prev, summary));
+      appendActivity(`Resumed Job ${summary.id} from saved Checkpoint`);
     },
     [appendActivity]
   );
@@ -205,6 +172,7 @@ export default function App() {
           activityLog={activityLog}
           onPrivateModeChange={setPrivateMode}
           onJobSubmitted={handleJobSubmitted}
+          onJobResumed={handleJobResumed}
           onRefreshJobs={refreshJobs}
           onOpenEngineSettings={() => setRoute("engines")}
           onAppendActivity={appendActivity}

@@ -317,6 +317,8 @@ assert roi_after_mean < 210.0 and roi_diff > 40.0, f"watermark not removed: afte
                     start_ms: 500,
                     end_ms: 3500,
                 }),
+                stages: Vec::new(),
+                hardware_tier: None,
                 mask_regions: vec![ROI],
                 crop_padding: CROP_PADDING,
                 codec: NvencCodec::Hevc,

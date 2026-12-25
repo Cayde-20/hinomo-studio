@@ -7,6 +7,7 @@ import type {
   EngineInstallStatus,
   FrameRate,
   FrameResponse,
+  HardwareTierInfo,
   JobProgressEvent,
   JobSummary,
   PreviewSampleInput,
@@ -84,8 +85,8 @@ const FALLBACK_ENGINES: EngineCatalogItem[] = [
     byob: false,
     resource_kind: "gpu",
     min_vram_mb: 6000,
-    entrypoint: null,
-    installable: false,
+    entrypoint: "engines/mosaic-kukkiri-kiyo-v4/entrypoint.py",
+    installable: true,
     installed: false,
     disk_bytes: 0,
     venv_path: null,
@@ -132,8 +133,8 @@ const FALLBACK_ENGINES: EngineCatalogItem[] = [
     byob: false,
     resource_kind: "gpu",
     min_vram_mb: 4096,
-    entrypoint: null,
-    installable: false,
+    entrypoint: "engines/upscale-tspan/entrypoint.py",
+    installable: true,
     installed: false,
     disk_bytes: 0,
     venv_path: null,
@@ -334,6 +335,37 @@ export async function registerByobEngine(
   });
 }
 
+const FALLBACK_HARDWARE_TIER: HardwareTierInfo = {
+  detected: false,
+  tier: "gb16",
+  tier_key: "tier_16gb",
+  tier_label: "16 GB",
+  total_vram_mb: 16384,
+  available_vram_mb: 14336,
+  recommended_params: {
+    "watermark-lama": { crop_padding: 64 },
+    "mosaic-kukkiri-kiyo-v4": { model: "kiyo-v4", sensitivity: "high" },
+    "upscale-tspan": { scale: 2, tile_size: 512, tile_overlap: 32 },
+    "upscale-seedvr2-3b": {
+      precision: "fp8",
+      vae_encode_tile_size: 512,
+      vae_decode_tile_size: 512,
+      vae_overlap: 64,
+      batch_size: 5,
+      blocks_to_swap: 0,
+      batch_constraint: "4n+1",
+      attention: "sdpa",
+    },
+  },
+};
+
+export async function detectHardwareTier(): Promise<HardwareTierInfo> {
+  if (!isTauriRuntime()) {
+    return FALLBACK_HARDWARE_TIER;
+  }
+  return invoke<HardwareTierInfo>("detect_hardware_tier");
+}
+
 export async function runPreviewSample(
   request: PreviewSampleInput
 ): Promise<PreviewSampleResponse> {
@@ -348,6 +380,13 @@ export async function submitJob(request: SubmitJobInput): Promise<JobSummary> {
     requireTauri("Job submission");
   }
   return invoke<JobSummary>("submit_job", { request });
+}
+
+export async function resumeJob(jobId: string): Promise<JobSummary> {
+  if (!isTauriRuntime()) {
+    requireTauri("Job resume");
+  }
+  return invoke<JobSummary>("resume_job", { jobId });
 }
 
 export async function cancelJob(jobId: string): Promise<boolean> {

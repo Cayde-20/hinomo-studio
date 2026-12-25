@@ -443,7 +443,7 @@ impl MediaTools {
     }
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ArtifactExpectation {
     pub dimensions: Option<(u32, u32)>,
     pub video_codec: Option<String>,
