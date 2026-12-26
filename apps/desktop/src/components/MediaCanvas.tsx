@@ -1,3 +1,4 @@
+import { useTranslation } from "../lib/language";
 import {
   useRef,
   useState,
@@ -10,7 +11,6 @@ import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { Icon } from "@astryxdesign/core/Icon";
 import { HStack, Stack, VStack } from "@astryxdesign/core/Layout";
 import { Slider } from "@astryxdesign/core/Slider";
-import { Badge } from "@astryxdesign/core/Badge";
 import { Text } from "@astryxdesign/core/Text";
 import { FilmIcon } from "@heroicons/react/24/outline";
 import type { NormalizedMaskRegion, PreviewFramePair } from "../lib/types";
@@ -98,6 +98,8 @@ export function buildNormalizedMaskRegion(
 interface MaskEditorCanvasProps {
   frameDataUrl: string | null;
   maskRegions: NormalizedMaskRegion[];
+  keepZones: NormalizedMaskRegion[];
+  keepMode: boolean;
   selectedRegionIndex: number | null;
   onAddRegion: (region: NormalizedMaskRegion) => void;
   onSelectRegion: (index: number | null) => void;
@@ -106,10 +108,13 @@ interface MaskEditorCanvasProps {
 export function MaskEditorCanvas({
   frameDataUrl,
   maskRegions,
+  keepZones,
+  keepMode,
   selectedRegionIndex,
   onAddRegion,
   onSelectRegion,
 }: MaskEditorCanvasProps) {
+  const t = useTranslation();
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [dragOrigin, setDragOrigin] = useState<[number, number] | null>(null);
   const [dragCurrent, setDragCurrent] = useState<[number, number] | null>(null);
@@ -153,7 +158,7 @@ export function MaskEditorCanvas({
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
-    const [x, y, w, h] = buildNormalizedMaskRegion(dragOrigin, dragCurrent);
+    const [x, y, w, h] = buildNormalizedMaskRegion(dragOrigin, normalizedPoint(event) ?? dragCurrent);
     setDragOrigin(null);
     setDragCurrent(null);
     if (w >= MIN_REGION_SIZE && h >= MIN_REGION_SIZE && x + w <= 1 && y + h <= 1) {
@@ -176,8 +181,8 @@ export function MaskEditorCanvas({
       <Card variant="muted" padding={6}>
         <Center style={canvasStyles.emptyCenter}>
           <EmptyState
-            title="No Source Media loaded"
-            description="Select a video file in the Source panel and probe it to extract an editable frame for Mask Regions."
+            title={t("noVideo")}
+            description={t("loadVideo")}
             icon={<Icon icon={FilmIcon} size="lg" color="secondary" />}
           />
         </Center>
@@ -191,7 +196,7 @@ export function MaskEditorCanvas({
         <Stack direction="vertical" style={canvasStyles.mediaStage}>
           <img
             src={frameDataUrl}
-            alt="Extracted Source Media frame"
+            alt={t("frameImage")}
             style={canvasStyles.frameImage}
           />
           <svg
@@ -202,32 +207,35 @@ export function MaskEditorCanvas({
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
-            onPointerCancel={handlePointerUp}
+            onPointerCancel={() => {
+              setDragOrigin(null);
+              setDragCurrent(null);
+            }}
           >
-            {maskRegions.map(([x, y, w, h], index) => {
-              const isSelected = selectedRegionIndex === index;
-              return (
-                <rect
-                  key={`${index}-${x}-${y}-${w}-${h}`}
-                  x={x}
-                  y={y}
-                  width={w}
-                  height={h}
-                  vectorEffect="non-scaling-stroke"
-                  fill="var(--color-accent-primary)"
-                  fillOpacity={isSelected ? 0.28 : 0.16}
-                  stroke={
-                    isSelected
-                      ? "var(--color-status-warning)"
-                      : "var(--color-accent-primary)"
-                  }
-                  strokeWidth={isSelected ? 3 : 2}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelectRegion(index);
-                  }}
-                />
-              );
+            {[maskRegions, keepZones].map((regions, group) => {
+              const isKeep = group === 1;
+              const active = keepMode === isKeep;
+              const color = isKeep ? "var(--color-success)" : "var(--color-error)";
+              return regions.map(([x, y, w, h], index) => {
+                const selected = active && selectedRegionIndex === index;
+                return (
+                  <rect
+                    key={group + "-" + index}
+                    x={x}
+                    y={y}
+                    width={w}
+                    height={h}
+                    vectorEffect="non-scaling-stroke"
+                    fill={color}
+                    fillOpacity={selected ? 0.32 : 0.16}
+                    stroke={color}
+                    strokeDasharray={isKeep ? "5 3" : undefined}
+                    strokeWidth={selected ? 3 : 2}
+                    pointerEvents={active ? "auto" : "none"}
+                    onClick={() => onSelectRegion(index)}
+                  />
+                );
+              });
             })}
             {draftRect && (
               <rect
@@ -236,9 +244,9 @@ export function MaskEditorCanvas({
                 width={draftRect[2]}
                 height={draftRect[3]}
                 vectorEffect="non-scaling-stroke"
-                fill="var(--color-status-warning)"
+                fill="var(--color-warning)"
                 fillOpacity={0.2}
-                stroke="var(--color-status-warning)"
+                stroke="var(--color-warning)"
                 strokeDasharray="4 2"
                 strokeWidth={2}
               />
@@ -247,7 +255,7 @@ export function MaskEditorCanvas({
         </Stack>
       </Card>
       <Text type="supporting" color="secondary">
-        Drag across the video frame to add a normalized Mask Region [x, y, w, h] for LaMa watermark removal.
+        {t(keepMode ? "keep" : "mask")} · {t("draw")}
       </Text>
     </VStack>
   );
@@ -268,6 +276,7 @@ export function SplitCompareCanvas({
   onFrameIndexChange,
   onSplitPercentChange,
 }: SplitCompareCanvasProps) {
+  const t = useTranslation();
   const current = frames[Math.min(frameIndex, Math.max(0, frames.length - 1))];
 
   if (!current) {
@@ -275,8 +284,8 @@ export function SplitCompareCanvas({
       <Card variant="muted" padding={6}>
         <Center style={canvasStyles.emptyCenter}>
           <EmptyState
-            title="No Preview Sample generated"
-            description="Add at least one Mask Region and run a 1-5s Preview Sample to compare Before and After frames with the split wipe."
+            title={t("noPreview")}
+            description={t("preview")}
             icon={<Icon icon={FilmIcon} size="lg" color="secondary" />}
           />
         </Center>
@@ -294,11 +303,11 @@ export function SplitCompareCanvas({
     <VStack gap={3}>
       <HStack hAlign="between" vAlign="center">
         <HStack gap={2} vAlign="center">
-          <Badge label="After (LaMa)" variant="info" />
-          <Badge label="Before (Source)" variant="neutral" />
+          <Text>{t("after")}</Text>
+          <Text>{t("before")}</Text>
         </HStack>
         <Text type="supporting" color="secondary">
-          Frame at {formatDurationMs(current.timestamp_ms)} ({frameIndex + 1} /{" "}
+          {t("frame")} {formatDurationMs(current.timestamp_ms)} ({frameIndex + 1} /{" "}
           {frames.length})
         </Text>
       </HStack>
@@ -307,12 +316,12 @@ export function SplitCompareCanvas({
         <Stack direction="vertical" style={canvasStyles.mediaStage}>
           <img
             src={current.before_data_url}
-            alt="Before restoration frame"
+            alt={t("before")}
             style={canvasStyles.frameImage}
           />
           <img
             src={current.after_data_url}
-            alt="After LaMa restoration frame"
+            alt={t("after")}
             style={afterClipStyle}
           />
           <svg
@@ -326,7 +335,7 @@ export function SplitCompareCanvas({
               x2={dividerX}
               y2={1}
               vectorEffect="non-scaling-stroke"
-              stroke="var(--color-accent-primary)"
+              stroke="var(--color-accent)"
               strokeWidth={2}
             />
           </svg>
@@ -334,13 +343,13 @@ export function SplitCompareCanvas({
       </Card>
 
       <Slider
-        label="Split wipe position (After / Before)"
+        label={t("split")}
         value={splitPercent}
         min={0}
         max={100}
         step={1}
         valueDisplay="text"
-        formatValue={(val) => `${val}% After`}
+        formatValue={(val) => val + "% " + t("after")}
         onChange={(val: number | [number, number]) => {
           if (typeof val === "number") {
             onSplitPercentChange(val);
@@ -350,7 +359,7 @@ export function SplitCompareCanvas({
 
       {frames.length > 1 && (
         <Slider
-          label="Preview sample frame"
+          label={t("previewFrame")}
           value={frameIndex}
           min={0}
           max={frames.length - 1}

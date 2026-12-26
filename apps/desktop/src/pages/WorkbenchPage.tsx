@@ -1,3 +1,13 @@
+import { stageNames, useTranslation } from "../lib/language";
+import { clampTimecode, clipTime, parseTimecode, formatTimecode } from "../lib/timecode";
+import { painterPreset, recommendPreset, type PresetGoal } from "../lib/hardwarePresets";
+import { readPreferences, outputDirectoryBinding, updatePreferences, saveMaskPreset, deleteMaskPreset, loadMaskPreset, sourceDirectory } from "../lib/preferences";
+import { onVideoDrop, getSystemResources } from "../lib/tauriBridge";
+import { approvedFor, httpsOrigin, type RemoteApproval } from "../lib/remoteApproval";
+import { trackQueue, isTerminalJobState } from "../lib/jobState";
+import type { SystemResourcesInfo, PowerAction, SchedulePowerActionInput } from "../lib/types";
+import { detectionDefaults, detectionInput } from "../lib/watermarkDetection";
+import { PainterOptions, DetectionOptions, FlashOptions, flashDefaults, painterDefaults } from "../components/StageOptions";
 import {
   useCallback,
   useEffect,
@@ -68,7 +78,6 @@ import {
   probeMedia,
   resumeJob,
   runPreviewSample,
-  stageLabel,
   submitJob,
 } from "../lib/tauriBridge";
 import type {
@@ -167,6 +176,7 @@ const SCALE_OPTIONS = [
 ];
 
 const WATERMARK_ENGINE_OPTIONS = [
+  { label: "ProPainterX", value: "watermark-propainterx" },
   { label: "LaMa", value: "watermark-lama" },
   { label: "DiffuEraser", value: "watermark-diffueraser" },
 ];
@@ -180,6 +190,7 @@ const MOSAIC_ENGINE_OPTIONS = [
 ];
 
 const UPSCALE_ENGINE_OPTIONS = [
+  { label: "FlashVSR+", value: "upscale-flashvsr-plus" },
   { label: "TSPAN", value: "upscale-tspan" },
   { label: "SeedVR2 3B FP8", value: "upscale-seedvr2-3b" },
   { label: "SeedVR2 7B", value: "upscale-seedvr2-7b" },
@@ -215,13 +226,9 @@ const STT_ENGINE_OPTIONS = [
   { label: "WhisperX (silero-vad default)", value: "stt-whisperx" },
 ];
 
-const STAGE_TITLES: Record<VideoStage, string> = {
-  watermark_removal: "Watermark Removal",
-  mosaic_restoration: "Mosaic Restoration",
-  upscaling: "Upscaling",
-};
-
 const ENGINE_LABELS: Record<string, string> = {
+  "watermark-propainterx": "ProPainterX",
+  "upscale-flashvsr-plus": "FlashVSR+",
   "watermark-lama": "LaMa",
   "watermark-diffueraser": "DiffuEraser",
   "mosaic-kukkiri-kiyo-v4": "kukkiri kiyo-v4",
@@ -236,11 +243,14 @@ function isValidFourNPlusOne(value: number): boolean {
 }
 
 interface WorkbenchPageProps {
+  isVisible: boolean;
   engines: EngineCatalogItem[];
   jobs: JobSummary[];
   translationProfiles: TranslationProfileView[];
   termDictionaries: TermDictionary[];
   privateMode: boolean;
+  powerEventsReady: boolean;
+  onSchedulePower: (ready: boolean, input: SchedulePowerActionInput) => Promise<boolean>;
   activityLog: string[];
   onPrivateModeChange: (value: boolean) => void;
   onJobSubmitted: (job: JobSummary) => void;
@@ -261,6 +271,7 @@ function jobBadgeVariant(
     case "failed":
       return "error";
     case "cancelled":
+    case "interrupted":
       return "warning";
     default:
       return "neutral";
@@ -268,11 +279,14 @@ function jobBadgeVariant(
 }
 
 export default function WorkbenchPage({
+  isVisible,
   engines,
   jobs,
   translationProfiles,
   termDictionaries,
   privateMode,
+  powerEventsReady,
+  onSchedulePower,
   activityLog,
   onPrivateModeChange,
   onJobSubmitted,
@@ -282,10 +296,63 @@ export default function WorkbenchPage({
   onAppendActivity,
 }: WorkbenchPageProps) {
   const showToast = useToast();
-  const isMobile = useMediaQuery("(max-width: 768px)");
+  const toastRef = useRef(showToast);
+  toastRef.current = showToast;
+  const t = useTranslation();
+  const [preferences, setPreferences] = useState(readPreferences);
+  const [privateOutputDirectory, setPrivateOutputDirectory] = useState("");
+  const pickerGeneration = useRef(0);
+  const { sameAsSource, checkpointMode, powerAction, onlyIfAllSucceeded, maskPresets } = preferences;
+  const [presetName, setPresetName] = useState("");
+  const [editingKeepZones, setKeepMode] = useState(false);
+  const [keepZones, setKeepZones] = useState<NormalizedMaskRegion[]>([]);
+  const [detection, setDetection] = useState(detectionDefaults);
+  const [painterEdits, setPainterEdits] = useState<typeof painterDefaults | null>(null);
+  const [painterCrop, setPainterCrop] = useState<number | null>(null);
+  const [flash, setFlash] = useState(flashDefaults);
+  const [resources, setResources] = useState<SystemResourcesInfo | null>(null);
+  const [batch, setBatch] = useState<string[]>([]);
+  const [pendingQueue, setPendingQueue] = useState<{ ids: string[]; failed: boolean } | null>(null);
+  const [startText, setStartText] = useState("00:00");
+  const [endText, setEndText] = useState("00:03");
+  const probeGeneration = useRef(0);
+  const currentFrame = useRef<number | null>(null);
+  const [frameRequest, setFrameRequest] = useState(0);
+  const [powerError, setPowerError] = useState(false);
+  const persist = (changes: Partial<typeof preferences>) => {
+    try {
+      setPreferences(updatePreferences(changes));
+    } catch {
+      showToast({ body: t("storageError"), type: "error", uniqueID: "preferences-error" });
+      setPreferences(prev => ({ ...prev, ...changes }));
+    }
+  };
+  const { value: outputDirectory, onChange: setOutputDirectory } = outputDirectoryBinding(
+    privateMode, preferences.outputDirectory, privateOutputDirectory, setPrivateOutputDirectory, persist,
+  );
+  useEffect(() => {
+    if (!privateMode) setPrivateOutputDirectory("");
+    return () => { pickerGeneration.current++; };
+  }, [privateMode]);
+  const changePreset = (name: string, remove: boolean) => {
+    try {
+      const maskPresets = remove ? deleteMaskPreset(name) : saveMaskPreset({ name, maskRegions, keepZones });
+      setPreferences({ ...preferences, maskPresets });
+      if (!remove) setPresetName("");
+    } catch {
+      showToast({ body: t("storageError"), type: "error", uniqueID: "preset-error" });
+    }
+  };
+  const changeMode = (keep: boolean) => {
+    setKeepMode(keep);
+    setSelectedRegionIndex(null);
+    setCenterMode("mask");
+  };
+
+  const isMobile = useMediaQuery("(max-width: 48rem)");
 
   const [sourcePath, setSourcePath] = useState("");
-  const [outputDirectory, setOutputDirectory] = useState("");
+
   const [mediaInfo, setMediaInfo] = useState<MediaInfo | null>(null);
   const [frameDataUrl, setFrameDataUrl] = useState<string | null>(null);
   const [frameTimestampMs, setFrameTimestampMs] = useState(0);
@@ -293,8 +360,6 @@ export default function WorkbenchPage({
   const [isExtractingFrame, setIsExtractingFrame] = useState(false);
 
   const [useClipRange, setUseClipRange] = useState(false);
-  const [clipStartMs, setClipStartMs] = useState(0);
-  const [clipEndMs, setClipEndMs] = useState(3000);
 
   const [hardwareTierInfo, setHardwareTierInfo] =
     useState<HardwareTierInfo | null>(null);
@@ -311,10 +376,19 @@ export default function WorkbenchPage({
   const [watermarkEngineId, setWatermarkEngineId] =
     useState<WatermarkEngineId>("watermark-lama");
   const [maskRegions, setMaskRegions] = useState<NormalizedMaskRegion[]>([]);
+  const autoDetect = detectionInput(detection, maskRegions.length > 0);
+  const isPainter = watermarkEngineId === "watermark-propainterx";
+  const keepMode = isPainter && editingKeepZones;
+  const regions = keepMode ? keepZones : maskRegions;
+  const setRegions = keepMode ? setKeepZones : setMaskRegions;
   const [selectedRegionIndex, setSelectedRegionIndex] = useState<number | null>(
     null
   );
-  const [cropPadding, setCropPadding] = useState(64);
+  const { crop_padding: recommendedCrop, ...recommendedPainter } = painterPreset(hardwareTierInfo);
+  const painter = painterEdits ?? { ...painterDefaults, ...recommendedPainter };
+  const [otherCrop, setOtherCrop] = useState(64);
+  const cropPadding = isPainter ? painterCrop ?? recommendedCrop : otherCrop;
+  const setCropPadding = isPainter ? setPainterCrop : setOtherCrop;
   const [diffuChunkFrames, setDiffuChunkFrames] = useState(16);
   const [diffuMaxImgSize, setDiffuMaxImgSize] = useState(960);
   const [diffuInferenceSteps, setDiffuInferenceSteps] = useState(2);
@@ -362,7 +436,12 @@ export default function WorkbenchPage({
   const [writeSrt, setWriteSrt] = useState(true);
   const [dualSubtitles, setDualSubtitles] = useState(false);
   const [softMux, setSoftMux] = useState(false);
-  const [approvePrivateRemote, setApprovePrivateRemote] = useState(false);
+  const [remoteApproval, setRemoteApproval] = useState<RemoteApproval | null>(null);
+  const remoteOrigin = httpsOrigin(translationProfiles.find(p => p.id === remoteProfileId && !p.is_local)?.base_url ?? "");
+  const privateRemote = privateMode && subtitleEnabled && !localOnly && !!remoteProfileId;
+  const approval = privateRemote && isVisible
+    ? approvedFor(remoteApproval, remoteProfileId, remoteOrigin, batch.length ? batch : [sourcePath.trim()])
+    : null;
 
   const [previewDurationSec, setPreviewDurationSec] = useState(2);
   const [previewResult, setPreviewResult] =
@@ -436,6 +515,8 @@ export default function WorkbenchPage({
         upscale: UpscaleEngineId;
       }
     ) => {
+      setPainterEdits(null);
+      setPainterCrop(null);
       const lamaPreset = info.recommended_params["watermark-lama"];
       const diffuPreset = info.recommended_params["watermark-diffueraser"];
       if (
@@ -443,9 +524,9 @@ export default function WorkbenchPage({
         diffuPreset &&
         typeof diffuPreset.crop_padding === "number"
       ) {
-        setCropPadding(diffuPreset.crop_padding);
+        setOtherCrop(diffuPreset.crop_padding);
       } else if (lamaPreset && typeof lamaPreset.crop_padding === "number") {
-        setCropPadding(lamaPreset.crop_padding);
+        setOtherCrop(lamaPreset.crop_padding);
       }
       if (diffuPreset) {
         if (typeof diffuPreset.chunk_frames === "number") {
@@ -640,10 +721,8 @@ export default function WorkbenchPage({
   );
 
   useEffect(() => {
-    if (!privateMode && approvePrivateRemote) {
-      setApprovePrivateRemote(false);
-    }
-  }, [privateMode, approvePrivateRemote]);
+    setRemoteApproval(null);
+  }, [privateMode, remoteProfileId, remoteOrigin, translationProfiles, localOnly, subtitleEnabled, sourcePath, batch, isVisible]);
 
   const missingActiveEngines = useMemo(
     () => {
@@ -687,19 +766,6 @@ export default function WorkbenchPage({
   };
 
   const handleToggleStage = (stage: VideoStage, enabled: boolean) => {
-    if (
-      !enabled &&
-      !subtitleEnabled &&
-      activeStageOrder.length <= 1 &&
-      enabledStages[stage]
-    ) {
-      showToast({
-        body: "At least one video Stage or Subtitle pipeline must remain enabled.",
-        type: "error",
-        uniqueID: "stage-min-one",
-      });
-      return;
-    }
     setEnabledStages((prev) => ({ ...prev, [stage]: enabled }));
   };
 
@@ -722,8 +788,11 @@ export default function WorkbenchPage({
   };
 
   const durationMs = mediaInfo
-    ? Math.max(1000, Math.round(mediaInfo.duration_seconds * 1000))
-    : 10000;
+    ? Math.max(0, Math.round(mediaInfo.duration_seconds * 1000))
+    : 0;
+
+  const clipStartMs = clipTime(startText, durationMs);
+  const clipEndMs = clipTime(endText, durationMs);
 
   const completedOutputs = useMemo(
     () =>
@@ -748,12 +817,13 @@ export default function WorkbenchPage({
       }
       return;
     }
-    setSourcePath(picked);
-    await handleProbe(picked);
+    await handleProbe([picked]);
   };
 
   const handleBrowseOutputDir = async () => {
+    const generation = ++pickerGeneration.current;
     const picked = await pickDirectory("Select Output Artifact Folder");
+    if (generation !== pickerGeneration.current) return;
     if (!picked) {
       if (!isTauriRuntime()) {
         showToast({
@@ -766,28 +836,37 @@ export default function WorkbenchPage({
     setOutputDirectory(picked);
   };
 
-  const handleProbe = async (targetPath?: string) => {
-    const path = (targetPath ?? sourcePath).trim();
+  const handleProbe = useCallback(async (paths: string[]) => {
+    const path = paths[0]?.trim();
     if (!path) {
       showToast({
-        body: "Enter or select a Source Media file first.",
+        body: t("sourceRequired"),
         type: "error",
         uniqueID: "probe-empty",
       });
       return;
     }
+    const generation = ++probeGeneration.current;
+    setFrameRequest(0);
+    setBatch([...new Set(paths.map(item => item.trim()))]);
+    setSourcePath(path);
+    setMediaInfo(null);
+    setFrameDataUrl(null);
+    setPreviewResult(null);
     setIsProbing(true);
     try {
       const probed = await probeMedia(path);
+      if (generation !== probeGeneration.current) return;
       setMediaInfo(probed.media_info);
       setFrameDataUrl(probed.preview_frame_data_url);
+      currentFrame.current = probed.preview_timestamp_ms;
       setFrameTimestampMs(probed.preview_timestamp_ms);
       const totalMs = Math.max(
-        1000,
+        0,
         Math.round(probed.media_info.duration_seconds * 1000)
       );
-      setClipStartMs(0);
-      setClipEndMs(totalMs);
+      setStartText(value => useClipRange ? formatTimecode(parseTimecode(value, totalMs) ?? 0) : "00:00");
+      setEndText(value => formatTimecode(useClipRange ? parseTimecode(value, totalMs) ?? totalMs : totalMs));
       setPreviewResult(null);
       setCenterMode("mask");
       onAppendActivity(
@@ -796,83 +875,259 @@ export default function WorkbenchPage({
           : `Probed Source Media (${probed.media_info.width}x${probed.media_info.height}, ${formatFps(probed.media_info.frame_rate)})`
       );
     } catch (error) {
-      showToast({
-        body: error instanceof Error ? error.message : String(error),
-        type: "error",
-        uniqueID: "probe-error",
-      });
+      if (generation === probeGeneration.current) {
+        toastRef.current({ body: String(error), type: "error", uniqueID: "probe-error" });
+      }
     } finally {
-      setIsProbing(false);
+      if (generation === probeGeneration.current) setIsProbing(false);
     }
-  };
+  }, [onAppendActivity, privateMode, useClipRange]);
 
-  const handleExtractFrame = async (timestampMs: number) => {
-    const path = sourcePath.trim();
-    if (!path) return;
-    setIsExtractingFrame(true);
-    try {
-      const frame = await extractPreviewFrame(path, timestampMs);
-      setFrameDataUrl(frame.data_url);
-      setFrameTimestampMs(frame.timestamp_ms);
-    } catch (error) {
-      showToast({
-        body: error instanceof Error ? error.message : String(error),
-        type: "error",
-        uniqueID: "frame-extract-error",
-      });
-    } finally {
+  useEffect(() => {
+    let active = true;
+    const subscription = onVideoDrop(paths => {
+      if (active) void handleProbe(paths);
+    }).catch(error => {
+      if (active) toastRef.current({ body: String(error), type: "error", uniqueID: "drop-error" });
+      return () => {};
+    });
+    return () => {
+      active = false;
+      void subscription.then(unlisten => unlisten());
+    };
+  }, [handleProbe]);
+
+  useEffect(() => {
+    void getSystemResources().then(setResources).catch(() => setResources(null));
+  }, []);
+
+  useEffect(() => {
+    if (!mediaInfo || !sourcePath || (currentFrame.current === frameTimestampMs && !frameRequest)) return;
+    let active = true;
+    const timer = setTimeout(async () => {
+      setIsExtractingFrame(true);
+      try {
+        const frame = await extractPreviewFrame(sourcePath.trim(), frameTimestampMs);
+        if (active) {
+          currentFrame.current = frameTimestampMs;
+          setFrameDataUrl(frame.data_url);
+          setFrameRequest(0);
+        }
+      } catch (error) {
+        if (active) toastRef.current({ body: String(error), type: "error", uniqueID: "frame-extract-error" });
+      } finally {
+        if (active) setIsExtractingFrame(false);
+      }
+    }, 250);
+    return () => {
+      active = false;
+      clearTimeout(timer);
       setIsExtractingFrame(false);
+    };
+  }, [mediaInfo, sourcePath, frameTimestampMs, frameRequest]);
+
+  useEffect(() => {
+    if (!mediaInfo || centerMode !== "mask" || !isVisible) return;
+    const scrub = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey
+          || !(event.target instanceof HTMLElement)
+          || event.target.closest("input, textarea, select, button, [contenteditable], [role=slider], [role=combobox], [role=dialog]")) return;
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      const rate = mediaInfo.frame_rate;
+      const step = rate.numerator > 0 ? 1000 * rate.denominator / rate.numerator : 100;
+      setFrameTimestampMs(ms => clampTimecode(ms + (event.key === "ArrowLeft" ? -step : step), durationMs - 1));
+    };
+    window.addEventListener("keydown", scrub);
+    return () => window.removeEventListener("keydown", scrub);
+  }, [mediaInfo, centerMode, durationMs, isVisible]);
+
+  useEffect(() => {
+    if (!pendingQueue || isSubmittingJob || resumingJobId !== null) return;
+    const active = jobs.filter(job => !isTerminalJobState(job.state));
+    if (active.length) {
+      const added = active.filter(job => !pendingQueue.ids.includes(job.id));
+      if (added.length) setPendingQueue({ ...pendingQueue, ids: [...pendingQueue.ids, ...added.map(job => job.id)] });
+      return;
     }
+    if (!pendingQueue.ids.every(id => jobs.some(job => job.id === id))) return;
+    setPendingQueue(null);
+    if (!powerEventsReady || powerAction === "none" || !pendingQueue.ids.length) return;
+    if (onlyIfAllSucceeded && (pendingQueue.failed || jobs.some(job =>
+      pendingQueue.ids.includes(job.id) && job.state !== "completed"
+    ))) return;
+    setPowerError(false);
+    void onSchedulePower(powerEventsReady, {
+      action: powerAction,
+      only_if_all_succeeded: onlyIfAllSucceeded,
+      grace_seconds: 60,
+      tracked_job_ids: pendingQueue.ids,
+    })
+      .then(scheduled => setPowerError(!scheduled))
+      .catch(() => setPowerError(true));
+  }, [jobs, pendingQueue, isSubmittingJob, resumingJobId, powerAction, onlyIfAllSucceeded, powerEventsReady, onSchedulePower]);
+
+  const applyPreset = (goal: PresetGoal) => {
+    hasManualPresetEditsRef.current = true;
+    const preset = recommendPreset(resources ?? {
+      detected: false, tier: "below8_gb", total_vram_mb: 0, available_vram_mb: 0, total_ram_gb: 0,
+    }, goal);
+    setPainterEdits(null);
+    setPainterCrop(null);
+    setWatermarkEngineId(preset.watermark);
+    setUpscaleEngineId(preset.upscale);
+    setTspanTileSize(preset.tile);
+    setSeedEncodeTile(preset.tile);
+    setSeedDecodeTile(preset.tile);
+    setSeedBatchSize(preset.batch);
+    setSeedBlocksToSwap(preset.blocks);
+    setTspanScale(2);
+    setFlash({ ...flashDefaults, mode: goal === "fast" ? "tiny" : "tiny-long" });
+    setMosaicEngineId("mosaic-kukkiri-kiyo-v4");
+    setMosaicSensitivity(goal === "fast" ? "low" : goal === "balanced" ? "medium" : "high");
   };
 
   const handleAddMaskRegion = (region: NormalizedMaskRegion) => {
-    setMaskRegions((prev) => {
-      const next = [...prev, region];
-      setSelectedRegionIndex(next.length - 1);
-      return next;
-    });
+    setRegions([...regions, region]);
+    setSelectedRegionIndex(regions.length);
   };
 
   const handleRemoveMaskRegion = (index: number) => {
-    setMaskRegions((prev) => prev.filter((_, idx) => idx !== index));
+    setRegions((prev) => prev.filter((_, idx) => idx !== index));
     setSelectedRegionIndex((prev) =>
       prev === index ? null : prev !== null && prev > index ? prev - 1 : prev
     );
   };
 
+  const validatePipeline = () => {
+    const error = useClipRange && !durationMs ? "probeClip"
+      : !activeStageOrder.length && !subtitleEnabled ? "noStage"
+      : enabledStages.watermark_removal && isPainter && detection.enabled && !autoDetect
+        ? (detection.backend === "ocr" ? "ocrTargets" : "autoTargets")
+      : enabledStages.watermark_removal && !isPainter && keepZones.length ? "needsPainter"
+      : enabledStages.watermark_removal && !maskRegions.length && !(isPainter && detection.enabled) ? "noMask"
+      : useClipRange && (clipStartMs === null || clipEndMs === null || clipEndMs <= clipStartMs) ? "invalidRange"
+      : null;
+    if (error) showToast({ body: t(error), type: "error", uniqueID: "pipeline-invalid" });
+    return !error;
+  };
+
+  const buildStages = (): VideoStageInput[] => activeStageOrder.map((stage) => {
+      switch (stage) {
+        case "watermark_removal":
+          const options = isPainter ? { keep_zones: keepZones, auto_detect: autoDetect } : {};
+          if (watermarkEngineId === "watermark-diffueraser") {
+            return {
+              stage: "watermark_removal",
+              ...options,
+              engine_id: "watermark-diffueraser",
+              mask_regions: maskRegions,
+              crop_padding: cropPadding,
+              chunk_frames: diffuChunkFrames,
+              max_img_size: diffuMaxImgSize,
+              num_inference_steps: diffuInferenceSteps,
+              model_path: diffuModelPath.trim() ? diffuModelPath.trim() : null,
+              dry_run_inpaint: dryRunInpaint,
+            };
+          }
+          return {
+            stage: "watermark_removal",
+            ...options,
+            ...(watermarkEngineId === "watermark-propainterx" ? painter : {}),
+            engine_id: watermarkEngineId,
+            mask_regions: maskRegions,
+            crop_padding: cropPadding,
+            dry_run_inpaint: dryRunInpaint,
+          };
+        case "mosaic_restoration":
+          if (mosaicEngineId === "mosaic-kukkiri-kiyo-ltx-v12") {
+            return {
+              stage: "mosaic_restoration",
+              engine_id: "mosaic-kukkiri-kiyo-ltx-v12",
+              model: "kiyo-ltx-v1.2",
+              sensitivity: mosaicSensitivity,
+              staged_mode: ltxStagedMode,
+              staged_passes: ltxStagedPasses,
+              min_free_vram_mb: 7680,
+              skip_check: mosaicSkipCheck,
+              dry_run_restore: dryRunRestore,
+            };
+          }
+          return {
+            stage: "mosaic_restoration",
+            engine_id: "mosaic-kukkiri-kiyo-v4",
+            model: "kiyo-v4",
+            sensitivity: mosaicSensitivity,
+            skip_check: mosaicSkipCheck,
+            dry_run_restore: dryRunRestore,
+          };
+        case "upscaling":
+          if (upscaleEngineId === "upscale-flashvsr-plus") {
+            return { stage, engine_id: upscaleEngineId, ...flash, dry_run_upscale: dryRunUpscale };
+          }
+          if (
+            upscaleEngineId === "upscale-seedvr2-3b" ||
+            upscaleEngineId === "upscale-seedvr2-7b"
+          ) {
+            return {
+              stage: "upscaling",
+              engine_id: upscaleEngineId,
+              scale: tspanScale,
+              precision: seedPrecision,
+              attention: "sdpa",
+              color_correction: seedColorCorrection,
+              vae_encode_tile_size: seedEncodeTile,
+              vae_decode_tile_size: seedDecodeTile,
+              vae_overlap: seedVaeOverlap,
+              batch_size: seedBatchSize,
+              blocks_to_swap: seedBlocksToSwap,
+              model_path: seedModelPath.trim() ? seedModelPath.trim() : null,
+              dry_run_upscale: dryRunUpscale,
+            };
+          }
+          return {
+            stage: "upscaling",
+            engine_id: "upscale-tspan",
+            scale: tspanScale,
+            tile_size: tspanTileSize,
+            tile_overlap: tspanTileOverlap,
+            model_path: tspanModelPath.trim() ? tspanModelPath.trim() : null,
+            dry_run_upscale: dryRunUpscale,
+          };
+      }
+    });
+
   const handleRunPreviewSample = async () => {
     if (isRunningPreview) return;
     if (hasRunningJob) {
       showToast({
-        body: "A GPU Job is currently running. Preview Sample shares the single GPU queue and can start after it finishes.",
+        body: t("busy"),
         uniqueID: "preview-gpu-busy",
       });
       return;
     }
-    if (!sourcePath.trim()) {
+    if (!sourcePath.trim() || !mediaInfo) {
       showToast({
-        body: "Select and probe a Source Media file before running Preview Sample.",
+        body: t("noPreviewSource"),
         type: "error",
         uniqueID: "preview-no-source",
       });
       return;
     }
-    if (maskRegions.length === 0) {
-      showToast({
-        body: "Draw at least one Mask Region on the frame before running Preview Sample.",
-        type: "error",
-        uniqueID: "preview-no-mask",
-      });
-      return;
-    }
+    if (!validatePipeline()) return;
     const desiredDurationMs = Math.min(
       5000,
       Math.max(1000, Math.round(previewDurationSec * 1000))
     );
-    const startMs = useClipRange ? clipStartMs : frameTimestampMs;
-    const maxStart = Math.max(0, durationMs - desiredDurationMs);
-    const clampedStart = Math.min(startMs, maxStart);
-    const endMs = clampedStart + desiredDurationMs;
+    const startMs = useClipRange ? clipStartMs! : frameTimestampMs;
+    const limit = useClipRange ? clipEndMs! : durationMs;
+    const clampedStart = useClipRange ? startMs : Math.max(0, Math.min(startMs, limit - desiredDurationMs));
+    const endMs = Math.min(limit, clampedStart + desiredDurationMs);
+    if (endMs - clampedStart < 1000) {
+      showToast({ body: t("short"), type: "error", uniqueID: "preview-short" });
+      return;
+    }
+    const generation = probeGeneration.current;
 
     setIsRunningPreview(true);
     try {
@@ -880,12 +1135,15 @@ export default function WorkbenchPage({
         source_path: sourcePath.trim(),
         start_ms: clampedStart,
         end_ms: endMs,
-        mask_regions: maskRegions,
+        stages: buildStages(),
+        hardware_tier: hardwareTierInfo?.tier ?? null,
+        mask_regions: enabledStages.watermark_removal ? maskRegions : [],
         crop_padding: cropPadding,
-        dry_run_inpaint: false,
+        dry_run_inpaint: dryRunInpaint,
         private_mode: privateMode,
         frame_samples: 3,
       });
+      if (generation !== probeGeneration.current) return;
       setPreviewResult(result);
       setPreviewFrameIndex(0);
       setSplitPercent(50);
@@ -905,28 +1163,10 @@ export default function WorkbenchPage({
   };
 
   const handleSubmitJob = async () => {
-    if (!sourcePath.trim() || !outputDirectory.trim()) {
-      showToast({
-        body: "Both Source Media and Output Folder are required to submit a Job.",
-        type: "error",
-        uniqueID: "job-missing-paths",
-      });
-      return;
-    }
-    if (activeStageOrder.length === 0 && !subtitleEnabled) {
-      showToast({
-        body: "Enable at least one video Stage or the Subtitle pipeline before submitting a Job.",
-        type: "error",
-        uniqueID: "job-no-stages",
-      });
-      return;
-    }
-    if (enabledStages.watermark_removal && maskRegions.length === 0) {
-      showToast({
-        body: "Add at least one Mask Region while Watermark Removal is enabled.",
-        type: "error",
-        uniqueID: "job-missing-mask",
-      });
+    if (isSubmittingJob || isProbing || !validatePipeline()) return;
+    const paths = batch.length ? batch : [sourcePath.trim()];
+    if (paths.some(path => !path || !(sameAsSource ? sourceDirectory(path) : outputDirectory.trim()))) {
+      showToast({ body: t("noPath"), type: "error", uniqueID: "job-missing-paths" });
       return;
     }
     if (
@@ -992,12 +1232,12 @@ export default function WorkbenchPage({
       const minTile = Math.min(seedEncodeTile, seedDecodeTile);
       if (
         seedEncodeTile < 128 ||
-        seedDecodeTile < 128 ||
+        seedDecodeTile < 128 || seedDecodeTile > 512 ||
         seedVaeOverlap < 0 ||
         seedVaeOverlap * 2 >= minTile
       ) {
         showToast({
-          body: "SeedVR2 VAE tile sizes must be >= 128 and vae_overlap must be less than min(encode, decode) / 2.",
+          body: "SeedVR2 VAE tile sizes must be >= 128, decode <= 512 and vae_overlap must be less than min(encode, decode) / 2.",
           type: "error",
           uniqueID: "job-invalid-seedvr2-tile",
         });
@@ -1012,151 +1252,89 @@ export default function WorkbenchPage({
         return;
       }
     }
-    if (useClipRange && clipEndMs <= clipStartMs) {
-      showToast({
-        body: "Clip Range end must be greater than start.",
-        type: "error",
-        uniqueID: "job-invalid-range",
-      });
+    const stages = buildStages();
+    if (privateRemote && paths.length !== 1) {
+      showToast({ body: t("privateBatch"), type: "error", uniqueID: "private-batch" });
       return;
     }
-
-    const stages: VideoStageInput[] = activeStageOrder.map((stage) => {
-      switch (stage) {
-        case "watermark_removal":
-          if (watermarkEngineId === "watermark-diffueraser") {
-            return {
-              stage: "watermark_removal",
-              engine_id: "watermark-diffueraser",
-              mask_regions: maskRegions,
-              crop_padding: cropPadding,
-              chunk_frames: diffuChunkFrames,
-              max_img_size: diffuMaxImgSize,
-              num_inference_steps: diffuInferenceSteps,
-              model_path: diffuModelPath.trim() ? diffuModelPath.trim() : null,
-              dry_run_inpaint: dryRunInpaint,
-            };
-          }
-          return {
-            stage: "watermark_removal",
-            engine_id: "watermark-lama",
-            mask_regions: maskRegions,
-            crop_padding: cropPadding,
-            dry_run_inpaint: dryRunInpaint,
-          };
-        case "mosaic_restoration":
-          if (mosaicEngineId === "mosaic-kukkiri-kiyo-ltx-v12") {
-            return {
-              stage: "mosaic_restoration",
-              engine_id: "mosaic-kukkiri-kiyo-ltx-v12",
-              model: "kiyo-ltx-v1.2",
-              sensitivity: mosaicSensitivity,
-              staged_mode: ltxStagedMode,
-              staged_passes: ltxStagedPasses,
-              min_free_vram_mb: 7680,
-              skip_check: mosaicSkipCheck,
-              dry_run_restore: dryRunRestore,
-            };
-          }
-          return {
-            stage: "mosaic_restoration",
-            engine_id: "mosaic-kukkiri-kiyo-v4",
-            model: "kiyo-v4",
-            sensitivity: mosaicSensitivity,
-            skip_check: mosaicSkipCheck,
-            dry_run_restore: dryRunRestore,
-          };
-        case "upscaling":
-          if (
-            upscaleEngineId === "upscale-seedvr2-3b" ||
-            upscaleEngineId === "upscale-seedvr2-7b"
-          ) {
-            return {
-              stage: "upscaling",
-              engine_id: upscaleEngineId,
-              scale: tspanScale,
-              precision: seedPrecision,
-              attention: "sdpa",
-              color_correction: seedColorCorrection,
-              vae_encode_tile_size: seedEncodeTile,
-              vae_decode_tile_size: seedDecodeTile,
-              vae_overlap: seedVaeOverlap,
-              batch_size: seedBatchSize,
-              blocks_to_swap: seedBlocksToSwap,
-              model_path: seedModelPath.trim() ? seedModelPath.trim() : null,
-              dry_run_upscale: dryRunUpscale,
-            };
-          }
-          return {
-            stage: "upscaling",
-            engine_id: "upscale-tspan",
-            scale: tspanScale,
-            tile_size: tspanTileSize,
-            tile_overlap: tspanTileOverlap,
-            model_path: tspanModelPath.trim() ? tspanModelPath.trim() : null,
-            dry_run_upscale: dryRunUpscale,
-          };
-      }
-    });
-
-    const subtitlePayload: SubtitleJobInput | null = subtitleEnabled
-      ? {
-          stt_engine_id: sttEngineId,
-          source_language: sourceLanguage.trim(),
-          target_language: targetLanguage.trim(),
-          dry_run_stt: dryRunStt,
-          remote_profile_id: remoteProfileId || null,
-          local_profile_id: localProfileId || null,
-          local_only: localOnly,
-          local_required_vram_mb: 2048,
-          dictionary_name: dictionaryName || null,
-          write_srt: writeSrt,
-          dual_subtitles: dualSubtitles,
-          soft_mux: softMux && activeStageOrder.length > 0,
-          approve_private_remote:
-            privateMode && Boolean(remoteProfileId) && approvePrivateRemote,
-        }
-      : null;
-
+    setRemoteApproval(null);
     setIsSubmittingJob(true);
-    try {
-      const summary = await submitJob({
-        source_path: sourcePath.trim(),
-        output_directory: outputDirectory.trim(),
-        clip_range: useClipRange
-          ? { start_ms: clipStartMs, end_ms: clipEndMs }
-          : null,
-        stages,
-        hardware_tier: hardwareTierInfo?.tier ?? null,
-        mask_regions: enabledStages.watermark_removal ? maskRegions : [],
-        crop_padding: cropPadding,
-        codec,
-        private_mode: privateMode,
-        dry_run_inpaint: dryRunInpaint,
-        subtitle: subtitlePayload,
-      });
-      setApprovePrivateRemote(false);
-      onJobSubmitted(summary);
-      setActiveDrawerTab("queue");
-      const summaryPipeline = [
-        ...activeStageOrder.map(stageLabel),
-        ...(subtitleEnabled ? [sttEngineId] : []),
-      ].join(" -> ");
-      showToast({
-        body: privateMode
-          ? `Job ${summary.id} started in Private Mode (no SQLite history)`
-          : `Job ${summary.id} queued (${summaryPipeline})`,
-        uniqueID: `job-start-${summary.id}`,
-      });
-    } catch (error) {
-      showToast({
-        body: error instanceof Error ? error.message : String(error),
-        type: "error",
-        uniqueID: "job-submit-error",
-      });
-    } finally {
-      setIsSubmittingJob(false);
+    if (useClipRange && paths.length > 1) {
+      const generation = probeGeneration.current;
+      try {
+        for (const path of paths.slice(1)) {
+          const { media_info } = await probeMedia(path);
+          if (generation !== probeGeneration.current || clipTime(endText, Math.round(media_info.duration_seconds * 1000)) === null) {
+            throw new Error(t("invalidRange"));
+          }
+        }
+      } catch {
+        showToast({ body: t("invalidRange"), type: "error", uniqueID: "batch-clip" });
+        setIsSubmittingJob(false);
+        return;
+      }
     }
+    const ids: string[] = [];
+    let failed = false;
+    for (const path of paths) {
+      try {
+        const subtitlePayload: SubtitleJobInput | null = subtitleEnabled
+          ? {
+              stt_engine_id: sttEngineId,
+              source_language: sourceLanguage.trim(),
+              target_language: targetLanguage.trim(),
+              dry_run_stt: dryRunStt,
+              remote_profile_id: remoteProfileId || null,
+              local_profile_id: localProfileId || null,
+              local_only: localOnly,
+              local_required_vram_mb: 2048,
+              dictionary_name: dictionaryName || null,
+              write_srt: writeSrt,
+              dual_subtitles: dualSubtitles,
+              soft_mux: softMux && activeStageOrder.length > 0,
+              approve_private_remote: !!approval,
+              approved_private_remote_origin: approval?.origin ?? null,
+              private_remote_approval_id: approval?.id ?? null,
+            }
+          : null;
+        const summary = await submitJob({
+          source_path: path,
+          output_directory: sameAsSource ? sourceDirectory(path) : outputDirectory.trim(),
+          checkpoint_mode: checkpointMode,
+          clip_range: useClipRange
+            ? { start_ms: clipStartMs!, end_ms: clipEndMs! }
+            : null,
+          stages,
+          hardware_tier: hardwareTierInfo?.tier ?? null,
+          mask_regions: enabledStages.watermark_removal ? maskRegions : [],
+          crop_padding: cropPadding,
+          codec,
+          private_mode: privateMode,
+          dry_run_inpaint: dryRunInpaint,
+          subtitle: subtitlePayload,
+        });
+        ids.push(summary.id);
+        onJobSubmitted(summary);
+        setActiveDrawerTab("queue");
+        const summaryPipeline = [
+          ...activeStageOrder.map(stage => t(stageNames[stage])),
+          ...(subtitleEnabled ? [sttEngineId] : []),
+        ].join(" -> ");
+        showToast({
+          body: t("queued") + " · " + summary.id + " · " + (privateMode ? t("private") : summaryPipeline),
+          uniqueID: `job-start-${summary.id}`,
+        });
+      } catch (error) {
+        failed = true;
+        showToast({
+          body: t("failed") + " · " + String(error),
+          type: "error",
+          uniqueID: "job-submit-error",
+        });
+      }
+    }
+    setPendingQueue(prev => trackQueue(prev, [...jobs.filter(job => !isTerminalJobState(job.state)).map(job => job.id), ...ids], failed));
+    setIsSubmittingJob(false);
   };
 
   const handleResumeJob = async (jobId: string) => {
@@ -1165,6 +1343,7 @@ export default function WorkbenchPage({
     try {
       const resumed = await resumeJob(jobId);
       onJobResumed(resumed);
+      setPendingQueue(prev => trackQueue(prev, [resumed.id]));
       setActiveDrawerTab("queue");
       showToast({
         body: `Resumed Job ${resumed.id} skipping ${resumed.completed_stages.length} completed stage(s).`,
@@ -1214,33 +1393,49 @@ export default function WorkbenchPage({
                       <VStack gap={4} style={styles.panelScroll}>
                         <VStack gap={2}>
                           <Heading level={3} accessibilityLevel={2}>
-                            Source Media
+                            {t("source")}
                           </Heading>
                           <TextInput
-                            label="Source Media file"
+                            label={t("source")}
                             value={sourcePath}
-                            onChange={setSourcePath}
-                            placeholder="Path to immutable source video"
+                            onChange={value => {
+                              probeGeneration.current++;
+                              setSourcePath(value);
+                              setBatch([]);
+                              setIsProbing(false);
+                              setMediaInfo(null);
+                              setFrameDataUrl(null);
+                              setPreviewResult(null);
+                            }}
+                            placeholder={t("source")}
                             size="sm"
                           />
                           <HStack gap={2}>
                             <Button
-                              label="Browse"
+                              label={t("browse")}
                               size="sm"
                               variant="secondary"
                               icon={<Icon icon={FolderOpenIcon} size="xsm" />}
                               onClick={handleBrowseSource}
                             />
                             <Button
-                              label="Probe"
+                              label={t("loadVideo")}
                               size="sm"
                               variant="primary"
                               isLoading={isProbing}
-                              onClick={() => handleProbe()}
+                              onClick={() => handleProbe([sourcePath])}
                             />
                           </HStack>
                         </VStack>
 
+                        {batch.length > 1 && (
+                          <VStack gap={1}>
+                            <Text>{t("batch")} · {batch.length}</Text>
+                            <List density="compact">
+                              {batch.map(path => <ListItem key={path} label={path.split(/[\\/]/).pop() ?? path} />)}
+                            </List>
+                          </VStack>
+                        )}
                         {mediaInfo && (
                           <>
                             <Divider />
@@ -1249,21 +1444,21 @@ export default function WorkbenchPage({
                                 Media Info
                               </Heading>
                               <MetadataList style={styles.metadataCompact}>
-                                <MetadataListItem label="Resolution">
+                                <MetadataListItem label={t("resolution")}>
                                   {mediaInfo.width} x {mediaInfo.height}
                                 </MetadataListItem>
-                                <MetadataListItem label="Frame rate">
+                                <MetadataListItem label={t("rate")}>
                                   {formatFps(mediaInfo.frame_rate)}
                                 </MetadataListItem>
-                                <MetadataListItem label="Duration">
+                                <MetadataListItem label={t("duration")}>
                                   {formatDurationMs(
                                     mediaInfo.duration_seconds * 1000
                                   )}
                                 </MetadataListItem>
-                                <MetadataListItem label="Video">
+                                <MetadataListItem label={t("video")}>
                                   {mediaInfo.video_codec}
                                 </MetadataListItem>
-                                <MetadataListItem label="Audio">
+                                <MetadataListItem label={t("audio")}>
                                   {mediaInfo.audio_codecs.length > 0
                                     ? `${mediaInfo.audio_codecs.join(", ")} (passthrough)`
                                     : "None"}
@@ -1276,11 +1471,8 @@ export default function WorkbenchPage({
                         <Divider />
 
                         <VStack gap={2}>
-                          <Heading level={4} accessibilityLevel={3}>
-                            Clip Range
-                          </Heading>
                           <Switch
-                            label="Process custom Clip Range"
+                            label={t("clip")}
                             value={useClipRange}
                             onChange={setUseClipRange}
                             labelPosition="start"
@@ -1288,27 +1480,19 @@ export default function WorkbenchPage({
                           />
                           {useClipRange && (
                             <VStack gap={2}>
-                              <NumberInput
-                                label="Start"
-                                value={clipStartMs}
-                                onChange={setClipStartMs}
-                                min={0}
-                                max={durationMs}
-                                step={250}
-                                units="ms"
-                                size="sm"
-                                isIntegerOnly
+                              {!durationMs && <Banner status="warning" title={t("probeClip")} />}
+                              <TextInput label={t("start")} value={startText} onChange={setStartText}
+                                placeholder={t("clipHint")} status={clipStartMs === null ? { type: "error", message: t("invalidTime") } : undefined}
                               />
-                              <NumberInput
-                                label="End"
-                                value={clipEndMs}
-                                onChange={setClipEndMs}
-                                min={0}
-                                max={durationMs}
-                                step={250}
-                                units="ms"
-                                size="sm"
-                                isIntegerOnly
+                              <Button label={t("current")} size="sm" variant="secondary"
+                                onClick={() => setStartText(formatTimecode(frameTimestampMs))}
+                              />
+                              <TextInput label={t("end")} value={endText} onChange={setEndText}
+                                placeholder={t("clipHint")} status={clipEndMs === null ? { type: "error", message: t("invalidTime") } : undefined}
+                              />
+                              <Button label={t("plus")} size="sm" variant="secondary"
+                                isDisabled={clipStartMs === null}
+                                onClick={() => setEndText(formatTimecode(clampTimecode((clipStartMs ?? 0) + 10000, durationMs)))}
                               />
                             </VStack>
                           )}
@@ -1319,12 +1503,13 @@ export default function WorkbenchPage({
                         <VStack gap={2}>
                           <HStack hAlign="between" vAlign="center">
                             <Heading level={4} accessibilityLevel={3}>
-                              Mask Regions
+                              {t(keepMode ? "keep" : "mask")}
                             </Heading>
-                            <Badge label={String(maskRegions.length)} />
+                            <Badge label={String(regions.length)} />
                           </HStack>
-                          <NumberInput
-                            label="Crop padding"
+                          {isPainter && <Switch label={t("keep")} value={keepMode} onChange={changeMode} />}
+                          {!keepMode && <NumberInput
+                            label={t("crop")}
                             value={cropPadding}
                             onChange={(val) => {
                               hasManualPresetEditsRef.current = true;
@@ -1336,19 +1521,18 @@ export default function WorkbenchPage({
                             units="px"
                             size="sm"
                             isIntegerOnly
-                          />
-                          {maskRegions.length === 0 ? (
+                          />}
+                          {regions.length === 0 ? (
                             <Text type="supporting" color="secondary">
-                              Drag on the frame to add normalized [x, y, w, h]
-                              Mask Regions.
+                              {t("draw")}
                             </Text>
                           ) : (
                             <VStack gap={1}>
                               <List density="compact">
-                                {maskRegions.map(([x, y, w, h], index) => (
+                                {regions.map(([x, y, w, h], index) => (
                                   <ListItem
                                     key={`${index}-${x}-${y}-${w}-${h}`}
-                                    label={`Region ${index + 1}`}
+                                    label={t("region") + " " + (index + 1)}
                                     description={`[${x.toFixed(2)}, ${y.toFixed(2)}, ${w.toFixed(2)}, ${h.toFixed(2)}]`}
                                     isSelected={selectedRegionIndex === index}
                                     onClick={() =>
@@ -1356,7 +1540,7 @@ export default function WorkbenchPage({
                                     }
                                     endContent={
                                       <Button
-                                        label={`Remove region ${index + 1}`}
+                                        label={t("remove") + " " + (index + 1)}
                                         variant="ghost"
                                         size="sm"
                                         isIconOnly
@@ -1373,16 +1557,41 @@ export default function WorkbenchPage({
                                 ))}
                               </List>
                               <Button
-                                label="Clear all regions"
+                                label={t("clear")}
                                 size="sm"
                                 variant="ghost"
                                 onClick={() => {
-                                  setMaskRegions([]);
+                                  setRegions([]);
                                   setSelectedRegionIndex(null);
                                 }}
                               />
                             </VStack>
                           )}
+                          <Divider />
+                          <Heading level={4} accessibilityLevel={3}>{t("presets")}</Heading>
+                          <TextInput label={t("name")} value={presetName} onChange={setPresetName} />
+                          <Button label={t("save")} size="sm" variant="secondary"
+                            isDisabled={!presetName.trim() || !(maskRegions.length || keepZones.length)}
+                            onClick={() => changePreset(presetName, false)}
+                          />
+                          <List density="compact">
+                            {maskPresets.map(({ name }) => (
+                              <ListItem key={name} label={name} endContent={
+                                <HStack gap={1}>
+                                  <Button label={t("load")} size="sm" variant="secondary" onClick={() => {
+                                    const preset = loadMaskPreset(name);
+                                    if (!preset) return;
+                                    setMaskRegions(preset.maskRegions);
+                                    setKeepZones(preset.keepZones);
+                                    changeMode(false);
+                                  }} />
+                                  <Button label={t("delete")} size="sm" variant="ghost" onClick={() =>
+                                    changePreset(name, true)
+                                  } />
+                                </HStack>
+                              } />
+                            ))}
+                          </List>
                         </VStack>
                       </VStack>
                     </LayoutPanel>
@@ -1416,25 +1625,26 @@ export default function WorkbenchPage({
                           }
                         >
                           <VStack gap={4}>
-                            <HStack hAlign="between" vAlign="center" gap={3}>
+                            {powerError && <Banner status="warning" title={t("unsupported")} />}
+                            <HStack hAlign="between" vAlign="center" gap={3} wrap="wrap">
                               <SegmentedControl
-                                label="Viewport mode"
+                                label={t("frameMode")}
                                 value={centerMode}
                                 onChange={setCenterMode}
                                 size="sm"
                               >
                                 <SegmentedControlItem
-                                  label="Mask Editor"
+                                  label={t("editor")}
                                   value="mask"
                                 />
                                 <SegmentedControlItem
-                                  label="Split Compare"
+                                  label={t("compare")}
                                   value="compare"
                                 />
                               </SegmentedControl>
                               <HStack gap={2} vAlign="center">
                                 <NumberInput
-                                  label="Preview length"
+                                  label={t("length")}
                                   isLabelHidden
                                   value={previewDurationSec}
                                   onChange={(val) =>
@@ -1450,7 +1660,7 @@ export default function WorkbenchPage({
                                   isIntegerOnly
                                 />
                                 <Button
-                                  label="Preview Sample (1-5s)"
+                                  label={t("preview")}
                                   size="sm"
                                   variant="secondary"
                                   icon={<Icon icon={EyeIcon} size="xsm" />}
@@ -1458,7 +1668,7 @@ export default function WorkbenchPage({
                                   isDisabled={isRunningPreview || hasRunningJob}
                                   tooltip={
                                     hasRunningJob
-                                      ? "Wait for the active GPU Job to finish before running Preview Sample"
+                                      ? t("busy")
                                       : undefined
                                   }
                                   onClick={handleRunPreviewSample}
@@ -1469,8 +1679,8 @@ export default function WorkbenchPage({
                             {privateMode && (
                               <Banner
                                 status="info"
-                                title="Private Mode active"
-                                description="Frames, Preview Samples, and Job state remain in memory or ephemeral random directories and leave 0 SQLite records."
+                                title={t("private")}
+                                description={t("privacy")}
                               />
                             )}
 
@@ -1479,6 +1689,8 @@ export default function WorkbenchPage({
                                 <MaskEditorCanvas
                                   frameDataUrl={frameDataUrl}
                                   maskRegions={maskRegions}
+                                  keepZones={keepZones}
+                                  keepMode={keepMode}
                                   selectedRegionIndex={selectedRegionIndex}
                                   onAddRegion={handleAddMaskRegion}
                                   onSelectRegion={setSelectedRegionIndex}
@@ -1487,10 +1699,10 @@ export default function WorkbenchPage({
                                   <HStack gap={3} vAlign="end">
                                     <StackItem size="fill">
                                       <Slider
-                                        label="Frame inspection timestamp"
+                                        label={t("frame")}
                                         value={frameTimestampMs}
                                         min={0}
-                                        max={Math.max(1, durationMs - 100)}
+                                        max={Math.max(1, durationMs - 1)}
                                         step={100}
                                         valueDisplay="text"
                                         formatValue={(val) =>
@@ -1506,12 +1718,12 @@ export default function WorkbenchPage({
                                       />
                                     </StackItem>
                                     <Button
-                                      label="Extract Frame"
+                                      label={t("extract")}
                                       size="sm"
                                       variant="secondary"
                                       isLoading={isExtractingFrame}
                                       onClick={() =>
-                                        handleExtractFrame(frameTimestampMs)
+                                        setFrameRequest(n => n + 1)
                                       }
                                     />
                                   </HStack>
@@ -1555,12 +1767,12 @@ export default function WorkbenchPage({
                                 size="sm"
                                 hasDivider={false}
                               >
-                                <Tab label="Job Queue" value="queue" />
-                                <Tab label="Output Artifacts" value="outputs" />
-                                <Tab label="Activity" value="activity" />
+                                <Tab label={t("queue")} value="queue" />
+                                <Tab label={t("outputs")} value="outputs" />
+                                <Tab label={t("activity")} value="activity" />
                               </TabList>
                               <Button
-                                label="Refresh jobs"
+                                label={t("refresh")}
                                 size="sm"
                                 variant="ghost"
                                 isIconOnly
@@ -1573,8 +1785,7 @@ export default function WorkbenchPage({
                               {activeDrawerTab === "queue" &&
                                 (jobs.length === 0 ? (
                                   <EmptyState
-                                    title="No Jobs submitted yet"
-                                    description="Configure Source Media, Mask Regions, and Output Folder to run a LaMa watermark removal Job."
+                                    title={t("empty")}
                                     isCompact
                                   />
                                 ) : (
@@ -1608,7 +1819,7 @@ export default function WorkbenchPage({
                                               />
                                               {job.private_mode && (
                                                 <Badge
-                                                  label="Private"
+                                                  label={t("private")}
                                                   variant="purple"
                                                 />
                                               )}
@@ -1657,7 +1868,7 @@ export default function WorkbenchPage({
                                               )}
                                               {job.state === "running" && (
                                                 <Button
-                                                  label="Cancel"
+                                                  label={t("cancel")}
                                                   size="sm"
                                                   variant="destructive"
                                                   icon={
@@ -1680,11 +1891,11 @@ export default function WorkbenchPage({
                                             >
                                               Stages:{" "}
                                               {job.stage_order
-                                                .map(stageLabel)
+                                                .map(stage => t(stageNames[stage]))
                                                 .join(" -> ")}
                                               {job.completed_stages.length > 0
                                                 ? ` · Checkpoints: ${job.completed_stages
-                                                    .map(stageLabel)
+                                                    .map(stage => t(stageNames[stage]))
                                                     .join(", ")}`
                                                 : ""}
                                             </Text>
@@ -1783,7 +1994,7 @@ export default function WorkbenchPage({
                                             />
                                             {entry.privateMode && (
                                               <Badge
-                                                label="Private"
+                                                label={t("private")}
                                                 variant="purple"
                                               />
                                             )}
@@ -1840,22 +2051,22 @@ export default function WorkbenchPage({
                               style={styles.propertiesPanel}
                             >
                               <SegmentedControl
-                                label="Inspector sections"
+                                label={t("inspector")}
                                 value={activeInspectorTab}
                                 onChange={setActiveInspectorTab}
                                 size="sm"
                                 layout="fill"
                               >
                                 <SegmentedControlItem
-                                  label="Export"
+                                  label={t("export")}
                                   value="export"
                                 />
                                 <SegmentedControlItem
-                                  label="Pipeline"
+                                  label={t("pipeline")}
                                   value="pipeline"
                                 />
                                 <SegmentedControlItem
-                                  label="Subtitles"
+                                  label={t("subtitles")}
                                   value="subtitles"
                                 />
                               </SegmentedControl>
@@ -1872,15 +2083,15 @@ export default function WorkbenchPage({
                                         level={3}
                                         accessibilityLevel={2}
                                       >
-                                        Hardware Tier
+                                        {t("tier")}
                                       </Heading>
                                       <Badge
                                         label={
                                           hardwareTierInfo
                                             ? hardwareTierInfo.detected
                                               ? hardwareTierInfo.tier_label
-                                              : `${hardwareTierInfo.tier_label} (Fallback)`
-                                            : "Detecting"
+                                              : `${hardwareTierInfo.tier_label} (${t("fallback")})`
+                                            : t("detecting")
                                         }
                                         variant={
                                           hardwareTierInfo?.detected
@@ -1893,11 +2104,22 @@ export default function WorkbenchPage({
                                       <Text type="supporting" color="secondary">
                                         {hardwareTierInfo.detected
                                           ? `GPU VRAM: ${hardwareTierInfo.total_vram_mb} MiB total · ${hardwareTierInfo.available_vram_mb} MiB free`
-                                          : "GPU telemetry unavailable; conservative VRAM tier presets ready."}
+                                          : t("tierMissing")}
                                       </Text>
                                     )}
+                                    <Text>{t("hardware")}</Text>
+                                    <Text type="supporting" color="secondary">
+                                      {t("memory")} · {resources?.detected
+                                        ? (resources.available_vram_mb / 1024).toFixed(1) + " / " + resources.total_ram_gb + " GB"
+                                        : t("unknown")}
+                                    </Text>
+                                    <HStack gap={1} wrap="wrap">
+                                      {(["fast", "balanced", "max_quality"] as const).map(goal => (
+                                        <Button key={goal} label={t(goal)} size="sm" variant="secondary" onClick={() => applyPreset(goal)} />
+                                      ))}
+                                    </HStack>
                                     <Button
-                                      label="Apply Tier Presets"
+                                      label={t("apply")}
                                       size="sm"
                                       variant="secondary"
                                       icon={
@@ -1916,13 +2138,13 @@ export default function WorkbenchPage({
                                         level={3}
                                         accessibilityLevel={2}
                                       >
-                                        Active Pipeline
+                                        {t("active")}
                                       </Heading>
                                       <Badge
                                         label={
                                           missingActiveEngines.length === 0
-                                            ? "Ready"
-                                            : "Install needed"
+                                            ? t("ready")
+                                            : t("required")
                                         }
                                         variant={
                                           missingActiveEngines.length === 0
@@ -1936,16 +2158,16 @@ export default function WorkbenchPage({
                                         ...activeStageOrder.map((stage, idx) => {
                                           const eid =
                                             selectedEngineIdForStage(stage);
-                                          return `${idx + 1}. ${STAGE_TITLES[stage]} (${ENGINE_LABELS[eid] ?? eid})`;
+                                          return `${idx + 1}. ${t(stageNames[stage])} (${ENGINE_LABELS[eid] ?? eid})`;
                                         }),
                                         ...(subtitleEnabled
                                           ? [`STT (${sttEngineId})`]
                                           : []),
-                                      ].join(" -> ") || "No active stages"}
+                                      ].join(" -> ") || t("inactive")}
                                     </Text>
                                     {missingActiveEngines.length > 0 && (
                                       <Button
-                                        label="Open Engine Settings"
+                                        label={t("engines")}
                                         size="sm"
                                         variant="secondary"
                                         icon={
@@ -1962,7 +2184,7 @@ export default function WorkbenchPage({
                                   <Divider />
 
                                   <Selector
-                                    label="Final NVENC Codec"
+                                    label={t("codec")}
                                     value={codec}
                                     onChange={(val) => {
                                       if (
@@ -1977,24 +2199,45 @@ export default function WorkbenchPage({
                                   />
 
                                   <MetadataList style={styles.metadataCompact}>
-                                    <MetadataListItem label="Intermediate">
-                                      FFV1 lossless Checkpoint (.mkv)
-                                    </MetadataListItem>
-                                    <MetadataListItem label="Audio">
-                                      Lossless passthrough (stream copy)
+                                    <MetadataListItem label={t("audio")}>
+                                      {t("passthrough")}
                                     </MetadataListItem>
                                   </MetadataList>
 
                                   <VStack gap={2}>
+                                    <Selector label={t("checkpoint")} value={checkpointMode}
+                                      options={[
+                                        { value: "lossless_ffv1", label: t("lossless") },
+                                        { value: "near_lossless_nvenc", label: t("near") },
+                                      ]}
+                                      onChange={value => persist({
+                                        checkpointMode: value === "near_lossless_nvenc" ? value : "lossless_ffv1",
+                                      })}
+                                    />
+                                    <Selector label={t("power")} value={powerEventsReady ? powerAction : "none"}
+                                      isDisabled={!powerEventsReady}
+                                      disabledMessage={t("unsupported")}
+                                      options={ (["none", "sleep", "shutdown"] as const).map(value => ({ value, label: t(value) })) }
+                                      onChange={value => persist({ powerAction: value as PowerAction })}
+                                    />
+                                    {powerEventsReady && powerAction !== "none" && (
+                                      <Switch label={t("successOnly")} value={onlyIfAllSucceeded}
+                                        onChange={value => persist({ onlyIfAllSucceeded: value })}
+                                      />
+                                    )}
+                                    <Switch label={t("same")} value={sameAsSource}
+                                      onChange={value => persist({ sameAsSource: value })}
+                                    />
                                     <TextInput
-                                      label="Output Folder"
-                                      value={outputDirectory}
+                                      isDisabled={sameAsSource}
+                                      label={t("output")}
+                                      value={sameAsSource ? sourceDirectory(sourcePath) : outputDirectory}
                                       onChange={setOutputDirectory}
-                                      placeholder="Dedicated Output Artifact directory"
+                                      placeholder={t("output")}
                                       size="sm"
                                     />
                                     <Button
-                                      label="Choose Output Folder"
+                                      label={t("choose")}
                                       size="sm"
                                       variant="secondary"
                                       icon={
@@ -2003,6 +2246,7 @@ export default function WorkbenchPage({
                                           size="xsm"
                                         />
                                       }
+                                      isDisabled={sameAsSource}
                                       onClick={handleBrowseOutputDir}
                                     />
                                   </VStack>
@@ -2011,8 +2255,8 @@ export default function WorkbenchPage({
 
                                   <VStack gap={2}>
                                     <Switch
-                                      label="Private Mode (no history)"
-                                      description="Leaves 0 SQLite records and auto-cleans random temp workspaces."
+                                      label={t("private")}
+                                      description={t("privacy")}
                                       value={privateMode}
                                       onChange={onPrivateModeChange}
                                       labelPosition="start"
@@ -2025,7 +2269,7 @@ export default function WorkbenchPage({
                                           size="sm"
                                         />
                                         <Badge
-                                          label="Private Mode Enabled"
+                                          label={t("private")}
                                           variant="purple"
                                         />
                                       </HStack>
@@ -2038,14 +2282,15 @@ export default function WorkbenchPage({
                                     style={styles.propertyActions}
                                   >
                                     <Button
-                                      label="Run Job"
+                                      label={t("run")}
                                       variant="primary"
                                       icon={<Icon icon={PlayIcon} size="sm" />}
                                       isLoading={isSubmittingJob}
+                                      isDisabled={isProbing || isSubmittingJob}
                                       onClick={handleSubmitJob}
                                     />
                                     <Button
-                                      label="Preview Sample (1-5s)"
+                                      label={t("preview")}
                                       variant="secondary"
                                       icon={<Icon icon={EyeIcon} size="sm" />}
                                       isLoading={isRunningPreview}
@@ -2054,7 +2299,7 @@ export default function WorkbenchPage({
                                       }
                                       tooltip={
                                         hasRunningJob
-                                          ? "Wait for the active GPU Job to finish before running Preview Sample"
+                                          ? t("busy")
                                           : undefined
                                       }
                                       onClick={handleRunPreviewSample}
@@ -2065,10 +2310,10 @@ export default function WorkbenchPage({
                                 <VStack gap={3}>
                                   <HStack hAlign="between" vAlign="center">
                                     <Heading level={3} accessibilityLevel={2}>
-                                      Stage Order
+                                      {t("order")}
                                     </Heading>
                                     <Button
-                                      label="Default Order"
+                                      label={t("defaultOrder")}
                                       size="sm"
                                       variant="ghost"
                                       onClick={handleRestoreDefaultOrder}
@@ -2078,13 +2323,13 @@ export default function WorkbenchPage({
                                   {hardwareTierInfo && (
                                     <HStack hAlign="between" vAlign="center">
                                       <Text type="supporting" color="secondary">
-                                        Tier: {hardwareTierInfo.tier_label}
+                                        {t("tier")} · {hardwareTierInfo.tier_label}
                                         {hardwareTierInfo.detected
                                           ? ` (${hardwareTierInfo.total_vram_mb} MiB)`
                                           : " (Fallback)"}
                                       </Text>
                                       <Button
-                                        label="Apply Tier Presets"
+                                        label={t("apply")}
                                         size="sm"
                                         variant="secondary"
                                         onClick={handleApplyTierPresets}
@@ -2095,7 +2340,7 @@ export default function WorkbenchPage({
                                   <Divider />
 
                                   {stageOrder.map((stage, index) => {
-                                    const title = STAGE_TITLES[stage];
+                                    const title = t(stageNames[stage]);
                                     const activeEngineId =
                                       selectedEngineIdForStage(stage);
                                     const activeEngineName =
@@ -2116,11 +2361,6 @@ export default function WorkbenchPage({
                                               label={`${index + 1}. ${title}`}
                                               description={`${activeEngineName} (${activeEngineId})`}
                                               value={isEnabled}
-                                              isDisabled={
-                                                isEnabled &&
-                                                !subtitleEnabled &&
-                                                activeStageOrder.length <= 1
-                                              }
                                               onChange={(checked) =>
                                                 handleToggleStage(
                                                   stage,
@@ -2132,7 +2372,7 @@ export default function WorkbenchPage({
                                           </StackItem>
                                           <HStack gap={1} vAlign="center">
                                             <Button
-                                              label={`Move ${title} up`}
+                                              label={t("up") + " · " + title}
                                               size="sm"
                                               variant="ghost"
                                               isIconOnly
@@ -2148,7 +2388,7 @@ export default function WorkbenchPage({
                                               }
                                             />
                                             <Button
-                                              label={`Move ${title} down`}
+                                              label={t("down") + " · " + title}
                                               size="sm"
                                               variant="ghost"
                                               isIconOnly
@@ -2178,17 +2418,17 @@ export default function WorkbenchPage({
                                                 type="supporting"
                                                 color="secondary"
                                               >
-                                                Status:{" "}
+                                                {t("status")}{" "}
                                                 {engineItem?.installed
-                                                  ? "Installed"
-                                                  : "Install required"}
+                                                  ? t("installed")
+                                                  : t("required")}
                                               </Text>
                                               {engineItem && (
                                                 <Text
                                                   type="supporting"
                                                   color="secondary"
                                                 >
-                                                  Min VRAM:{" "}
+                                                  {t("minVram")}{" "}
                                                   {engineItem.min_vram_mb} MB
                                                 </Text>
                                               )}
@@ -2197,12 +2437,13 @@ export default function WorkbenchPage({
                                             {stage === "watermark_removal" && (
                                               <VStack gap={2}>
                                                 <Selector
-                                                  label="Watermark Engine"
+                                                  label={t("watermarkEngine")}
                                                   value={watermarkEngineId}
                                                   onChange={(val) => {
                                                     if (
                                                       val ===
                                                         "watermark-lama" ||
+                                                      val === "watermark-propainterx" ||
                                                       val ===
                                                         "watermark-diffueraser"
                                                     ) {
@@ -2214,16 +2455,19 @@ export default function WorkbenchPage({
                                                   }
                                                   size="sm"
                                                 />
-                                                <Text
-                                                  type="supporting"
-                                                  color="secondary"
-                                                >
-                                                  Mask Regions configured:{" "}
-                                                  {maskRegions.length} (edit in
-                                                  left panel)
-                                                </Text>
+                                                <Text>{t("mask")} · {maskRegions.length}</Text>
+                                                {isPainter && (
+                                                  <>
+                                                    <Switch label={t("keep")} value={keepMode} onChange={changeMode} />
+                                                    <DetectionOptions value={detection} onChange={setDetection} missingTargets={!autoDetect} />
+                                                    <PainterOptions value={painter} onChange={value => {
+                                                      hasManualPresetEditsRef.current = true;
+                                                      setPainterEdits(value);
+                                                    }} />
+                                                  </>
+                                                )}
                                                 <NumberInput
-                                                  label="Crop padding"
+                                                  label={t("crop")}
                                                   value={cropPadding}
                                                   onChange={(val) => {
                                                     hasManualPresetEditsRef.current = true;
@@ -2297,7 +2541,7 @@ export default function WorkbenchPage({
                                                   </VStack>
                                                 )}
                                                 <Switch
-                                                  label="Dry-run inpaint (no weights)"
+                                                  label={t("dryWatermark")}
                                                   value={dryRunInpaint}
                                                   onChange={setDryRunInpaint}
                                                   labelPosition="start"
@@ -2310,7 +2554,7 @@ export default function WorkbenchPage({
                                             {stage === "mosaic_restoration" && (
                                               <VStack gap={2}>
                                                 <Selector
-                                                  label="Mosaic Engine"
+                                                  label={t("mosaicEngine")}
                                                   value={mosaicEngineId}
                                                   onChange={(val) => {
                                                     if (
@@ -2383,8 +2627,8 @@ export default function WorkbenchPage({
                                                   </VStack>
                                                 )}
                                                 <Switch
-                                                  label="Skip pre-check (--skip-check)"
-                                                  description="이미 복원되었거나 얇은 모자이크로 판정되어 건너뛰는 영상도 강제로 복원합니다."
+                                                  label={t("skipCheck")}
+                                                  description={t("skipNote")}
                                                   value={mosaicSkipCheck}
                                                   onChange={setMosaicSkipCheck}
                                                   labelPosition="start"
@@ -2392,7 +2636,7 @@ export default function WorkbenchPage({
                                                   size="sm"
                                                 />
                                                 <Switch
-                                                  label="Dry-run restore (no weights)"
+                                                  label={t("dryMosaic")}
                                                   value={dryRunRestore}
                                                   onChange={setDryRunRestore}
                                                   labelPosition="start"
@@ -2405,11 +2649,12 @@ export default function WorkbenchPage({
                                             {stage === "upscaling" && (
                                               <VStack gap={2}>
                                                 <Selector
-                                                  label="Upscale Engine"
+                                                  label={t("upscaleEngine")}
                                                   value={upscaleEngineId}
                                                   onChange={(val) => {
                                                     if (
                                                       val === "upscale-tspan" ||
+                                                      val === "upscale-flashvsr-plus" ||
                                                       val ===
                                                         "upscale-seedvr2-3b" ||
                                                       val ===
@@ -2436,7 +2681,7 @@ export default function WorkbenchPage({
                                                   }
                                                   size="sm"
                                                 />
-                                                <Selector
+                                                {upscaleEngineId !== "upscale-flashvsr-plus" && <Selector
                                                   label="Upscale Factor"
                                                   value={String(tspanScale)}
                                                   onChange={(val) => {
@@ -2454,9 +2699,10 @@ export default function WorkbenchPage({
                                                   }}
                                                   options={SCALE_OPTIONS}
                                                   size="sm"
-                                                />
-                                                {upscaleEngineId ===
-                                                "upscale-tspan" ? (
+                                                />}
+                                                {upscaleEngineId === "upscale-flashvsr-plus" ? (
+                                                  <FlashOptions value={flash} onChange={setFlash} />
+                                                ) : upscaleEngineId === "upscale-tspan" ? (
                                                   <VStack gap={2}>
                                                     <NumberInput
                                                       label="Tile size"
@@ -2566,7 +2812,7 @@ export default function WorkbenchPage({
                                                         setSeedDecodeTile(val);
                                                       }}
                                                       min={128}
-                                                      max={2048}
+                                                      max={512}
                                                       step={64}
                                                       units="px"
                                                       size="sm"
@@ -2637,7 +2883,7 @@ export default function WorkbenchPage({
                                                   </VStack>
                                                 )}
                                                 <Switch
-                                                  label="Dry-run upscale (bicubic)"
+                                                  label={t("dryUpscale")}
                                                   value={dryRunUpscale}
                                                   onChange={setDryRunUpscale}
                                                   labelPosition="start"
@@ -2655,7 +2901,7 @@ export default function WorkbenchPage({
 
                                   <List density="compact">
                                     <ListItem
-                                      label="Final Encode"
+                                      label={t("encode")}
                                       description={`NVENC ${codec.toUpperCase()} + original audio passthrough`}
                                       startContent={
                                         <Icon icon={FilmIcon} size="sm" />
@@ -2665,7 +2911,7 @@ export default function WorkbenchPage({
 
                                   {missingActiveEngines.length > 0 && (
                                     <Button
-                                      label="Install Missing Engines"
+                                      label={t("installMissing")}
                                       size="sm"
                                       variant="secondary"
                                       icon={
@@ -2683,7 +2929,7 @@ export default function WorkbenchPage({
                                     Subtitle & Dual Translation
                                   </Heading>
                                   <Switch
-                                    label="Enable STT & Subtitles"
+                                    label={t("enableSubtitles")}
                                     description="Works alongside video Stages or as a standalone subtitle-only Job."
                                     value={subtitleEnabled}
                                     onChange={setSubtitleEnabled}
@@ -2741,7 +2987,7 @@ export default function WorkbenchPage({
                                         value={remoteProfileId}
                                         onChange={(val) => {
                                           setRemoteProfileId(val ?? "");
-                                          setApprovePrivateRemote(false);
+                                          setRemoteApproval(null);
                                         }}
                                         options={remoteProfileOptions}
                                         size="sm"
@@ -2761,7 +3007,7 @@ export default function WorkbenchPage({
                                         value={localOnly}
                                         onChange={(checked) => {
                                           setLocalOnly(checked);
-                                          setApprovePrivateRemote(false);
+                                          setRemoteApproval(null);
                                         }}
                                         labelPosition="start"
                                         labelSpacing="spread"
@@ -2787,12 +3033,15 @@ export default function WorkbenchPage({
                                           <Banner
                                             status="warning"
                                             title="Remote translation blocked in Private Mode"
-                                            description="Private Mode blocks remote API calls by default. Explicitly approve below to allow this origin for this Job only (not saved)."
+                                            description={batch.length > 1 ? t("privateBatch") : "Allow this destination for one job only: " + (remoteOrigin ?? "Invalid HTTPS origin")}
                                           />
                                           <Switch
                                             label="Allow Remote Translation for This Job Only (Not Saved)"
-                                            value={approvePrivateRemote}
-                                            onChange={setApprovePrivateRemote}
+                                            value={!!approval}
+                                            isDisabled={!remoteOrigin || batch.length > 1 || !sourcePath.trim() || isSubmittingJob}
+                                            onChange={enabled => setRemoteApproval(enabled && remoteOrigin ? {
+                                              profileId: remoteProfileId, origin: remoteOrigin, source: sourcePath.trim(), id: crypto.randomUUID(),
+                                            } : null)}
                                             labelPosition="start"
                                             labelSpacing="spread"
                                             size="sm"

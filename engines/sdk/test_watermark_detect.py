@@ -1,0 +1,241 @@
+import importlib.util
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+import watermark_detect as wm
+from watermark_detect import Detection, EngineFailure
+
+
+def config(**kwargs):
+    return wm.parse_auto_detect({"enabled": True, **kwargs})
+
+
+class WatermarkTests(unittest.TestCase):
+    def test_bounds(self):
+        self.assertEqual(wm.normalize_box([0, 0, 1, 1]), (0, 0, 1, 1))
+        self.assertEqual(wm.normalize_box([-.25, .75, .5, .5], clamp=True), (0, .75, .25, .25))
+        for box in (None, [], [0, 0, 1], [0, 0, 1, True], [0, 0, 0, 1], [0, 0, -1, 1],
+                    [0, 0, 1, float("nan")], [0, float("inf"), 1, 1], [.8, 0, .3, 1]):
+            with self.subTest(box=box), self.assertRaises(EngineFailure):
+                wm.normalize_box(box)
+        with self.assertRaises(EngineFailure):
+            wm.normalize_box([2, 0, 1, 1], clamp=True)
+
+    def test_invalid_options(self):
+        for patch_data in ({"enabled": 1}, {"sample_interval_frames": 0}, {"padding_px": -1},
+                           {"dilate_px": False}, {"min_iou": 1.1}, {"max_track_distance": -.1},
+                           {"keep_zone_overlap_threshold": float("nan")}, {"model_id": ""},
+                           {"backend": "fake"}, {"prompts": "logo"}, {"target_texts": ["re:["]},
+                           {"preserve_texts": [None]}, {"dry_run_detections": {"-1": []}},
+                           {"dry_run_detections": [{"box": [0, 0, 1, 1], "text": 1}]}):
+            with self.subTest(options=patch_data), self.assertRaises(EngineFailure) as failure:
+                config(**patch_data)
+            self.assertEqual(failure.exception.code, "INVALID_INPUT")
+
+    def test_text_priority_and_final_preservation(self):
+        cfg = config(target_texts=["A.B", r"re:^wm\d+$"], preserve_texts=["re:subtitle", "wm2"])
+        items = [Detection((i/8, 0, .125, .5), text) for i, text in
+                 enumerate(("a.b", "axb", "WM1", "wm2", "A.B Subtitle", "unrelated"))]
+        selected, keep = wm.select(items, cfg, [])
+        self.assertEqual(selected, [items[0], items[2]])
+        mask = wm.render_mask(80, 20, [(0, 0, 1, 1)], selected, [], cfg, 4, keep)
+        self.assertFalse(mask[:10, 30:50].any())
+        self.assertTrue(mask[10:, :].all())
+
+    def test_threshold_inclusive_and_clear_after_expansion(self):
+        cfg = config(backend="dry_run", padding_px=5, dilate_px=3)
+        d = Detection((0, 0, 1, 1))
+        partial = wm.render_mask(80, 20, [], [d], [(0, 0, .15, 1)], cfg)
+        self.assertFalse(partial[:, :12].any())
+        self.assertTrue(partial[:, 12:].all())
+        edge = Detection((0, 0, .5, 1))
+        clipped = wm.render_mask(80, 20, [], [edge], [(0, 0, .075, 1)], cfg)
+        self.assertFalse(clipped[:, 40:].any())
+        zones = [(0, 0, .125, 1)]
+        self.assertEqual(wm.select([d], cfg, zones)[0], [d])
+        mask = wm.render_mask(80, 20, [d.box], [d], zones, cfg, 4)
+        self.assertFalse(mask[:, :10].any())
+        self.assertTrue(mask[:, 10:].all())
+        small = Detection((.25, .25, .25, .25))
+        mask = wm.render_mask(80, 40, [], [small], zones, cfg, 4)
+        self.assertFalse(mask[:, :10].any())
+        self.assertTrue(mask[0, 10:52].all())
+        self.assertFalse(mask[:, 52:].any())
+
+    def test_motion_until_keep_zone(self):
+        cfg = config(backend="dry_run")
+        zones = [(.5, 0, .25, 1)]
+        a, b = [wm.select([Detection((x, .25, .0625, .125))], cfg, zones)[0]
+                for x in (.25, .5)]
+        masks = [wm.render_mask(160, 80, [], wm.interpolate(a, b, i / 4, cfg), zones, cfg)
+                 for i in range(5)]
+        self.assertEqual([np.count_nonzero(mask) for mask in masks], [100, 100, 100, 100, 0])
+        self.assertFalse(any(mask[:, 80:120].any() for mask in masks))
+
+    def test_auto_requires_targets_or_manual_mask(self):
+        for backend in ("auto", "florence2"):
+            for items in ([], ["   "]):
+                with self.assertRaises(EngineFailure) as failure:
+                    config(backend=backend, target_texts=items, prompts=items)
+                self.assertEqual(failure.exception.code, "INVALID_INPUT")
+            for field in ("target_texts", "prompts"):
+                self.assertTrue(config(backend=backend, **{field: ["logo"]})["enabled"])
+            self.assertTrue(wm.parse_auto_detect({"enabled": True, "backend": backend},
+                                                 has_manual_mask=True)["enabled"])
+        with self.assertRaises(EngineFailure):
+            config(preserve_texts=["subtitle"])
+
+    def test_ocr_requires_explicit_targets_and_excludes_subtitles(self):
+        subtitle = Detection((0, 0, .5, .5), "subtitle")
+        with patch.object(wm, "_ocr", return_value=lambda *_: [subtitle]) as ocr:
+            for prompts in ([], ["logo"]):
+                with self.assertRaises(EngineFailure) as failure:
+                    cfg = config(backend="ocr", prompts=prompts, target_texts=[])
+                    wm.make_detector(cfg, private_mode=True, allow_download=False)
+                self.assertEqual(failure.exception.code, "INVALID_INPUT")
+                self.assertIn("target_texts", str(failure.exception))
+            ocr.assert_not_called()
+            cfg = config(backend="ocr", target_texts=["logo"])
+            detect = wm.make_detector(cfg, private_mode=True, allow_download=False)
+            for i in range(5):
+                selected, _ = wm.select(detect(i, None), cfg, [])
+                self.assertFalse(wm.render_mask(60, 40, [], selected, [], cfg).any())
+            logo = Detection((.5, 0, .5, .5), "logo")
+            self.assertEqual(wm.select([subtitle, logo], cfg, [])[0], [logo])
+
+    def test_visual_prompt_cannot_fall_back_to_unrestricted_ocr(self):
+        cfg = config(prompts=["logo"])
+        with patch.object(wm, "_florence", side_effect=EngineFailure("UNSUPPORTED", "fixture")), \
+             patch.object(wm, "_ocr", return_value=lambda *_: [Detection((0, 0, 1, 1), "subtitle")]) as ocr:
+            with self.assertRaises(EngineFailure):
+                wm.make_detector(cfg, private_mode=True, allow_download=False)
+            ocr.assert_not_called()
+
+    def test_interpolation_matches_once_by_distance_and_iou(self):
+        cfg = config(backend="dry_run")
+        a = Detection((0, 0, .125, .125))
+        b = Detection((.25, 0, .125, .125))
+        c = Detection((.5, .5, .25, .25))
+        d = Detection((.625, .5, .25, .25))
+        middle = wm.interpolate([a, c], [d, b], .5, cfg)
+        self.assertCountEqual([v.box[0] for v in middle], [.125, .5625])
+        self.assertEqual(len(wm.interpolate([a, a], [b], .5, cfg)), 1)
+        self.assertEqual(wm.interpolate([a], [d], .5, cfg), [])
+        self.assertEqual(len(wm.interpolate([c], [d], .5, config(backend="dry_run", max_track_distance=0))), 1)
+        zones = [(.125, 0, .125, .125)]
+        self.assertFalse(wm.render_mask(80, 80, [], wm.interpolate([a], [b], .5, cfg),
+                                        zones, cfg, 10).any())
+
+    def test_dry_run_and_disabled(self):
+        cfg = config(backend="dry_run", dry_run_detections={"4": [{"box": [0, 0, 1, 1], "text": "A"}]})
+        detect = wm.make_detector(cfg, private_mode=True, allow_download=False)
+        self.assertEqual(detect(4, None), [Detection((0, 0, 1, 1), "A")])
+        self.assertEqual(detect(5, None), [])
+        cfg["enabled"] = False
+        self.assertEqual(wm.make_detector(cfg, private_mode=False, allow_download=True)(4, None), [])
+
+    def test_missing_model_before_heavy_import(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {"torch": None}):
+            for private, download in ((True, True), (False, False)):
+                with self.assertRaises(EngineFailure) as failure:
+                    wm.make_detector(config(backend="florence2", model_id=tmp, prompts=["logo"]),
+                                     private_mode=private, allow_download=download)
+                self.assertEqual(failure.exception.code, "MODEL_MISSING")
+
+    def test_unsupported_and_auto_fallback(self):
+        with patch.dict(sys.modules, {"torch": None, "rapidocr_onnxruntime": None, "easyocr": None}):
+            for backend in ("florence2", "ocr"):
+                with self.assertRaises(EngineFailure) as failure:
+                    wm.make_detector(config(backend=backend, target_texts=["logo"]), private_mode=False, allow_download=True)
+                self.assertEqual(failure.exception.code, "UNSUPPORTED")
+        rapid = Mock()
+        rapid.RapidOCR.return_value.return_value = ([[[[0, 0], [4, 0], [4, 2], [0, 2]], "abc", .9]], [])
+        with patch.dict(sys.modules, {"torch": None, "rapidocr_onnxruntime": rapid}):
+            detect = wm.make_detector(config(target_texts=["abc"]), private_mode=False, allow_download=True)
+            self.assertEqual(detect(0, np.zeros((4, 8, 3), np.uint8)), [Detection((0, 0, .5, .5), "abc")])
+
+    def test_easyocr_download_guard(self):
+        easy = Mock()
+        easy.__spec__ = Mock()
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(wm.os.environ, {"EASYOCR_MODULE_PATH": tmp}):
+            with patch.dict(sys.modules, {"rapidocr_onnxruntime": None, "easyocr": easy}):
+                with self.assertRaises(EngineFailure) as failure:
+                    wm.make_detector(config(backend="ocr", target_texts=["logo"]), private_mode=False, allow_download=False)
+                self.assertEqual(failure.exception.code, "MODEL_MISSING")
+                easy.Reader.assert_not_called()
+                weights = Path(tmp) / "model"
+                weights.mkdir()
+                for name in ("craft_mlt_25k.pth", "english_g2.pth"):
+                    (weights / name).write_bytes(b"fixture")
+                wm.make_detector(config(backend="ocr", target_texts=["logo"]), private_mode=True, allow_download=True)
+                easy.Reader.assert_called_once_with(["en"], download_enabled=False)
+
+    def test_florence_tasks(self):
+        transformers, torch = Mock(), Mock()
+        torch.inference_mode.return_value = lambda fn: fn
+        processor = transformers.AutoProcessor.from_pretrained.return_value
+        processor.return_value.to.return_value = {}
+        processor.batch_decode.return_value = ["generated"]
+        processor.post_process_generation.return_value = {
+            "<CAPTION_TO_PHRASE_GROUNDING>": {"bboxes": [[0, 0, 4, 2]], "labels": ["logo"]},
+            "<OCR_WITH_REGION>": {"quad_boxes": [[0, 0, 4, 0, 4, 2, 0, 2]], "labels": ["abc"]},
+        }
+        with patch.dict(sys.modules, {"transformers": transformers, "torch": torch}):
+            detect = wm.make_detector(config(prompts=["logo"], target_texts=["abc"]),
+                                      private_mode=False, allow_download=True)
+            results = detect(0, np.zeros((4, 8, 3), np.uint8))
+            self.assertEqual([d.text for d in results], ["logo", "abc"])
+            self.assertEqual(results[1].box, (0, 0, .5, .5))
+            subtitle = Detection((.5, 0, .5, .5), "subtitle")
+            selected, keep = wm.select([results[0], subtitle], config(prompts=["logo"], preserve_texts=["subtitle"]), [])
+            self.assertEqual(selected, [results[0]])
+            self.assertEqual(keep, [Detection(subtitle.box)])
+            self.assertEqual(wm.select([subtitle], config(target_texts=["logo"]), [])[0], [])
+
+
+class ProPainterAdapterTests(unittest.TestCase):
+    def test_cli_mask_and_compositing(self):
+        import cv2
+        path = Path(__file__).resolve().parents[1] / "watermark-propainterx" / "entrypoint.py"
+        spec = importlib.util.spec_from_file_location("propainterx", path)
+        engine = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"hinomo_ipc": Mock()}), patch.object(sys, "path", sys.path.copy()):
+            spec.loader.exec_module(engine)
+
+        def simulate(session, args, cwd, offline):
+            self.assertTrue(offline)
+            self.assertIn("--no-fp16", args)
+            self.assertEqual(args[args.index("--mask_dilation")+1], "0")
+            masks = Path(args[args.index("-m")+1])
+            target = Path(args[args.index("-o")+1]) / "input" / "frames"
+            target.mkdir(parents=True)
+            for i, png in enumerate(sorted(masks.glob("*.png"))):
+                mask = cv2.imread(str(png), 0)
+                self.assertEqual(np.count_nonzero(mask), 100)
+                self.assertTrue(cv2.imwrite(str(target / f"{i:04}.png"), np.full((*mask.shape, 3), 255, np.uint8)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in engine.WEIGHTS:
+                (root / name).write_bytes(b"fixture")
+            params = dict(crop_padding=3, dry_run_inpaint=False, fp16=False, neighbor_length=10,
+                          ref_stride=10, subvideo_length=80, raft_iter=20, offline=True)
+            batch = []
+            for col in (10, 40):
+                mask = np.zeros((60, 80), np.uint8)
+                mask[10:20, col:col+10] = 255
+                batch.append((np.zeros((60, 80, 3), np.uint8), mask))
+            with patch.object(engine, "run_cli", simulate):
+                engine.inpaint(Mock(cancelled=threading.Event()), batch, params, (path, root), root)
+            for frame, mask in batch:
+                np.testing.assert_array_equal(frame[:, :, 0], mask)
+
+
+if __name__ == "__main__":
+    unittest.main()

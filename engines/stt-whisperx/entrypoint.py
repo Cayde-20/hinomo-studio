@@ -8,6 +8,8 @@ import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every n
 
 import json  # noqa: E402
 import math  # noqa: E402
+import re  # noqa: E402
+from contextlib import contextmanager, redirect_stderr, redirect_stdout  # noqa: E402
 
 DEVICES = ("auto", "cuda", "cpu")
 COMPUTE_TYPES = ("float16", "int8", "int8_float16", "float32", "default")
@@ -237,6 +239,40 @@ def run_dry(session, request, av):
     return True
 
 
+@contextmanager
+def _progress_stream(session, phase, message):
+    original = sys.stderr
+
+    class Stream:
+        pending = ""
+        last = 0
+
+        def __getattr__(self, name):
+            return getattr(original, name)
+
+        def write(self, text):
+            lines = re.split(r"[\r\n]", self.pending + text)
+            self.pending = lines[-1][-512:]
+            for line in lines:
+                percent = re.search(r"(\d{1,3}(?:\.\d+)?)\s*%", line)
+                count = re.search(r"(\d{1,12})\s*/\s*(\d{1,12})", line)
+                if percent:
+                    value = int(float(percent[1]))
+                elif count and int(count[2]):
+                    value = 100 * int(count[1]) // int(count[2])
+                else:
+                    continue
+                if self.last < value <= 100 and not session.cancelled.is_set():
+                    self.last = value
+                    session.progress(phase + value, 300, message)
+            return original.write(text)
+
+    stream = Stream()
+    session.progress(phase, 300, message)
+    with redirect_stdout(stream), redirect_stderr(stream):
+        yield
+
+
 def run_whisperx(session, request, av, numpy):
     try:
         import torch
@@ -258,15 +294,15 @@ def run_whisperx(session, request, av, numpy):
     if request["diarize"]:
         raise EngineFailure("UNSUPPORTED", "speaker diarization requires an explicit Hugging Face token and is disabled by default")
 
-    session.progress(0, 3, "loading whisperx model")
     try:
-        model = whisperx.load_model(
-            request["model_id"],
-            device=device,
-            compute_type=compute_type,
-            vad_method=request["vad_method"],
-            language=request["language"],
-        )
+        with _progress_stream(session, 0, "loading whisperx model"):
+            model = whisperx.load_model(
+                request["model_id"],
+                device=device,
+                compute_type=compute_type,
+                vad_method=request["vad_method"],
+                language=request["language"],
+            )
     except Exception as error:
         if is_out_of_memory(error):
             raise
@@ -279,26 +315,27 @@ def run_whisperx(session, request, av, numpy):
     if session.cancelled.is_set():
         return False
 
-    session.progress(1, 3, "transcribing audio")
-    result = model.transcribe(audio, language=request["language"])
+    with _progress_stream(session, 100, "transcribing audio"):
+        result = model.transcribe(audio, language=request["language"], print_progress=True)
     if session.cancelled.is_set():
         return False
 
     detected_language = result.get("language") or request["language"]
     segments = result.get("segments") or []
 
-    session.progress(2, 3, "aligning subtitle timestamps")
     try:
-        align_model, metadata = whisperx.load_align_model(language_code=detected_language, device=device)
-        aligned = whisperx.align(
-            segments,
-            align_model,
-            metadata,
-            audio,
-            device=device,
-            return_char_alignments=False,
-        )
-        segments = aligned.get("segments") or segments
+        with _progress_stream(session, 200, "aligning subtitle timestamps"):
+            align_model, metadata = whisperx.load_align_model(language_code=detected_language, device=device)
+            aligned = whisperx.align(
+                segments,
+                align_model,
+                metadata,
+                audio,
+                device=device,
+                return_char_alignments=False,
+                print_progress=True,
+            )
+            segments = aligned.get("segments") or segments
     except Exception as error:
         if is_out_of_memory(error):
             raise
@@ -324,7 +361,7 @@ def run_whisperx(session, request, av, numpy):
             cues.append({"start_ms": start_ms, "end_ms": end_ms, "text": text})
 
     write_track_json(request["output"], detected_language, cues)
-    session.progress(3, 3, "transcribing and aligning audio")
+    session.progress(300, 300, "transcribing and aligning audio")
     return True
 
 

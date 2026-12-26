@@ -1,3 +1,4 @@
+import { stageNames, useTranslation } from "../lib/language";
 import { useMemo, useState, type CSSProperties } from "react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
@@ -51,7 +52,6 @@ import {
   registerByobEngine,
   saveTermDictionary,
   saveTranslationProfile,
-  stageLabel,
   uninstallEngine,
 } from "../lib/tauriBridge";
 import type {
@@ -83,12 +83,12 @@ type CategoryKey =
   | "translation_profiles"
   | "term_dictionaries";
 
-const CATEGORY_ITEMS: { key: "all" | Stage; label: string; icon: typeof CpuChipIcon }[] = [
-  { key: "all", label: "All Engines", icon: Squares2X2Icon },
-  { key: "watermark_removal", label: "Watermark Removal", icon: SparklesIcon },
-  { key: "mosaic_restoration", label: "Mosaic Restoration", icon: CpuChipIcon },
-  { key: "upscaling", label: "Upscaling", icon: ArrowsPointingOutIcon },
-  { key: "speech_recognition", label: "Speech Recognition", icon: MicrophoneIcon },
+const CATEGORY_ITEMS: { key: "all" | Stage; icon: typeof CpuChipIcon }[] = [
+  { key: "all", icon: Squares2X2Icon },
+  { key: "watermark_removal", icon: SparklesIcon },
+  { key: "mosaic_restoration", icon: CpuChipIcon },
+  { key: "upscaling", icon: ArrowsPointingOutIcon },
+  { key: "speech_recognition", icon: MicrophoneIcon },
 ];
 
 interface EngineSettingsPageProps {
@@ -113,7 +113,7 @@ export default function EngineSettingsPage({
   onAppendActivity,
 }: EngineSettingsPageProps) {
   const showToast = useToast();
-  const isNarrow = useMediaQuery("(max-width: 768px)");
+  const isNarrow = useMediaQuery("(max-width: 48rem)");
   const [mobileView, setMobileView] = useState<"nav" | "detail">("nav");
   const [activeCategory, setActiveCategory] = useState<CategoryKey>("all");
   const [busyEngineIds, setBusyEngineIds] = useState<Record<string, boolean>>(
@@ -163,27 +163,26 @@ export default function EngineSettingsPage({
     activeCategory !== "translation_profiles" &&
     activeCategory !== "term_dictionaries";
 
+  const t = useTranslation();
+  const [showPlanned, setShowPlanned] = useState(false);
+  const visibleEngines = useMemo(() => engines.filter(engine => showPlanned || engine.entrypoint || engine.byob), [showPlanned, engines]);
   const filteredEngines = useMemo(
-    () =>
-      !isEngineCategory
-        ? []
-        : activeCategory === "all"
-          ? engines
-          : engines.filter((engine) => engine.stage === activeCategory),
-    [activeCategory, engines, isEngineCategory]
+    () => visibleEngines.filter(engine =>
+      isEngineCategory && (activeCategory === "all" || engine.stage === activeCategory)
+    ),
+    [activeCategory, visibleEngines, isEngineCategory]
   );
 
   const activeCategoryLabel =
     activeCategory === "translation_profiles"
-      ? "Translation Profiles"
+      ? t("profile")
       : activeCategory === "term_dictionaries"
-        ? "Term Dictionaries"
-        : (CATEGORY_ITEMS.find((item) => item.key === activeCategory)?.label ??
-          "All Engines");
+        ? t("dictionary")
+        : t(activeCategory === "all" ? "all" : stageNames[activeCategory]);
 
   const installedCount = useMemo(
-    () => engines.filter((engine) => engine.installed).length,
-    [engines]
+    () => visibleEngines.filter((engine) => engine.installed).length,
+    [visibleEngines]
   );
 
   const handleOpenInstallDialog = (engine: EngineCatalogItem) => {
@@ -460,18 +459,18 @@ export default function EngineSettingsPage({
   const navList = (
     <VStack gap={4} style={sideNavPadding}>
       <Heading level={2} accessibilityLevel={1} style={sideNavHeading}>
-        Settings
+        {t("settings")}
       </Heading>
       <List density="spacious">
         {CATEGORY_ITEMS.map((item) => {
           const count =
             item.key === "all"
-              ? engines.length
-              : engines.filter((engine) => engine.stage === item.key).length;
+              ? visibleEngines.length
+              : visibleEngines.filter((engine) => engine.stage === item.key).length;
           return (
             <ListItem
               key={item.key}
-              label={item.label}
+              label={t(item.key === "all" ? "all" : stageNames[item.key])}
               startContent={<Icon icon={item.icon} />}
               endContent={
                 isNarrow ? (
@@ -503,7 +502,7 @@ export default function EngineSettingsPage({
       </Heading>
       <List density="spacious">
         <ListItem
-          label="Translation Profiles"
+          label={t("profile")}
           startContent={<Icon icon={LanguageIcon} />}
           endContent={
             isNarrow ? (
@@ -529,7 +528,7 @@ export default function EngineSettingsPage({
           }}
         />
         <ListItem
-          label="Term Dictionaries"
+          label={t("dictionary")}
           startContent={<Icon icon={BookOpenIcon} />}
           endContent={
             isNarrow ? (
@@ -558,7 +557,7 @@ export default function EngineSettingsPage({
       <Divider />
       <VStack gap={2} style={sideNavHeading}>
         <Text type="supporting" color="secondary">
-          Installed: {installedCount} / {engines.length} Engines
+          {t("installed")} · {installedCount} / {visibleEngines.length}
         </Text>
         <Button
           label="Refresh status"
@@ -748,7 +747,7 @@ export default function EngineSettingsPage({
                                 onClick={() => handleEditProfile(profile)}
                               />
                               <Button
-                                label="Delete"
+                                label={t("delete")}
                                 size="sm"
                                 variant="destructive"
                                 icon={<Icon icon={TrashIcon} size="xsm" />}
@@ -811,7 +810,7 @@ export default function EngineSettingsPage({
                                 onClick={() => handleEditDictionary(dictionary)}
                               />
                               <Button
-                                label="Delete"
+                                label={t("delete")}
                                 size="sm"
                                 variant="destructive"
                                 icon={<Icon icon={TrashIcon} size="xsm" />}
@@ -832,6 +831,7 @@ export default function EngineSettingsPage({
               {isEngineCategory && (
               <VStack gap={0}>
                 <Divider />
+                <Switch label={t("showPlanned")} value={showPlanned} onChange={setShowPlanned} />
                 {filteredEngines.map((engine) => {
                   const isBusy = Boolean(busyEngineIds[engine.id]);
                   const progress = installProgress[engine.id];
@@ -844,40 +844,28 @@ export default function EngineSettingsPage({
                             <VStack gap={1}>
                               <HStack gap={2} vAlign="center">
                                 <Text type="body" weight="semibold">
-                                  {engine.display_name}
+                                  {engine.id === "upscale-flashvsr-plus" ? "FlashVSR+" : engine.display_name}
                                 </Text>
-                                <Badge
-                                  label={
-                                    engine.installed
-                                      ? "Installed"
-                                      : engine.byob
-                                        ? "Not registered"
-                                        : engine.installable
-                                          ? "Not installed"
-                                          : "Planned"
-                                  }
-                                  variant={
-                                    engine.installed ? "success" : "neutral"
-                                  }
-                                />
-                                {engine.non_commercial && (
-                                  <Badge
-                                    label="Non-commercial"
-                                    variant="warning"
-                                  />
-                                )}
-                                {engine.byob && (
-                                  <Badge label="BYOB" variant="info" />
-                                )}
+                                {!engine.entrypoint && !engine.byob && <Text>{t("planned")}</Text>}
+                                {engine.non_commercial && <Badge label={t("noncommercial")} variant="warning" />}
+                                {engine.byob && <Text>BYOB</Text>}
                               </HStack>
+                              <Text type="body">
+                                {t("runtime")} · {t(engine.installed ? "installed" : "uninstalled")} · {formatBytes(engine.disk_bytes)}
+                              </Text>
+                              <Text type="body">
+                                {t("weights")} · {t(engine.weights_ready ? "ready" : engine.weights_bytes > 0 ? "incomplete" : "missing")}
+                                {" · " + formatBytes(engine.weights_bytes)}
+                              </Text>
+                              {engine.weights_note && <Text type="supporting">{engine.weights_note}</Text>}
+                              {engine.id === "watermark-propainterx" && <Banner status="warning" title={t("license")} />}
                               <Text type="supporting" color="secondary">
-                                ID: {engine.id} · Stage:{" "}
-                                {stageLabel(engine.stage)} · Min VRAM:{" "}
-                                {engine.min_vram_mb} MB · Disk:{" "}
-                                {formatBytes(engine.disk_bytes)}
+                                {engine.id} ·{" "}
+                                {t(stageNames[engine.stage])} · {t("minVram")}{" "}
+                                {engine.min_vram_mb} MB
                               </Text>
                               <Text type="supporting" color="secondary">
-                                License: {engine.license}
+                                {t("engineLicense")} · {engine.license}
                               </Text>
                               {engine.byob_path && (
                                 <Text type="supporting" color="secondary">
@@ -920,7 +908,7 @@ export default function EngineSettingsPage({
                               </>
                             ) : engine.installed ? (
                               <Button
-                                label="Uninstall"
+                                label={t("uninstall")}
                                 size="sm"
                                 variant="destructive"
                                 isLoading={isBusy}
@@ -929,7 +917,7 @@ export default function EngineSettingsPage({
                               />
                             ) : engine.installable ? (
                               <Button
-                                label="Install"
+                                label={t("install")}
                                 size="sm"
                                 variant="primary"
                                 isLoading={isBusy}
@@ -940,11 +928,11 @@ export default function EngineSettingsPage({
                               />
                             ) : (
                               <Button
-                                label="Adapter Pending"
+                                label={t("pending")}
                                 size="sm"
                                 variant="secondary"
                                 isDisabled
-                                tooltip="Engine adapter scheduled for a later milestone"
+                                tooltip={t("adapter")}
                               />
                             )}
                           </HStack>
@@ -976,7 +964,7 @@ export default function EngineSettingsPage({
                                 />
                               </StackItem>
                               <Button
-                                label="Browse"
+                                label={t("browse")}
                                 size="sm"
                                 variant="secondary"
                                 icon={<Icon icon={FolderOpenIcon} size="xsm" />}
@@ -1000,7 +988,7 @@ export default function EngineSettingsPage({
                                 onClick={() => handleRegisterByob(engine)}
                               />
                               <Button
-                                label="Cancel"
+                                label={t("cancel")}
                                 size="sm"
                                 variant="ghost"
                                 onClick={() => setExpandedByobId(null)}
@@ -1103,7 +1091,7 @@ export default function EngineSettingsPage({
           </VStack>
           <HStack hAlign="end" gap={2}>
             <Button
-              label="Cancel"
+              label={t("cancel")}
               variant="ghost"
               onClick={() => {
                 setProfileDialogOpen(false);
@@ -1206,7 +1194,7 @@ export default function EngineSettingsPage({
           </VStack>
           <HStack hAlign="end" gap={2}>
             <Button
-              label="Cancel"
+              label={t("cancel")}
               variant="ghost"
               onClick={() => setDictDialogOpen(false)}
             />
@@ -1231,7 +1219,7 @@ export default function EngineSettingsPage({
         {licenseDialogEngine && (
           <VStack gap={4}>
             <DialogHeader
-              title={`Install ${licenseDialogEngine.display_name}`}
+              title={t("install") + " · " + licenseDialogEngine.display_name}
               subtitle={`Engine ID: ${licenseDialogEngine.id}`}
               onOpenChange={(open) => {
                 if (!open) setLicenseDialogEngine(null);
@@ -1239,7 +1227,7 @@ export default function EngineSettingsPage({
             />
             <VStack gap={2}>
               <Text type="body">
-                License: {licenseDialogEngine.license}
+                {t("engineLicense")} · {licenseDialogEngine.license}
               </Text>
               <Text type="supporting" color="secondary">
                 Minimum VRAM: {licenseDialogEngine.min_vram_mb} MB. Dependencies
@@ -1260,7 +1248,9 @@ export default function EngineSettingsPage({
                   description="Real inference requires the NumZ SeedVR2 runtime package and local model weights. On 16 GB VRAM, keep VAE decode tile size at 512 or lower."
                 />
               )}
-              {licenseDialogEngine.non_commercial && (
+              {licenseDialogEngine.id === "watermark-propainterx" ? (
+                <Banner status="warning" title={t("license")} />
+              ) : licenseDialogEngine.non_commercial && (
                 <Banner
                   status="warning"
                   title="Non-commercial license"
@@ -1268,19 +1258,19 @@ export default function EngineSettingsPage({
                 />
               )}
               <CheckboxInput
-                label={`I accept the ${licenseDialogEngine.license} license terms`}
+                label={licenseDialogEngine.id === "watermark-propainterx" ? t("accept") : `I accept the ${licenseDialogEngine.license} license terms`}
                 value={licenseAccepted}
                 onChange={setLicenseAccepted}
               />
             </VStack>
             <HStack hAlign="end" gap={2}>
               <Button
-                label="Cancel"
+                label={t("cancel")}
                 variant="ghost"
                 onClick={() => setLicenseDialogEngine(null)}
               />
               <Button
-                label="Install Engine"
+                label={t("install")}
                 variant="primary"
                 isDisabled={!licenseAccepted}
                 onClick={handleConfirmInstall}

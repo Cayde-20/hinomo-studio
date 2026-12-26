@@ -1,7 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type {
+  SystemResourcesInfo,
+  PowerCountdownEvent,
+  PowerActionStatusResponse,
+  SchedulePowerActionInput,
   EngineCatalogItem,
   EngineInstallProgressEvent,
   EngineInstallStatus,
@@ -31,7 +36,7 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-const FALLBACK_ENGINES: EngineCatalogItem[] = [
+const FALLBACK_ENGINES = ([
   {
     id: "watermark-lama",
     stage: "watermark_removal",
@@ -57,8 +62,8 @@ const FALLBACK_ENGINES: EngineCatalogItem[] = [
     byob: false,
     resource_kind: "gpu",
     min_vram_mb: 8192,
-    entrypoint: null,
-    installable: false,
+    entrypoint: "engines/watermark-propainterx/entrypoint.py",
+    installable: true,
     installed: false,
     disk_bytes: 0,
     venv_path: null,
@@ -153,8 +158,8 @@ const FALLBACK_ENGINES: EngineCatalogItem[] = [
     byob: false,
     resource_kind: "gpu",
     min_vram_mb: 8192,
-    entrypoint: null,
-    installable: false,
+    entrypoint: "engines/upscale-flashvsr-plus/entrypoint.py",
+    installable: true,
     installed: false,
     disk_bytes: 0,
     venv_path: null,
@@ -240,7 +245,13 @@ const FALLBACK_ENGINES: EngineCatalogItem[] = [
     venv_path: null,
     byob_path: null,
   },
-];
+] satisfies Omit<EngineCatalogItem, "weights_ready" | "weights_bytes" | "weights_path" | "weights_note">[]).map(engine => ({
+  ...engine,
+  weights_ready: false,
+  weights_bytes: 0,
+  weights_path: null,
+  weights_note: "",
+}));
 
 function requireTauri(action: string): never {
   throw new Error(
@@ -408,6 +419,11 @@ export async function runPreviewSample(
 export async function submitJob(request: SubmitJobInput): Promise<JobSummary> {
   if (!isTauriRuntime()) {
     requireTauri("Job submission");
+  }
+  const subtitle = request.subtitle;
+  if (request.private_mode && subtitle?.approve_private_remote &&
+      (!subtitle.approved_private_remote_origin || !subtitle.private_remote_approval_id)) {
+    throw new Error("Private remote translation requires an approved origin and a single-use ID.");
   }
   return invoke<JobSummary>("submit_job", { request });
 }
@@ -606,4 +622,66 @@ export function stageLabel(stage: Stage): string {
     case "subtitle_translation":
       return "Subtitle Translation";
   }
+}
+
+export async function onVideoDrop(handler: (paths: string[]) => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return getCurrentWebview().onDragDropEvent(({ payload }) => {
+    if (payload.type === "drop" && payload.paths.length) handler(payload.paths);
+  });
+}
+
+export async function getSystemResources(): Promise<SystemResourcesInfo> {
+  if (isTauriRuntime()) return invoke("get_system_resources");
+  return { detected: true, tier: "gb16", total_vram_mb: 16384, available_vram_mb: 16384, total_ram_gb: 32 };
+}
+
+const listeners = new Set<(event: PowerCountdownEvent) => void>();
+let mockCountdown: PowerCountdownEvent | null = null;
+let mockTimer: ReturnType<typeof setInterval> | undefined;
+
+function emitMock(event: PowerCountdownEvent) {
+  for (const handler of listeners) handler(event);
+}
+
+export async function onPowerCountdown(handler: (event: PowerCountdownEvent) => void): Promise<UnlistenFn> {
+  if (isTauriRuntime()) return listen<PowerCountdownEvent>("power-countdown", event => handler(event.payload));
+  listeners.add(handler);
+  if (mockCountdown) handler(mockCountdown);
+  return () => listeners.delete(handler);
+}
+
+export async function schedulePowerAction(input: SchedulePowerActionInput): Promise<PowerActionStatusResponse> {
+  if (isTauriRuntime()) return invoke("schedule_power_action", { input });
+  if (input.action === "none" || mockCountdown) {
+    return { scheduled: false, action: input.action, status: "skipped" };
+  }
+  const event: PowerCountdownEvent = {
+    action: input.action,
+    remaining_seconds: input.grace_seconds ?? 60,
+    status: "countdown",
+    message: null,
+  };
+  mockCountdown = event;
+  emitMock(event);
+  mockTimer = setInterval(() => {
+    event.remaining_seconds = Math.max(0, event.remaining_seconds - 1);
+    if (event.remaining_seconds === 0) {
+      clearInterval(mockTimer);
+      mockCountdown = null;
+      event.status = "executed";
+    }
+    emitMock({ ...event });
+  }, 1000);
+  return { scheduled: true, action: input.action, status: "countdown" };
+}
+
+export async function cancelPowerAction(): Promise<boolean> {
+  if (isTauriRuntime()) return invoke("cancel_power_action");
+  if (!mockCountdown) return false;
+  clearInterval(mockTimer);
+  const action = mockCountdown.action;
+  mockCountdown = null;
+  emitMock({ action, remaining_seconds: 0, status: "cancelled", message: null });
+  return true;
 }

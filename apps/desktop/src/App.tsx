@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import { AppShell } from "@astryxdesign/core/AppShell";
-import { Badge } from "@astryxdesign/core/Badge";
+import { Button } from "@astryxdesign/core/Button";
+import { Banner } from "@astryxdesign/core/Banner";
+import { Text } from "@astryxdesign/core/Text";
+import { VStack } from "@astryxdesign/core/Layout";
+import { translate, type MessageKey } from "./lib/i18n";
+import { LanguageContext } from "./lib/language";
+import { readPreferences, updatePreferences } from "./lib/preferences";
+import { createPowerCountdown } from "./lib/powerCountdown";
+import { cancelPowerAction, onPowerCountdown, schedulePowerAction } from "./lib/tauriBridge";
+import type { PowerCountdownEvent } from "./lib/types";
 import { Icon } from "@astryxdesign/core/Icon";
 import { HStack } from "@astryxdesign/core/Layout";
 import { TopNav, TopNavHeading, TopNavItem } from "@astryxdesign/core/TopNav";
@@ -33,15 +42,54 @@ import WorkbenchPage from "./pages/WorkbenchPage";
 type AppRoute = "workbench" | "engines";
 
 export default function App() {
+  const [language, setLanguage] = useState(() => readPreferences().language);
+  const [countdown, setCountdown] = useState<PowerCountdownEvent | null>(null);
+  const [powerEventsReady, setPowerEventsReady] = useState(false);
+  const [power] = useState(() => createPowerCountdown(schedulePowerAction, cancelPowerAction, setCountdown));
+  const [cancelError, setCancelError] = useState("");
+  const [languageError, setLanguageError] = useState(false);
+  const t = (key: MessageKey) => translate(language, key);
+
+  useEffect(() => {
+    document.documentElement.lang = language;
+  }, [language]);
+
+  useEffect(() => {
+    let active = true;
+    const subscription = onPowerCountdown((event) => {
+      if (!active) return;
+      setCancelError(event.message ?? "");
+      power.receive(event);
+    }).then((unlisten) => {
+      if (active) setPowerEventsReady(true);
+      return unlisten;
+    }).catch((error) => {
+      if (active) {
+        setPowerEventsReady(false);
+        setCancelError(String(error));
+      }
+      return () => {};
+    });
+    return () => {
+      active = false;
+      void subscription.then((unlisten) => unlisten());
+    };
+  }, [power]);
+
+  const cancelCountdown = async () => {
+    try {
+      await power.cancel();
+      setCancelError("");
+    } catch (error) {
+      setCancelError(String(error));
+    }
+  };
+
   const [route, setRoute] = useState<AppRoute>("workbench");
   const [engines, setEngines] = useState<EngineCatalogItem[]>([]);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
-  const [translationProfiles, setTranslationProfiles] = useState<
-    TranslationProfileView[]
-  >([]);
-  const [termDictionaries, setTermDictionaries] = useState<TermDictionary[]>(
-    []
-  );
+  const [translationProfiles, setTranslationProfiles] = useState<TranslationProfileView[]>([]);
+  const [termDictionaries, setTermDictionaries] = useState<TermDictionary[]>([]);
   const [privateMode, setPrivateMode] = useState(false);
   const [installProgress, setInstallProgress] = useState<
     Record<string, EngineInstallProgressEvent>
@@ -88,9 +136,7 @@ export default function App() {
     void subscribeInstallProgress((event) => {
       if (!active) return;
       setInstallProgress((prev) => ({ ...prev, [event.engine_id]: event }));
-      appendActivity(
-        `Engine ${event.engine_id} [${event.phase}]: ${event.message}`
-      );
+      appendActivity(`Engine ${event.engine_id} [${event.phase}]: ${event.message}`);
     }).then((unlisten) => {
       if (active) {
         unlistenInstall = unlisten;
@@ -126,10 +172,10 @@ export default function App() {
       appendActivity(
         summary.private_mode
           ? `Submitted Job ${summary.id} (Private Mode)`
-          : `Submitted Job ${summary.id}`
+          : `Submitted Job ${summary.id}`,
       );
     },
-    [appendActivity]
+    [appendActivity],
   );
 
   const handleJobResumed = useCallback(
@@ -137,82 +183,119 @@ export default function App() {
       setJobs((prev) => mergeJobSummary(prev, summary));
       appendActivity(`Resumed Job ${summary.id} from saved Checkpoint`);
     },
-    [appendActivity]
+    [appendActivity],
   );
 
   return (
-    <AppShell
-      height="fill"
-      contentPadding={0}
-      topNav={
-        <TopNav
-          heading={
-            <TopNavHeading
-              logo={<Icon icon={FilmIcon} size="md" />}
-              heading="Hinomo Studio"
-              subheading="Offline Video Restoration"
+    <LanguageContext.Provider value={t}>
+      <AppShell
+        height="fill"
+        contentPadding={0}
+        topNav={
+          <TopNav
+            heading={
+              <TopNavHeading
+                logo={<Icon icon={FilmIcon} size="md" />}
+                heading="Hinomo Studio"
+                subheading={t("offline")}
+              />
+            }
+            startContent={
+              <>
+                <TopNavItem
+                  label={t("workbench")}
+                  icon={<Icon icon={WrenchScrewdriverIcon} size="sm" />}
+                  isSelected={route === "workbench"}
+                  onClick={() => setRoute("workbench")}
+                />
+                <TopNavItem
+                  label={t("engines")}
+                  icon={<Icon icon={Cog6ToothIcon} size="sm" />}
+                  isSelected={route === "engines"}
+                  onClick={() => setRoute("engines")}
+                />
+              </>
+            }
+            endContent={
+              <HStack gap={2} vAlign="center">
+                {privateMode && (
+                  <HStack gap={1} vAlign="center">
+                    <Icon icon={ShieldCheckIcon} size="sm" />
+                    <Text>{t("private")}</Text>
+                  </HStack>
+                )}
+                <Text>{t(isTauriRuntime() ? "desktop" : "browser")}</Text>
+                {(["en", "ko", "zh-CN"] as const).map((value, index) => (
+                  <Button
+                    key={value}
+                    size="sm"
+                    variant={language === value ? "secondary" : "ghost"}
+                    label={["EN", "한국어", "中文"][index]}
+                    onClick={() => {
+                      setLanguage(value);
+                      try {
+                        updatePreferences({ language: value });
+                        setLanguageError(false);
+                      } catch {
+                        setLanguageError(true);
+                      }
+                    }}
+                  />
+                ))}
+              </HStack>
+            }
+          />
+        }
+      >
+        <VStack height="100%" gap={0}>
+          {cancelError && !countdown && (
+            <Banner status="warning" title={t("unsupported")} description={cancelError} />
+          )}
+          {languageError && <Banner status="warning" title={t("storageError")} />}
+          {countdown && (
+            <Banner
+              status="warning"
+              title={t(countdown.action) + " · " + countdown.remaining_seconds + " " + t("seconds")}
+              description={cancelError || countdown.message || undefined}
+              endContent={<Button label={t("cancel")} onClick={cancelCountdown} />}
             />
-          }
-          startContent={
-            <>
-              <TopNavItem
-                label="Workbench"
-                icon={<Icon icon={WrenchScrewdriverIcon} size="sm" />}
-                isSelected={route === "workbench"}
-                onClick={() => setRoute("workbench")}
-              />
-              <TopNavItem
-                label="Engine Settings"
-                icon={<Icon icon={Cog6ToothIcon} size="sm" />}
-                isSelected={route === "engines"}
-                onClick={() => setRoute("engines")}
-              />
-            </>
-          }
-          endContent={
-            <HStack gap={2} vAlign="center">
-              {privateMode && (
-                <HStack gap={1} vAlign="center">
-                  <Icon icon={ShieldCheckIcon} size="sm" />
-                  <Badge label="Private Mode" variant="purple" />
-                </HStack>
-              )}
-              <Badge
-                label={isTauriRuntime() ? "Desktop" : "Browser Preview"}
-                variant={isTauriRuntime() ? "success" : "neutral"}
-              />
-            </HStack>
-          }
-        />
-      }
-    >
-      {route === "workbench" ? (
-        <WorkbenchPage
-          engines={engines}
-          jobs={jobs}
-          translationProfiles={translationProfiles}
-          termDictionaries={termDictionaries}
-          privateMode={privateMode}
-          activityLog={activityLog}
-          onPrivateModeChange={setPrivateMode}
-          onJobSubmitted={handleJobSubmitted}
-          onJobResumed={handleJobResumed}
-          onRefreshJobs={refreshJobs}
-          onOpenEngineSettings={() => setRoute("engines")}
-          onAppendActivity={appendActivity}
-        />
-      ) : (
-        <EngineSettingsPage
-          engines={engines}
-          translationProfiles={translationProfiles}
-          termDictionaries={termDictionaries}
-          installProgress={installProgress}
-          onRefreshEngines={refreshEngines}
-          onRefreshProfiles={refreshProfiles}
-          onRefreshDictionaries={refreshDictionaries}
-          onAppendActivity={appendActivity}
-        />
-      )}
-    </AppShell>
+          )}
+          <VStack
+            height="100%"
+            style={{ minHeight: 0, display: route === "workbench" ? undefined : "none" }}
+          >
+            <WorkbenchPage
+              isVisible={route === "workbench"}
+              engines={engines}
+              jobs={jobs}
+              translationProfiles={translationProfiles}
+              termDictionaries={termDictionaries}
+              privateMode={privateMode}
+              powerEventsReady={powerEventsReady}
+              onSchedulePower={power.schedule}
+              activityLog={activityLog}
+              onPrivateModeChange={setPrivateMode}
+              onJobSubmitted={handleJobSubmitted}
+              onJobResumed={handleJobResumed}
+              onRefreshJobs={refreshJobs}
+              onOpenEngineSettings={() => setRoute("engines")}
+              onAppendActivity={appendActivity}
+            />
+          </VStack>
+          {route === "engines" && (
+            <EngineSettingsPage
+              engines={engines}
+              translationProfiles={translationProfiles}
+              termDictionaries={termDictionaries}
+              installProgress={installProgress}
+              onRefreshEngines={refreshEngines}
+              onRefreshProfiles={refreshProfiles}
+              onRefreshDictionaries={refreshDictionaries}
+              onAppendActivity={appendActivity}
+            />
+          )}
+        </VStack>
+      </AppShell>
+    </LanguageContext.Provider>
   );
 }

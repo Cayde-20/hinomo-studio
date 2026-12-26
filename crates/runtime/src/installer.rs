@@ -542,6 +542,250 @@ pub(crate) fn apply_kukkiri_windows_cuda_runtime_dll(venv: &Path) -> Result<bool
     Ok(true)
 }
 
+#[derive(Debug)]
+pub struct WeightsStatus {
+    pub weights_ready: bool,
+    pub weights_bytes: u64,
+    pub weights_path: Option<PathBuf>,
+    pub weights_note: String,
+}
+
+fn model_bytes(path: &Path, depth: u8) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if is_link(&meta) {
+        return 0;
+    }
+    if meta.is_file() {
+        return match path.extension().and_then(OsStr::to_str) {
+            Some(
+                "pth" | "pt" | "safetensors" | "bin" | "ckpt" | "onnx" | "jit" | "torchscript",
+            ) => meta.len(),
+            _ => 0,
+        };
+    }
+    if depth == 0 {
+        return 0;
+    }
+    fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| model_bytes(&entry.path(), depth - 1))
+        .sum()
+}
+
+fn cached_speech_model(repo: &str) -> Option<WeightsStatus> {
+    let hub = std::env::var_os("HF_HUB_CACHE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HF_HOME").map(|p| PathBuf::from(p).join("hub")))
+        .or_else(|| std::env::home_dir().map(|p| p.join(".cache/huggingface/hub")))?;
+    let root = hub.join(repo);
+    let revision = fs::read_to_string(root.join("refs/main")).ok()?;
+    let rev = revision.trim();
+    if rev.is_empty() || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let model = root.join("snapshots").join(rev).join("model.bin");
+    let actual = model.canonicalize().ok()?;
+    let metadata = actual.metadata().ok()?;
+    if !actual.starts_with(root.canonicalize().ok()?)
+        || !metadata.is_file()
+        || metadata.len() < 1024
+    {
+        return None;
+    }
+    Some(WeightsStatus {
+        weights_ready: true,
+        weights_bytes: metadata.len(),
+        weights_path: Some(model),
+        weights_note: "Cached speech model found (alignment models unchecked)".into(),
+    })
+}
+
+fn weight_digest(path: &Path) -> io::Result<String> {
+    use std::io::Read;
+    let mut file = File::open(path)?;
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = vec![0; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(hash
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+fn missing_weights(note: &str) -> WeightsStatus {
+    WeightsStatus {
+        weights_ready: false,
+        weights_bytes: 0,
+        weights_path: None,
+        weights_note: note.into(),
+    }
+}
+
+fn check_weight_set(
+    root: &Path,
+    required: &[(&str, Option<&str>)],
+    variant: &str,
+) -> WeightsStatus {
+    let mut status = missing_weights("Missing model files");
+    let mut missing = Vec::new();
+    for &(name, _) in required {
+        let size = model_bytes(&root.join(name), 0);
+        status.weights_bytes += size;
+        if size < 1024 {
+            missing.push(name);
+        }
+    }
+    if status.weights_bytes > 0 {
+        status.weights_path = Some(root.to_owned());
+    }
+    if !missing.is_empty() {
+        status.weights_note = format!("{variant}: missing or undersized: {}", missing.join(", "));
+        return status;
+    }
+    for &(name, digest) in required {
+        if let Some(expected) = digest {
+            if weight_digest(&root.join(name)).ok().as_deref() != Some(expected) {
+                status.weights_note = format!("{variant}: invalid checksum: {name}");
+                return status;
+            }
+        }
+    }
+    status.weights_ready = true;
+    status.weights_note = format!("{variant}: required files present");
+    status
+}
+
+fn upscale_status(root: &Path, variants: &[&str], manifest: &serde_json::Value) -> WeightsStatus {
+    let mut best = missing_weights("No matching weights");
+    for &variant in variants {
+        let Some(files) = manifest[variant].as_object() else {
+            continue;
+        };
+        let required: Vec<_> = files
+            .iter()
+            .map(|(name, digest)| (name.as_str(), digest.as_str()))
+            .collect();
+        let status = check_weight_set(root, &required, variant);
+        if status.weights_ready {
+            return status;
+        }
+        if best.weights_bytes == 0 || status.weights_bytes > best.weights_bytes {
+            best = status;
+        }
+    }
+    best
+}
+
+pub fn local_weights_status(data_dir: &Path, engine_id: &str) -> WeightsStatus {
+    engine_weights_status(data_dir, Path::new("engines"), engine_id)
+}
+
+pub fn engine_weights_status(data_dir: &Path, engines: &Path, engine_id: &str) -> WeightsStatus {
+    let root = data_dir.join("models").join(engine_id);
+    let variants: &[&str] = match engine_id {
+        "upscale-flashvsr-plus" => &["flash-turbo", "flash-base"],
+        "upscale-seedvr2-3b" => &["seed-3b-fp8", "seed-3b-fp16"],
+        "upscale-seedvr2-7b" => &["seed-7b-fp8", "seed-7b-fp16"],
+        _ => &[],
+    };
+    if !variants.is_empty() || engine_id == "upscale-tspan" {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../../engines/sdk/upscale_weights.json"))
+                .expect("embedded weight manifest");
+        if engine_id == "upscale-tspan" {
+            for scale in [2, 4] {
+                let name = format!("tspan_{scale}x.pth");
+                if root.join(&name).is_file() {
+                    let Some(digest) = manifest[engine_id][&name].as_str() else {
+                        return missing_weights("Missing TSPAN SHA-256 checksum");
+                    };
+                    return check_weight_set(
+                        &root,
+                        &[(&name, Some(digest))],
+                        &format!("TSPAN {scale}x"),
+                    );
+                }
+            }
+            return missing_weights("No official TSPAN weights detected");
+        }
+        return upscale_status(&root, variants, &manifest);
+    }
+    match engine_id {
+        "watermark-propainterx" => {
+            let checkout = std::env::var_os("HINOMO_PROPAINTERX_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| engines.join(engine_id).join("ProPainterX"));
+            return propainter_weights(&checkout);
+        }
+        "watermark-lama" => {
+            if let Some(torch) = std::env::var_os("TORCH_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::home_dir().map(|p| p.join(".cache/torch")))
+            {
+                return check_weight_set(
+                    &torch.join("hub/checkpoints"),
+                    &[("big-lama.pt", None)],
+                    "LaMa",
+                );
+            }
+        }
+        "watermark-diffueraser" => {
+            let bytes = model_bytes(&root, 6);
+            if root.join("model_index.json").is_file() && bytes >= 1024 {
+                return WeightsStatus {
+                    weights_ready: true,
+                    weights_bytes: bytes,
+                    weights_path: Some(root),
+                    weights_note: "Diffusers model index and weights found (integrity unchecked)"
+                        .into(),
+                };
+            }
+        }
+        "stt-whisperx" | "stt-kotoba-whisper" => {
+            let repo = if engine_id == "stt-whisperx" {
+                "models--Systran--faster-whisper-large-v3"
+            } else {
+                "models--kotoba-tech--kotoba-whisper-v2.0-faster"
+            };
+            if let Some(status) = cached_speech_model(repo) {
+                return status;
+            }
+        }
+        _ => {
+            return missing_weights("Engine-managed weights or external SDK; readiness unverified")
+        }
+    }
+    missing_weights("No complete local model detected")
+}
+
+fn propainter_weights(checkout: &Path) -> WeightsStatus {
+    let mut root = checkout.join("weights");
+    if root.join("weights").is_dir() {
+        root = root.join("weights");
+    }
+    check_weight_set(
+        &root,
+        &[
+            ("ProPainter.pth", None),
+            ("raft-things.pth", None),
+            ("recurrent_flow_completion.pth", None),
+        ],
+        "ProPainterX",
+    )
+}
+
 pub struct EngineInstaller {
     data_root: PathBuf,
     engines_root: PathBuf,
@@ -1481,12 +1725,79 @@ else:
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     }
 
+    #[test]
+    fn audit_major_tspan_rejects_corrupt_default_and_checks_valid_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "upscale-tspan";
+        let root = dir.path().join("models").join(id);
+        fs::create_dir_all(&root).unwrap();
+        let data = [0u8; 4096];
+        fs::write(root.join("tspan_2x.pth"), data).unwrap();
+        let status = local_weights_status(dir.path(), id);
+        assert!(!status.weights_ready);
+        assert!(status.weights_note.contains("checksum"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../../engines/sdk/upscale_weights.json"))
+                .unwrap();
+        assert_eq!(
+            manifest[id]["tspan_2x.pth"],
+            "0b20caeea7af5507ec3bdc63ff5a141a28506279d2cfec909c417ecb308d3f93"
+        );
+        let digest = sha256_hex(&data);
+        assert!(
+            check_weight_set(&root, &[("tspan_2x.pth", Some(&digest))], "TSPAN 2x").weights_ready
+        );
+    }
+
+    #[test]
+    fn flash_weights_require_complete_verified_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "upscale-flashvsr-plus";
+        let root = dir.path().join("models").join(id);
+        fs::create_dir_all(root.join("turbo")).unwrap();
+        fs::write(root.join("turbo/dit.safetensors"), b"data").unwrap();
+        let partial = local_weights_status(dir.path(), id);
+        assert!(!partial.weights_ready && partial.weights_note.contains("missing"));
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../../engines/sdk/upscale_weights.json"))
+                .unwrap();
+        let data = vec![1; 2048];
+        let files = manifest["flash-turbo"].as_object_mut().unwrap();
+        assert_eq!(files.len(), 4);
+        for (name, hash) in files {
+            fs::write(root.join(name), &data).unwrap();
+            *hash = sha256_hex(&data).into();
+        }
+        assert!(!local_weights_status(dir.path(), id).weights_ready);
+        let status = upscale_status(&root, &["flash-turbo"], &manifest);
+        assert!(status.weights_ready);
+        assert_eq!(status.weights_bytes, 8192);
+    }
+
+    #[test]
+    fn propainter_checkout_requires_all_three_weights() {
+        let dir = tempfile::tempdir().unwrap();
+        let weights = dir.path().join("weights");
+        fs::create_dir_all(&weights).unwrap();
+        for name in [
+            "ProPainter.pth",
+            "raft-things.pth",
+            "recurrent_flow_completion.pth",
+        ] {
+            assert!(!propainter_weights(dir.path()).weights_ready);
+            fs::write(weights.join(name), vec![1; 2048]).unwrap();
+        }
+        let status = propainter_weights(dir.path());
+        assert!(status.weights_ready);
+        assert_eq!(status.weights_path, Some(weights));
+    }
+
     #[tokio::test]
     async fn resolve_requires_an_entrypoint_in_catalog_and_on_disk() {
         let fixture = fixture(true);
         let installer = &fixture.installer;
         assert!(matches!(
-            installer.resolve_engine_command("watermark-propainterx"),
+            installer.resolve_engine_command("mosaic-lada-basicvsrpp"),
             Err(InstallerError::EntrypointMissing)
         ));
         installer

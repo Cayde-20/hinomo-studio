@@ -227,6 +227,8 @@ print(json.dumps({
     let preview_start = Instant::now();
     let preview = runtime
         .run_preview_sample(PreviewSampleInput {
+            hardware_tier: None,
+            stages: Vec::new(),
             source_path: input_path.clone(),
             start_ms: 1000,
             end_ms: 3000,
@@ -311,6 +313,7 @@ assert roi_after_mean < 210.0 and roi_diff > 40.0, f"watermark not removed: afte
     let submitted = runtime
         .submit_job(
             SubmitJobInput {
+                checkpoint_mode: Default::default(),
                 source_path: input_path.clone(),
                 output_directory: output_dir.clone(),
                 clip_range: Some(ClipRangeInput {

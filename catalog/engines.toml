@@ -22,7 +22,8 @@ byob = false
 resource_kind = "gpu"
 min_vram_mb = 8192
 pytorch_index = "https://download.pytorch.org/whl/cu128"
-default_params = { }
+entrypoint = "engines/watermark-propainterx/entrypoint.py"
+default_params = { neighbor_length = 10, ref_stride = 10, subvideo_length = 80, raft_iter = 20, mask_dilation = 4, fp16 = true, crop_padding = 64, dry_run_inpaint = false }
 
 [[engines]]
 id = "watermark-diffueraser"
@@ -98,7 +99,8 @@ byob = false
 resource_kind = "gpu"
 min_vram_mb = 8192
 pytorch_index = "https://download.pytorch.org/whl/cu128"
-default_params = { attention = "sdpa" }
+entrypoint = "engines/upscale-flashvsr-plus/entrypoint.py"
+default_params = { scale = 2, attention = "sdpa", mode = "tiny", tile_size = 512, tile_overlap = 64, sparse_ratio = 2.0, local_range = 11, color_fix = true, dry_run_upscale = false }
 
 [[engines]]
 id = "upscale-seedvr2-3b"

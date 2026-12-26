@@ -224,6 +224,18 @@ async fn rejects_non_4n_plus_1_batch_size_and_invalid_params() {
             "upscale-seedvr2-3b",
             "out.mkv",
             file_source.clone(),
+            json!({"vae_decode_tile_size": 513}),
+        ),
+        (
+            "upscale-seedvr2-7b",
+            "out.mkv",
+            file_source.clone(),
+            json!({"allow_download": 1}),
+        ),
+        (
+            "upscale-seedvr2-3b",
+            "out.mkv",
+            file_source.clone(),
             json!({"scale": 3}),
         ),
         (
@@ -414,44 +426,53 @@ async fn cancel_stops_batch_loop_and_removes_partial_output() {
 }
 
 #[tokio::test]
-async fn non_dry_run_reports_model_missing_or_unsupported_for_3b_and_7b() {
-    if !video_dependencies_available() {
-        return;
-    }
+async fn missing_or_corrupt_weights_are_rejected_before_imports() {
     let root = tempfile::tempdir().unwrap();
-    let source = make_source(root.path(), 4);
+    let source = root.path().join("source.mkv");
+    fs::write(&source, b"placeholder").unwrap();
     for engine_id in ["upscale-seedvr2-3b", "upscale-seedvr2-7b"] {
-        let missing = root.path().join(format!("missing-{engine_id}"));
-        let report = supervisor()
-            .execute(
-                request(
-                    engine_id,
-                    root.path(),
-                    &source,
-                    &format!("{engine_id}.mkv"),
-                    None,
-                    json!({
-                        "scale": 2,
-                        "batch_size": 1,
-                        "model_path": missing.to_str().unwrap(),
-                        "dry_run_upscale": false
-                    }),
+        let models = root.path().join("models").join(engine_id);
+        fs::create_dir_all(&models).unwrap();
+        for (private, allow) in [(true, true), (false, false)] {
+            let mut attempt = request(
+                engine_id,
+                root.path(),
+                &source,
+                "out.mkv",
+                None,
+                json!({"allow_download": allow}),
+            );
+            attempt.spec.private_mode = PrivateMode(private);
+            let entrypoint = attempt.command.args.pop().unwrap();
+            attempt.command.args = vec![
+                "-S".into(),
+                "-c".into(),
+                "import os, runpy, sys; os.environ['HINOMO_DATA_DIR'] = sys.argv[1]; runpy.run_path(sys.argv[2], run_name='__main__')".into(),
+                root.path().as_os_str().to_owned(),
+                entrypoint,
+            ];
+            let report = supervisor()
+                .execute(attempt, CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    report.disposition,
+                    AttemptDisposition::Failed {
+                        code: EngineErrorCode::ModelMissing,
+                        ..
+                    }
                 ),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                &report.disposition,
-                AttemptDisposition::Failed {
-                    code: EngineErrorCode::ModelMissing | EngineErrorCode::Unsupported,
-                    ..
-                }
-            ),
-            "{engine_id}: {:?}",
-            report.disposition
-        );
+                "{engine_id}: {:?}",
+                report.disposition
+            );
+            let name = if engine_id.ends_with("3b") {
+                "seedvr2_ema_3b_fp8_e4m3fn.safetensors"
+            } else {
+                "seedvr2_ema_7b_fp8_e4m3fn_mixed_block35_fp16.safetensors"
+            };
+            fs::write(models.join(name), b"corrupt").unwrap();
+        }
     }
 }
 

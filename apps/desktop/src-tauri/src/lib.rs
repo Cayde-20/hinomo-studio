@@ -6,13 +6,36 @@ pub use hinomo_runtime as runtime_core;
 
 use crate::runtime::{
     AppRuntime, EngineCatalogItem, EngineInstallProgressEvent, FrameResponse, HardwareTierResponse,
-    JobSummary, PreviewSampleInput, PreviewSampleResponse, ProbeMediaResponse,
-    SaveTermDictionaryInput, SaveTranslationProfileInput, SubmitJobInput, TermDictionaryView,
+    JobSummary, PowerActionStatusResponse, PreviewSampleInput, PreviewSampleResponse,
+    ProbeMediaResponse, SaveTermDictionaryInput, SaveTranslationProfileInput,
+    SchedulePowerActionInput, SubmitJobInput, SystemResourcesResponse, TermDictionaryView,
     TranslationProfileView,
 };
 use hinomo_runtime::installer::EngineInstallStatus;
 use std::{path::PathBuf, sync::Arc};
 use tauri::{AppHandle, Emitter, State};
+
+#[tauri::command]
+async fn get_system_resources(
+    state: State<'_, Arc<AppRuntime>>,
+) -> Result<SystemResourcesResponse, String> {
+    Ok(state.get_system_resources().await)
+}
+#[tauri::command]
+async fn schedule_power_action(
+    app: AppHandle,
+    state: State<'_, Arc<AppRuntime>>,
+    input: SchedulePowerActionInput,
+) -> Result<PowerActionStatusResponse, String> {
+    state.inner().schedule_power_action(input, move |event| {
+        app.emit("power-countdown", event)
+            .map_err(|error| error.to_string())
+    })
+}
+#[tauri::command]
+async fn cancel_power_action(state: State<'_, Arc<AppRuntime>>) -> Result<bool, String> {
+    state.cancel_power_action()
+}
 
 #[tauri::command]
 async fn probe_media(
@@ -221,6 +244,9 @@ pub fn run() {
             install_engine,
             uninstall_engine,
             register_byob_engine,
+            get_system_resources,
+            schedule_power_action,
+            cancel_power_action,
             detect_hardware_tier,
             run_preview_sample,
             submit_job,
@@ -266,6 +292,19 @@ mod tests {
         let _ = install_engine(app.clone(), make_state(), String::new(), false).await;
         let _ = uninstall_engine(make_state(), String::new()).await;
         let _ = register_byob_engine(make_state(), String::new(), PathBuf::new(), false).await;
+        let _ = get_system_resources(make_state()).await;
+        let _ = schedule_power_action(
+            app.clone(),
+            make_state(),
+            SchedulePowerActionInput {
+                action: hinomo_runtime::power::PowerAction::None,
+                grace_seconds: 0,
+                only_if_all_succeeded: true,
+                tracked_job_ids: vec![],
+            },
+        )
+        .await;
+        let _ = cancel_power_action(make_state()).await;
         let _ = detect_hardware_tier(make_state()).await;
         let _ = run_preview_sample(make_state(), preview).await;
         let _ = submit_job(app.clone(), make_state(), submit).await;
@@ -400,6 +439,7 @@ mod tests {
             let submitted = cancel_rt
                 .submit_job(
                     SubmitJobInput {
+                        checkpoint_mode: Default::default(),
                         source_path: long_source,
                         output_directory: cancel_output_dir.clone(),
                         clip_range: None,
@@ -461,6 +501,7 @@ mod tests {
         let submitted = runtime
             .submit_job(
                 SubmitJobInput {
+                    checkpoint_mode: Default::default(),
                     source_path: short_source,
                     output_directory: output_dir,
                     clip_range: Some(ClipRangeInput {

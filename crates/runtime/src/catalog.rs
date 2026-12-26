@@ -191,6 +191,45 @@ mod tests {
         }
         assert!(catalog.get("watermark-propainterx").unwrap().non_commercial);
         assert!(catalog.get("upscale-rtx-byob").unwrap().byob);
+        let entry = catalog.get("watermark-propainterx").unwrap();
+        assert_eq!(
+            entry.entrypoint.as_deref(),
+            Some("engines/watermark-propainterx/entrypoint.py")
+        );
+        assert_eq!(
+            entry.default_params["neighbor_length"],
+            toml::Value::from(10)
+        );
+        assert_eq!(entry.default_params["ref_stride"], toml::Value::from(10));
+        assert_eq!(
+            entry.default_params["subvideo_length"],
+            toml::Value::from(80)
+        );
+        assert_eq!(entry.default_params["raft_iter"], toml::Value::from(20));
+        assert_eq!(entry.default_params["mask_dilation"], toml::Value::from(4));
+        assert_eq!(entry.default_params["fp16"], toml::Value::from(true));
+        assert_eq!(entry.default_params["crop_padding"], toml::Value::from(64));
+        assert_eq!(
+            entry.default_params["dry_run_inpaint"],
+            toml::Value::from(false)
+        );
+        let entry = catalog.get("upscale-flashvsr-plus").unwrap();
+        assert_eq!(
+            entry.entrypoint.as_deref(),
+            Some("engines/upscale-flashvsr-plus/entrypoint.py")
+        );
+        assert_eq!(entry.default_params["scale"], toml::Value::from(2));
+        assert_eq!(entry.default_params["attention"], toml::Value::from("sdpa"));
+        assert_eq!(entry.default_params["mode"], toml::Value::from("tiny"));
+        assert_eq!(entry.default_params["tile_size"], toml::Value::from(512));
+        assert_eq!(entry.default_params["tile_overlap"], toml::Value::from(64));
+        assert_eq!(entry.default_params["sparse_ratio"], toml::Value::from(2.0));
+        assert_eq!(entry.default_params["local_range"], toml::Value::from(11));
+        assert_eq!(entry.default_params["color_fix"], toml::Value::from(true));
+        assert_eq!(
+            entry.default_params["dry_run_upscale"],
+            toml::Value::from(false)
+        );
         let seed = catalog.get("upscale-seedvr2-3b").unwrap();
         assert_eq!(
             seed.entrypoint.as_deref(),

@@ -11,6 +11,7 @@ DEFAULTS = {
     "scale": 2,
     "precision": "fp8",
     "attention": "sdpa",
+    "allow_download": True,
     "color_correction": "lab",
     "vae_encode_tile_size": 512,
     "vae_decode_tile_size": 512,

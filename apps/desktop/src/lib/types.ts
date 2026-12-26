@@ -33,7 +33,7 @@ export type MosaicSensitivity = "low" | "medium" | "high";
 
 export type TspanScale = 2 | 4;
 
-export type WatermarkEngineId = "watermark-lama" | "watermark-diffueraser";
+export type WatermarkEngineId = "watermark-lama" | "watermark-propainterx" | "watermark-diffueraser";
 
 export type MosaicEngineId =
   | "mosaic-kukkiri-kiyo-v4"
@@ -41,6 +41,7 @@ export type MosaicEngineId =
 
 export type UpscaleEngineId =
   | "upscale-tspan"
+  | "upscale-flashvsr-plus"
   | "upscale-seedvr2-3b"
   | "upscale-seedvr2-7b";
 
@@ -52,11 +53,29 @@ export type SeedVr2Attention = "sdpa" | "flash_attn";
 
 export type SeedVr2ColorCorrection = "lab" | "none";
 
+export interface WatermarkAutoDetectInput {
+  enabled: boolean;
+  backend?: "auto" | "florence2" | "ocr" | "dry_run";
+  prompts?: string[];
+  target_texts?: string[];
+  preserve_texts?: string[];
+  sample_interval_frames?: number;
+  keep_zone_overlap_threshold?: number;
+}
+
 export type VideoStageInput =
   | {
       stage: "watermark_removal";
       engine_id: WatermarkEngineId;
       mask_regions: NormalizedMaskRegion[];
+      keep_zones?: NormalizedMaskRegion[];
+      auto_detect?: WatermarkAutoDetectInput | null;
+      neighbor_length?: number;
+      ref_stride?: number;
+      subvideo_length?: number;
+      raft_iter?: number;
+      mask_dilation?: number;
+      fp16?: boolean;
       crop_padding?: number;
       chunk_frames?: number;
       max_img_size?: number;
@@ -78,6 +97,10 @@ export type VideoStageInput =
   | {
       stage: "upscaling";
       engine_id: UpscaleEngineId;
+      mode?: "tiny" | "tiny-long" | "full";
+      sparse_ratio?: number;
+      local_range?: number;
+      color_fix?: boolean;
       scale?: TspanScale;
       tile_size?: number;
       tile_overlap?: number;
@@ -137,6 +160,10 @@ export interface EngineCatalogItem {
   entrypoint: string | null;
   installable: boolean;
   installed: boolean;
+  weights_ready: boolean;
+  weights_bytes: number;
+  weights_path: string | null;
+  weights_note: string;
   disk_bytes: number;
   venv_path: string | null;
   byob_path: string | null;
@@ -171,6 +198,8 @@ export interface ClipRangeInput {
 }
 
 export interface PreviewSampleInput {
+  stages?: VideoStageInput[];
+  hardware_tier?: HardwareTier | null;
   source_path: string;
   start_ms: number;
   end_ms: number;
@@ -245,6 +274,9 @@ export interface SubtitleJobInput {
   dual_subtitles: boolean;
   soft_mux: boolean;
   approve_private_remote: boolean;
+  approved_private_remote_origin: string | null;
+  private_remote_approval_id: string | null;
+  chunk_lines?: number | null;
 }
 
 export interface OutputArtifact {
@@ -252,7 +284,10 @@ export interface OutputArtifact {
   path: string;
 }
 
+export type CheckpointMode = "lossless_ffv1" | "near_lossless_nvenc";
+
 export interface SubmitJobInput {
+  checkpoint_mode?: CheckpointMode;
   source_path: string;
   output_directory: string;
   clip_range: ClipRangeInput | null;
@@ -302,4 +337,34 @@ export interface JobProgressEvent {
   completed_stages: Stage[];
   resumable: boolean;
   run_generation: number;
+}
+
+export interface SystemResourcesInfo {
+  detected: boolean;
+  tier: HardwareTier;
+  total_vram_mb: number;
+  available_vram_mb: number;
+  total_ram_gb: number;
+}
+
+export type PowerAction = "none" | "sleep" | "shutdown";
+
+export interface SchedulePowerActionInput {
+  action: PowerAction;
+  grace_seconds?: number;
+  only_if_all_succeeded?: boolean;
+  tracked_job_ids: string[];
+}
+
+export interface PowerActionStatusResponse {
+  scheduled: boolean;
+  action: PowerAction;
+  status: string;
+}
+
+export interface PowerCountdownEvent {
+  action: PowerAction;
+  remaining_seconds: number;
+  status: "countdown" | "executed" | "cancelled" | "failed" | "skipped";
+  message: string | null;
 }

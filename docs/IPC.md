@@ -61,6 +61,8 @@ Hinomo Studio는 **Stage** 시도마다 독립 **Engine** 서브프로세스를 
 
 Private Mode에서는 stderr와 경로가 포함될 수 있는 이벤트를 영속 로그, DB, 실행 이력에 기록하지 않는다. supervisor는 stderr를 계속 드레인하되 이를 폐기한다. 일반 작업 루트와 Private Mode 루트는 서로 동일하거나 중첩될 수 없다. Source Media와 출력 경로는 기존 상위 경로까지 정규화하고 두 관리 루트와의 동일·상위·하위 관계를 Job 시작 전에 거부한다. 난수 작업 디렉터리의 `.hinomo-private-session` 소유 표식과 기존 `.active` 잠금을 확인한 후 비활성 디렉터리만 정리한다. Preview Sample 및 중간 산출물은 완료/취소 시 정리하며, 내부 데이터 삭제가 실패하면 소유 표식과 잠금 파일을 보존하고 잠금 핸들을 해제하여 다음 시작 시 다시 정리할 수 있게 한다. 원격 자막 번역은 기본 차단하며 Job별 경고 확인 후 세션 한정 명시적 승인이 있어야 한다. 로컬 번역 실패를 원격으로 자동 폴백하지 않는다.
 
+데스크톱의 비공개 원격 번역은 파일별로 제출한다. `subtitle.approve_private_remote`가 참이면 `approved_private_remote_origin`은 선택한 프로필의 정규화된 HTTPS 출처와 일치해야 한다. `private_remote_approval_id`는 승인 시 생성한 일회용 UUID이며 같은 앱 세션에서 재사용할 수 없다. 미리보기와 본작업은 동일한 `hardware_tier` 및 단계별 옵션을 전달한다.
+
 원격 번역에는 HTTPS를 사용하며 HTTP는 검증된 루프백 주소에만 허용한다. `finish_reason="length"`인 응답은 잘림 오류로 처리한다. 로컬 HTTP 번역 타임아웃은 요청 Future를 폐기한 뒤 GPU 실행을 차단한다. OpenAI 호환 서버의 내부 추론 종료는 일반 HTTP 응답만으로 확인할 수 없으므로, 호출자가 해당 서버의 추론 종료를 확인한 뒤 `resume()`을 호출한다. 후속 GPU 작업은 자체 요구 VRAM에 대한 제한 시간 내 조회를 통과해야 실행된다. Engine 프로세스 트리 종료를 확인하지 못한 차단 상태는 `resume()`으로 해제할 수 없다.
 
 M1 runtime은 직렬화 계약과 순수 정책에 따라 프로세스 트리 감독, 독립 드레인, 제한 시간 내 VRAM 회복 확인, 영속화 및 Private Mode 실행·정리를 수행한다. Windows에서는 Job Object로 Engine 트리를 관리하고 취소 유예가 끝나면 `taskkill /T /F` 및 Job Object 종료를 사용한다. Unix에서는 독립 프로세스 그룹을 종료한다. 정상 모드의 stderr는 메모리 링버퍼에 제한하며, Private Mode에서는 내용 전체를 폐기하고 진단 이벤트에서 경로를 마스킹한다.

@@ -7,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk"))
 import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every native library)
 
 import hashlib  # noqa: E402
+import json  # noqa: E402
 import math  # noqa: E402
 import os  # noqa: E402
 import tempfile  # noqa: E402
@@ -26,18 +27,19 @@ PROGRESS_INTERVAL_SECONDS = 0.25
 PROGRESS_MESSAGE = "upscale frames"
 DOWNLOAD_CHUNK_BYTES = 65536
 DOWNLOAD_TIMEOUT_SECONDS = 180
+DEFAULT_HASHES = json.loads(
+    (Path(__file__).resolve().parents[1] / "sdk" / "upscale_weights.json").read_text(encoding="utf8")
+)["upscale-tspan"]
 DEFAULT_MODEL_SOURCES = {
     2: {
         "filename": "tspan_2x.pth",
         "license": "Apache-2.0",
         "url": "https://objectstorage.us-phoenix-1.oraclecloud.com/n/ax6ygfvpvzka/b/open-modeldb-files/o/2x-spanx2-ch48.pth",
-        "sha256": "0b20caeea7af5507ec3bdc63ff5a141a28506279d2cfec909c417ecb308d3f93",
     },
     4: {
         "filename": "tspan_4x.pth",
         "license": "Apache-2.0",
         "url": "https://objectstorage.us-phoenix-1.oraclecloud.com/n/ax6ygfvpvzka/b/open-modeldb-files/o/4x-spanx4-ch48.pth",
-        "sha256": "c79e716b8eb24182c1d7fcc74fa10ae074bdb34fee7c6e67c73053ff5498c667",
     },
 }
 
@@ -196,7 +198,7 @@ def download_default_model(scale, target_path):
                 digest.update(chunk)
                 handle.write(chunk)
         actual_sha = digest.hexdigest()
-        if actual_sha != meta["sha256"]:
+        if actual_sha != DEFAULT_HASHES[meta["filename"]]:
             raise EngineFailure(
                 "MODEL_MISSING",
                 f"downloaded SPAN {scale}x weights failed SHA-256 verification",
@@ -216,7 +218,7 @@ def download_default_model(scale, target_path):
             tmp_path.unlink(missing_ok=True)
 
 
-def build_spandrel_upscaler(request, numpy):
+def resolve_weights(request):
     explicit_model_path = request["model_path"]
     if explicit_model_path is not None:
         weights = explicit_model_path
@@ -229,6 +231,17 @@ def build_spandrel_upscaler(request, numpy):
             if request.get("private_mode") or not request.get("allow_download", True) or offline:
                 raise EngineFailure("MODEL_MISSING", "TSPAN model weights file not found")
             weights = download_default_model(request["scale"], weights)
+        elif weights.name == DEFAULT_MODEL_SOURCES[request["scale"]]["filename"]:
+            with weights.open("rb") as local:
+                if hashlib.file_digest(local, "sha256").hexdigest() != DEFAULT_HASHES[weights.name]:
+                    raise EngineFailure("MODEL_MISSING", "cached TSPAN weights failed SHA-256 verification")
+
+    return weights
+
+
+def build_spandrel_upscaler(request, numpy, weights=None):
+    if weights is None:
+        weights = resolve_weights(request)
 
     try:
         import torch
@@ -406,12 +419,13 @@ def encode_frames(session, request, modules, upscaler_factory):
 
 
 def run(session, request):
+    weights = None if request["dry_run"] else resolve_weights(request)
     modules = load_modules()
     _, cv2, numpy = modules
     if request["dry_run"]:
         factory = lambda: build_dry_run_upscaler(request["scale"], cv2)
     else:
-        factory = lambda: build_spandrel_upscaler(request, numpy)
+        factory = lambda: build_spandrel_upscaler(request, numpy, weights)
     finished = False
     try:
         finished = encode_frames(session, request, modules, factory)

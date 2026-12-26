@@ -4,7 +4,15 @@ export const TERMINAL_JOB_STATES = new Set([
   "completed",
   "failed",
   "cancelled",
+  "interrupted",
 ]);
+
+type Queue = { ids: string[]; failed: boolean };
+
+export function trackQueue(prev: Queue | null, ids: string[], failed = false): Queue | null {
+  if (!ids.length && !prev) return null;
+  return { ids: [...new Set([...(prev?.ids ?? []), ...ids])], failed: failed || Boolean(prev?.failed) };
+}
 
 const INITIAL_RUNNING_PHASES = new Set(["queued", "resuming"]);
 

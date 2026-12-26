@@ -3,7 +3,7 @@ use crate::{
     persistence::{MemoryStore, RecoveryReport, SqliteStore, StoreError, StoredStagePlan},
     pipeline::{
         extract_preview_pairs, PipelineError, PreviewSampleRequest, PreviewSampleResult,
-        WATERMARK_LAMA_ENGINE_ID,
+        PreviewStagesRequest, VideoStageSpec, CHECKPOINT_PARAM,
     },
     privacy::PrivateWorkspaces,
     supervisor::{
@@ -14,9 +14,9 @@ use crate::{
 };
 use hinomo_core::{
     domain::{
-        BatchConstraint, Job, OomBackoffDelta, OomBackoffPolicy, OomDecision, OomParameters,
-        OutputArtifact, OutputArtifactKind, SourceMedia, Stage, SubtitleOutputOptions,
-        SubtitleTrack, TermDictionary, TranslationLocation,
+        BatchConstraint, CheckpointMode, Job, OomBackoffDelta, OomBackoffPolicy, OomDecision,
+        OomParameters, OutputArtifact, OutputArtifactKind, SourceMedia, Stage,
+        SubtitleOutputOptions, SubtitleTrack, TermDictionary, TranslationLocation,
     },
     ipc::{EngineErrorCode, EventBody, IpcEvent, RunSpec},
     job::{JobBranch, JobState, JobStateMachine},
@@ -405,23 +405,44 @@ impl Scheduler {
         request: PreviewSampleRequest,
         cancel: CancellationToken,
     ) -> Result<PreviewSampleResult, PipelineError> {
-        let ipc_params = request.params.to_ipc_params()?;
+        self.run_preview_stages(
+            media_tools,
+            PreviewStagesRequest {
+                hardware_tier: None,
+                source_media: request.source_media,
+                sample: request.sample,
+                stages: vec![VideoStageSpec::watermark_lama(
+                    request.engine_command,
+                    request.params,
+                )?],
+                private_mode: request.private_mode,
+                frame_samples: request.frame_samples,
+            },
+            cancel,
+        )
+        .await
+    }
+
+    pub async fn run_preview_stages(
+        &self,
+        media_tools: &MediaTools,
+        request: PreviewStagesRequest,
+        cancel: CancellationToken,
+    ) -> Result<PreviewSampleResult, PipelineError> {
+        hinomo_core::domain::StageOrder::new(request.stages.iter().map(|s| s.stage).collect())?;
+        if request.stages.is_empty() || request.stages.iter().any(|s| !s.stage.is_video()) {
+            return Err(PipelineError::InvalidStagePlan(
+                "preview requires video stages",
+            ));
+        }
         let source_path = self
             .inner
             .validate_job_path(request.source_media.path())
             .map_err(|_| {
                 PipelineError::Supervisor(crate::supervisor::SupervisorError::InvalidRequest)
             })?;
-        let source_media = SourceMedia::new(&source_path)?;
+        let mut after_path = source_path.clone();
         let range = request.sample.range();
-        let required_vram_mb = self
-            .inner
-            .catalog
-            .gpu_requirement(WATERMARK_LAMA_ENGINE_ID, Some(Stage::WatermarkRemoval), 0)
-            .map_err(|_| {
-                PipelineError::Supervisor(crate::supervisor::SupervisorError::InvalidRequest)
-            })?;
-
         let mut lease =
             self.inner
                 .gpu
@@ -437,60 +458,73 @@ impl Scheduler {
 
         let mut workspace = self.inner.private.create()?;
         let preview_id = format!("preview-{}", Uuid::new_v4());
-        let attempt = AttemptRequest {
-            command: request.engine_command,
-            job_id: preview_id,
-            stage_id: "preview-watermark-lama".into(),
-            spec: RunSpec {
-                engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
-                attempt: NonZeroU32::MIN,
-                source_media,
-                output_path: PathBuf::from("preview.mkv"),
-                clip_range: Some(range),
-                private_mode: request.private_mode,
-                params: ipc_params,
-            },
-            work_root: workspace.path().to_path_buf(),
-            required_vram_mb: if lease.recovering {
-                required_vram_mb.max(1)
-            } else {
-                required_vram_mb
-            },
-            validation: ArtifactValidation::Media(ArtifactExpectation {
-                video_codec: Some("ffv1".into()),
-                ..Default::default()
-            }),
-        };
+        for (index, stage) in request.stages.into_iter().enumerate() {
+            let required_vram_mb = self
+                .inner
+                .catalog
+                .gpu_requirement(&stage.engine_id, Some(stage.stage), stage.required_vram_mb)
+                .map_err(|_| PipelineError::InvalidStagePlan("invalid preview engine"))?;
+            let params = crate::pipeline::resolve_video_params(
+                &self.inner.catalog,
+                &stage.engine_id,
+                request.hardware_tier,
+                &stage.params,
+            )?;
+            let attempt = AttemptRequest {
+                command: stage.engine_command,
+                job_id: preview_id.clone(),
+                stage_id: format!("preview-{index}"),
+                spec: RunSpec {
+                    engine_id: stage.engine_id,
+                    attempt: NonZeroU32::MIN,
+                    source_media: SourceMedia::new(&after_path)?,
+                    output_path: PathBuf::from(format!("preview-{index}.mkv")),
+                    clip_range: (index == 0).then_some(range),
+                    private_mode: request.private_mode,
+                    params,
+                },
+                work_root: workspace.path().to_path_buf(),
+                required_vram_mb: if lease.recovering {
+                    required_vram_mb.max(1)
+                } else {
+                    required_vram_mb
+                },
+                validation: ArtifactValidation::Media(ArtifactExpectation {
+                    video_codec: Some("ffv1".into()),
+                    ..Default::default()
+                }),
+            };
 
-        let raw_report = self.inner.supervisor.execute(attempt, cancel).await;
-        let report = match self.inner.accept_preview_attempt(raw_report) {
-            Ok(report) => report,
-            Err(error) => {
-                let _ = workspace.cleanup();
-                return Err(error);
+            let raw_report = self.inner.supervisor.execute(attempt, cancel.clone()).await;
+            let report = match self.inner.accept_preview_attempt(raw_report) {
+                Ok(report) => report,
+                Err(error) => {
+                    let _ = workspace.cleanup();
+                    return Err(error);
+                }
+            };
+            if report.available_before_mb.is_some() {
+                lease.confirm_recovered();
             }
-        };
-        if report.available_before_mb.is_some() {
-            lease.confirm_recovered();
+
+            let artifact = match report.disposition {
+                AttemptDisposition::Completed(artifact) => artifact,
+                AttemptDisposition::Cancelled => {
+                    workspace.cleanup()?;
+                    return Err(PipelineError::Cancelled);
+                }
+                AttemptDisposition::Failed { code, message } => {
+                    workspace.cleanup()?;
+                    return Err(PipelineError::EngineFailed {
+                        code: format!("{code:?}"),
+                        message,
+                    });
+                }
+            };
+
+            after_path = artifact.path().to_path_buf();
         }
         drop(lease);
-
-        let artifact = match report.disposition {
-            AttemptDisposition::Completed(artifact) => artifact,
-            AttemptDisposition::Cancelled => {
-                workspace.cleanup()?;
-                return Err(PipelineError::Cancelled);
-            }
-            AttemptDisposition::Failed { code, message } => {
-                workspace.cleanup()?;
-                return Err(PipelineError::EngineFailed {
-                    code: format!("{code:?}"),
-                    message,
-                });
-            }
-        };
-
-        let after_path = artifact.path().to_path_buf();
         let tools = media_tools.clone();
         let frame_count = request.frame_samples.clamp(1, 5);
         let extracted = tokio::task::spawn_blocking(move || {
@@ -638,7 +672,13 @@ impl SchedulerInner {
                 .as_ref()
                 .and_then(Value::as_object)
                 .unwrap_or(&empty);
-            stage.params = OomBackoffPolicy::effective_params(defaults, &stage.params);
+            stage.params = crate::pipeline::resolve_video_params(
+                &self.catalog,
+                &stage.engine_id,
+                None,
+                &stage.params,
+            )
+            .map_err(|_| SchedulerError::InvalidJob)?;
             stage.params.remove("backoff");
             stage.backoff = stage
                 .backoff
@@ -1137,6 +1177,21 @@ impl SchedulerInner {
                 if cancel.is_cancelled() {
                     return Err(SchedulerError::Cancelled);
                 }
+                let mut params = stage.params.clone();
+                let mode: CheckpointMode = params
+                    .remove(CHECKPOINT_PARAM)
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|_| SchedulerError::InvalidJob)?
+                    .unwrap_or_default();
+                let nvenc =
+                    mode == CheckpointMode::NearLosslessNvenc && index + 1 < request.stages.len();
+                let mut checkpoint_validation = stage.validation.clone();
+                if nvenc {
+                    if let ArtifactValidation::Media(expected) = &mut checkpoint_validation {
+                        expected.video_codec = Some("hevc".into());
+                    }
+                }
                 if resumable {
                     if let Some(previous) = checkpoints
                         .iter()
@@ -1146,7 +1201,7 @@ impl SchedulerInner {
                         })
                     {
                         if previous
-                            .verify_media(&stage.validation, std::time::Duration::from_secs(5))
+                            .verify_media(&checkpoint_validation, std::time::Duration::from_secs(5))
                             .await
                             .is_ok()
                         {
@@ -1183,7 +1238,7 @@ impl SchedulerInner {
                     request.job.clip_range
                 };
                 let mut lease = self.gpu.acquire(false, request.priority, cancel).await?;
-                let mut params = stage.params.clone();
+
                 let mut attempt = 1;
                 let mut backoff_delta = None;
                 loop {
@@ -1243,6 +1298,23 @@ impl SchedulerInner {
                             if artifact.is_none() && !request.job.private_mode.0 {
                                 self.verify_job_source(&request.job).await?;
                             }
+                            let verified = if nvenc {
+                                let encoded = encode_checkpoint(
+                                    workspace,
+                                    &verified,
+                                    &checkpoint_validation,
+                                    cancel,
+                                )
+                                .await?;
+                                fs::remove_file(verified.path())?;
+                                if let Some(last) = attempts.last_mut() {
+                                    last.disposition =
+                                        AttemptDisposition::Completed(encoded.clone());
+                                }
+                                encoded
+                            } else {
+                                verified
+                            };
                             if request.job.private_mode.0 {
                                 self.memory.commit_checkpoint(
                                     &request.job.id,
@@ -1612,6 +1684,53 @@ fn apply_translation(
         cue.text = text;
     }
     Ok(())
+}
+
+async fn encode_checkpoint(
+    workspace: &Path,
+    source: &ValidatedArtifact,
+    validation: &ArtifactValidation,
+    cancel: &CancellationToken,
+) -> Result<ValidatedArtifact, SchedulerError> {
+    let path = workspace.join(format!("checkpoint-{}.mkv", Uuid::new_v4()));
+    let mut command = MediaTools::default()
+        .final_encode_command(source.path(), &path, NvencCodec::Hevc)
+        .map_err(|_| SchedulerError::InvalidJob)?;
+    let end = command.args.len() - 1;
+    command.args.splice(
+        end..end,
+        ["-rc", "constqp", "-qp", "12"].map(OsString::from),
+    );
+    let result = async {
+        let mut child = Command::new(command.program)
+            .args(command.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let status = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                child.kill().await?;
+                return Err(SchedulerError::Cancelled);
+            }
+            status = child.wait() => status?,
+        };
+        if !status.success() {
+            return Err(SchedulerError::StageFailed);
+        }
+        let artifact = ValidatedArtifact::from_existing(workspace, &path)?;
+        artifact
+            .verify_media(validation, std::time::Duration::from_secs(5))
+            .await?;
+        Ok(artifact)
+    }
+    .await;
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]

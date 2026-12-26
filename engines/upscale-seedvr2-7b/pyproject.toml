@@ -1,6 +1,7 @@
 [project]
 name = "hinomo-upscale-seedvr2-7b"
 version = "0.1.0"
+license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
     "torch==2.7.1",
@@ -9,12 +10,20 @@ dependencies = [
     "peft>=0.17.0",
     "gguf>=0.19.0",
     "einops>=0.8",
-    "rotary-embedding-torch",
+    "rotary-embedding-torch>=0.5.3",
+    "safetensors>=0.5",
+    "omegaconf>=2.3.0",
+    "psutil",
+    "tqdm",
+    "matplotlib",
     "av>=14.0",
     "opencv-python-headless>=4.10",
     "numpy>=2.0",
     "pillow>=10.0",
 ]
+
+[project.urls]
+NumZ = "https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler/tree/f7362118d67db1045f4374428a0f5c814c7d0b7a"
 
 [tool.uv]
 package = false

@@ -2,9 +2,9 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use hinomo_core::{
     domain::{
-        recommended_params, ClipRange, HardwareTier, OutputArtifact, PreviewSample, PrivateMode,
-        SourceMedia, Stage, StageOrder, SubtitleOutputOptions, TermDictionary, TermEntry,
-        TranslationLocation,
+        recommended_params, CheckpointMode, ClipRange, HardwareTier, OutputArtifact, PreviewSample,
+        PrivateMode, SourceMedia, Stage, StageOrder, SubtitleOutputOptions, TermDictionary,
+        TermEntry, TranslationLocation,
     },
     job::JobState,
 };
@@ -19,14 +19,15 @@ use hinomo_runtime::{
     persistence::{SqliteStore, StoredTranslationProfile},
     pipeline::{
         attach_subtitle_pipeline, build_subtitle_only_job, build_video_pipeline_job,
-        MosaicKukkiriLtxParams, MosaicKukkiriParams, PreviewSampleRequest, SttEngineParams,
-        SubtitleJobSpec, UpscaleSeedVr2Params, UpscaleTspanParams, VideoPipelineJobSpec,
-        VideoStageSpec, WatermarkDiffuEraserParams, WatermarkLamaParams,
-        MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, MOSAIC_KUKKIRI_LTX_ENGINE_ID,
-        STT_KOTOBA_WHISPER_ENGINE_ID, STT_WHISPERX_ENGINE_ID, UPSCALE_SEEDVR2_3B_ENGINE_ID,
-        UPSCALE_SEEDVR2_7B_ENGINE_ID, UPSCALE_TSPAN_ENGINE_ID, WATERMARK_DIFFUERASER_ENGINE_ID,
-        WATERMARK_LAMA_ENGINE_ID,
+        validate_mask_regions, MosaicKukkiriLtxParams, MosaicKukkiriParams, PreviewSampleRequest,
+        PreviewStagesRequest, SttEngineParams, SubtitleJobSpec, UpscaleSeedVr2Params,
+        UpscaleTspanParams, VideoPipelineJobSpec, VideoStageSpec, WatermarkDiffuEraserParams,
+        WatermarkLamaParams, MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, MOSAIC_KUKKIRI_LTX_ENGINE_ID,
+        STT_KOTOBA_WHISPER_ENGINE_ID, STT_WHISPERX_ENGINE_ID, UPSCALE_FLASHVSR_PLUS_ENGINE_ID,
+        UPSCALE_SEEDVR2_3B_ENGINE_ID, UPSCALE_SEEDVR2_7B_ENGINE_ID, UPSCALE_TSPAN_ENGINE_ID,
+        WATERMARK_DIFFUERASER_ENGINE_ID, WATERMARK_LAMA_ENGINE_ID, WATERMARK_PROPAINTERX_ENGINE_ID,
     },
+    power::{OsPowerExecutor, PowerAction, PowerExecutionPlan, PowerExecutor, PowerOutcome},
     scheduler::{
         FinalEncodeConfig, JobHandle, JobProgressUpdate, NoCompletionHook, Scheduler,
         SubmitOptions, SubtitleTranslationConfig,
@@ -85,6 +86,10 @@ pub struct FrameResponse {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EngineCatalogItem {
+    pub weights_ready: bool,
+    pub weights_bytes: u64,
+    pub weights_path: Option<String>,
+    pub weights_note: String,
     pub id: String,
     pub stage: Stage,
     pub display_name: String,
@@ -116,9 +121,13 @@ pub struct ClipRangeInput {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PreviewSampleInput {
+    pub hardware_tier: Option<HardwareTier>,
+    #[serde(default)]
+    pub stages: Vec<VideoStageInput>,
     pub source_path: PathBuf,
     pub start_ms: u64,
     pub end_ms: u64,
+    #[serde(default)]
     pub mask_regions: Vec<[f64; 4]>,
     #[serde(default = "default_crop_padding")]
     pub crop_padding: u32,
@@ -161,8 +170,25 @@ pub struct HardwareTierResponse {
 #[serde(tag = "stage", rename_all = "snake_case")]
 pub enum VideoStageInput {
     WatermarkRemoval {
+        #[serde(default)]
+        keep_zones: Vec<[f64; 4]>,
+        #[serde(default)]
+        auto_detect: Option<serde_json::Value>,
+        #[serde(default)]
+        neighbor_length: Option<u32>,
+        #[serde(default)]
+        ref_stride: Option<u32>,
+        #[serde(default)]
+        subvideo_length: Option<u32>,
+        #[serde(default)]
+        raft_iter: Option<u32>,
+        #[serde(default)]
+        mask_dilation: Option<u32>,
+        #[serde(default)]
+        fp16: Option<bool>,
         #[serde(default = "default_lama_engine_id")]
         engine_id: String,
+        #[serde(default)]
         mask_regions: Vec<[f64; 4]>,
         #[serde(default)]
         crop_padding: Option<u32>,
@@ -196,6 +222,14 @@ pub enum VideoStageInput {
         dry_run_restore: bool,
     },
     Upscaling {
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        sparse_ratio: Option<f64>,
+        #[serde(default)]
+        local_range: Option<u32>,
+        #[serde(default)]
+        color_fix: Option<bool>,
         #[serde(default = "default_tspan_engine_id")]
         engine_id: String,
         #[serde(default)]
@@ -290,12 +324,16 @@ pub struct SubtitleJobInput {
     pub soft_mux: bool,
     #[serde(default)]
     pub approve_private_remote: bool,
+    pub approved_private_remote_origin: Option<String>,
+    pub private_remote_approval_id: Option<String>,
     #[serde(default)]
     pub chunk_lines: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SubmitJobInput {
+    #[serde(default)]
+    pub checkpoint_mode: CheckpointMode,
     pub source_path: PathBuf,
     pub output_directory: PathBuf,
     pub clip_range: Option<ClipRangeInput>,
@@ -369,6 +407,13 @@ fn default_local_required_vram_mb() -> u64 {
     2048
 }
 
+fn non_null_params(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    let serde_json::Value::Object(mut map) = value else {
+        unreachable!()
+    };
+    map.retain(|_, v| !v.is_null());
+    map
+}
 fn default_true() -> bool {
     true
 }
@@ -423,6 +468,8 @@ fn preset_map_for_tier(
 ) -> BTreeMap<String, serde_json::Map<String, serde_json::Value>> {
     let mut map = BTreeMap::new();
     for engine_id in [
+        WATERMARK_PROPAINTERX_ENGINE_ID,
+        UPSCALE_FLASHVSR_PLUS_ENGINE_ID,
         WATERMARK_LAMA_ENGINE_ID,
         WATERMARK_DIFFUERASER_ENGINE_ID,
         MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID,
@@ -515,7 +562,102 @@ struct ActiveJob {
     submit_order: u64,
 }
 
+#[derive(Debug, Serialize)]
+pub struct SystemResourcesResponse {
+    pub detected: bool,
+    pub tier: HardwareTier,
+    pub total_vram_mb: u64,
+    pub available_vram_mb: u64,
+    pub total_ram_gb: u64,
+}
+
+fn ram_bytes() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetPhysicallyInstalledSystemMemory(total_kib: *mut u64) -> i32;
+        }
+        let mut kib = 0u64;
+        // SAFETY: Windows writes one u64 to the caller-owned output buffer.
+        if unsafe { GetPhysicallyInstalledSystemMemory(&mut kib) } == 0 {
+            return None;
+        }
+        kib.checked_mul(1024)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/proc/meminfo")
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix("MemTotal:"))?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(1024)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
+}
+
+fn default_power_grace_seconds() -> u64 {
+    60
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SchedulePowerActionInput {
+    pub action: PowerAction,
+    #[serde(default = "default_power_grace_seconds")]
+    pub grace_seconds: u64,
+    #[serde(default = "default_true")]
+    pub only_if_all_succeeded: bool,
+    #[serde(default)]
+    pub tracked_job_ids: Vec<String>,
+}
+#[derive(Debug, Serialize)]
+pub struct PowerActionStatusResponse {
+    pub scheduled: bool,
+    pub action: PowerAction,
+    pub status: String,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct PowerCountdownEvent {
+    pub action: PowerAction,
+    pub remaining_seconds: u64,
+    pub status: String,
+    pub message: Option<String>,
+}
+
+struct ProtectedWork(Arc<AtomicU64>);
+
+impl Drop for ProtectedWork {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn queue_blocks_power(jobs: &[JobSummary], ids: &[String], require_success: bool) -> bool {
+    jobs.iter()
+        .any(|j| matches!(j.state.as_str(), "running" | "queued"))
+        || (require_success && ids.is_empty())
+        || ids.iter().any(|id| {
+            !jobs
+                .iter()
+                .any(|j| j.id == *id && (!require_success || j.state == "completed"))
+        })
+}
+
+enum PowerState {
+    Idle,
+    Countdown(CancellationToken),
+    Executing,
+}
+
 pub struct AppRuntime {
+    data_dir: PathBuf,
     engines_dir: PathBuf,
     catalog: EngineCatalog,
     installer: Arc<EngineInstaller>,
@@ -526,6 +668,9 @@ pub struct AppRuntime {
     media_tools: MediaTools,
     jobs: Arc<Mutex<HashMap<String, ActiveJob>>>,
     profile_lock: Mutex<()>,
+    used_approvals: Mutex<HashSet<Uuid>>,
+    protected_work: Arc<AtomicU64>,
+    power: Mutex<PowerState>,
     next_job_order: AtomicU64,
     engine_command_overrides: HashMap<String, EngineCommand>,
 }
@@ -620,6 +765,7 @@ impl AppRuntime {
         }
 
         Ok(Self {
+            data_dir,
             engines_dir,
             catalog,
             installer,
@@ -630,6 +776,9 @@ impl AppRuntime {
             media_tools,
             jobs: Arc::new(Mutex::new(HashMap::new())),
             profile_lock: Mutex::new(()),
+            used_approvals: Mutex::default(),
+            protected_work: Arc::default(),
+            power: Mutex::new(PowerState::Idle),
             next_job_order: AtomicU64::new(1),
             engine_command_overrides,
         })
@@ -654,6 +803,170 @@ impl AppRuntime {
 
     fn resolve_lama_command(&self) -> Result<EngineCommand, String> {
         self.resolve_engine_command(WATERMARK_LAMA_ENGINE_ID)
+    }
+
+    pub async fn get_system_resources(&self) -> SystemResourcesResponse {
+        let (gpu, ram) = tokio::join!(
+            self.detect_hardware_tier(),
+            tokio::task::spawn_blocking(ram_bytes)
+        );
+        SystemResourcesResponse {
+            detected: gpu.detected,
+            tier: gpu.tier,
+            total_vram_mb: gpu.total_vram_mb,
+            available_vram_mb: gpu.available_vram_mb,
+            total_ram_gb: ram.ok().flatten().unwrap_or_default().div_ceil(1 << 30),
+        }
+    }
+
+    fn lock_power(&self) -> Result<std::sync::MutexGuard<'_, PowerState>, String> {
+        self.power
+            .lock()
+            .map_err(|_| "power state unavailable".to_string())
+    }
+
+    fn reserve_job_start(&self) -> Result<std::sync::MutexGuard<'_, PowerState>, String> {
+        let guard = self.lock_power()?;
+        match &*guard {
+            PowerState::Executing => return Err("power action in progress".into()),
+            PowerState::Countdown(token) => token.cancel(),
+            PowerState::Idle => {}
+        }
+        Ok(guard)
+    }
+
+    pub fn cancel_power_action(&self) -> Result<bool, String> {
+        if let PowerState::Countdown(token) = &*self.lock_power()? {
+            if !token.is_cancelled() {
+                token.cancel();
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn begin_protected_work(&self) -> Result<ProtectedWork, String> {
+        let _guard = self.reserve_job_start()?;
+        self.protected_work.fetch_add(1, Ordering::Release);
+        Ok(ProtectedWork(self.protected_work.clone()))
+    }
+
+    fn power_blocked(&self, require_success: bool, ids: &[String]) -> Result<bool, String> {
+        Ok(self.protected_work.load(Ordering::Acquire) != 0
+            || queue_blocks_power(&self.list_jobs()?, ids, require_success))
+    }
+
+    pub fn schedule_power_action(
+        self: &Arc<Self>,
+        input: SchedulePowerActionInput,
+        emit: impl Fn(PowerCountdownEvent) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Result<PowerActionStatusResponse, String> {
+        self.schedule_with_executor(input, emit, Arc::new(OsPowerExecutor))
+    }
+
+    fn schedule_with_executor(
+        self: &Arc<Self>,
+        input: SchedulePowerActionInput,
+        emit: impl Fn(PowerCountdownEvent) -> Result<(), String> + Send + Sync + 'static,
+        executor: Arc<dyn PowerExecutor>,
+    ) -> Result<PowerActionStatusResponse, String> {
+        let SchedulePowerActionInput {
+            action,
+            grace_seconds,
+            only_if_all_succeeded,
+            tracked_job_ids,
+        } = input;
+        let mut guard = self.lock_power()?;
+        if action == PowerAction::None
+            || !matches!(*guard, PowerState::Idle)
+            || self.power_blocked(only_if_all_succeeded, &tracked_job_ids)?
+        {
+            drop(guard);
+            emit(PowerCountdownEvent {
+                action,
+                remaining_seconds: 0,
+                status: "skipped".into(),
+                message: None,
+            })?;
+            return Ok(PowerActionStatusResponse {
+                scheduled: false,
+                action,
+                status: "skipped".into(),
+            });
+        }
+        let token = CancellationToken::new();
+        *guard = PowerState::Countdown(token.clone());
+        drop(guard);
+        let countdown = move |remaining_seconds| PowerCountdownEvent {
+            action,
+            remaining_seconds,
+            status: "countdown".into(),
+            message: None,
+        };
+        if let Err(error) = emit(countdown(grace_seconds)) {
+            token.cancel();
+            *self.lock_power()? = PowerState::Idle;
+            return Err(error);
+        }
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let plan = PowerExecutionPlan {
+                action,
+                grace_seconds,
+            };
+            let mut blocked = None;
+            let outcome = plan
+                .run(executor.as_ref(), &token, |remaining_seconds| {
+                    if remaining_seconds != grace_seconds {
+                        if let Err(error) = emit(countdown(remaining_seconds)) {
+                            blocked = Some(error);
+                            token.cancel();
+                            return;
+                        }
+                    }
+                    if remaining_seconds == 0 {
+                        let check = runtime.lock_power().and_then(|mut state| {
+                            if token.is_cancelled() {
+                                return Ok(());
+                            }
+                            if runtime.power_blocked(only_if_all_succeeded, &tracked_job_ids)? {
+                                return Err("job state prevents power action".into());
+                            }
+                            *state = PowerState::Executing;
+                            Ok(())
+                        });
+                        if let Err(reason) = check {
+                            blocked = Some(reason);
+                            token.cancel();
+                        }
+                    }
+                })
+                .await;
+            let (status, message) = match outcome {
+                Ok(PowerOutcome::Executed(_)) => ("executed", None),
+                Ok(PowerOutcome::Cancelled) if blocked.is_none() => ("cancelled", None),
+                Ok(_) => ("skipped", blocked),
+                Err(e) => ("failed", Some(e.to_string())),
+            };
+            if let Ok(mut guard) = runtime.lock_power() {
+                *guard = PowerState::Idle;
+            }
+            if emit(PowerCountdownEvent {
+                action,
+                remaining_seconds: 0,
+                status: status.into(),
+                message,
+            })
+            .is_err()
+            {
+                eprintln!("Failed to deliver terminal power event: {status}");
+            }
+        });
+        Ok(PowerActionStatusResponse {
+            scheduled: true,
+            action,
+            status: "countdown".into(),
+        })
     }
 
     pub async fn detect_hardware_tier(&self) -> HardwareTierResponse {
@@ -683,8 +996,10 @@ impl AppRuntime {
     }
 
     pub async fn probe_media(&self, path: PathBuf) -> Result<ProbeMediaResponse, String> {
+        let work = self.begin_protected_work()?;
         let tools = self.media_tools.clone();
         tokio::task::spawn_blocking(move || {
+            let _work = work;
             let media_info = tools.probe(&path).map_err(|error| error.to_string())?;
             let duration_ms = (media_info.duration_seconds * 1000.0).floor() as u64;
             let preview_timestamp_ms = (duration_ms / 2).min(1000);
@@ -707,8 +1022,10 @@ impl AppRuntime {
         path: PathBuf,
         timestamp_ms: u64,
     ) -> Result<FrameResponse, String> {
+        let work = self.begin_protected_work()?;
         let tools = self.media_tools.clone();
         tokio::task::spawn_blocking(move || {
+            let _work = work;
             let png = tools
                 .extract_frame_png(&path, timestamp_ms)
                 .map_err(|error| error.to_string())?;
@@ -734,7 +1051,18 @@ impl AppRuntime {
                     .join(&entry.id)
                     .join("pyproject.toml")
                     .is_file();
+            let weights = hinomo_runtime::installer::engine_weights_status(
+                &self.data_dir,
+                &self.engines_dir,
+                &entry.id,
+            );
             items.push(EngineCatalogItem {
+                weights_ready: weights.weights_ready,
+                weights_bytes: weights.weights_bytes,
+                weights_path: weights
+                    .weights_path
+                    .map(|p| p.to_string_lossy().into_owned()),
+                weights_note: weights.weights_note,
                 id: entry.id.clone(),
                 stage: entry.stage,
                 display_name: entry.display_name.clone(),
@@ -760,6 +1088,7 @@ impl AppRuntime {
         accepted_license: bool,
         mut on_progress: impl FnMut(InstallProgress) + Send,
     ) -> Result<EngineInstallStatus, String> {
+        let _work = self.begin_protected_work()?;
         self.installer
             .install(&engine_id, accepted_license, &mut on_progress)
             .await
@@ -767,6 +1096,7 @@ impl AppRuntime {
     }
 
     pub fn uninstall_engine(&self, engine_id: &str) -> Result<(), String> {
+        let _work = self.begin_protected_work()?;
         self.installer
             .uninstall(engine_id)
             .map_err(|error| error.to_string())
@@ -778,6 +1108,7 @@ impl AppRuntime {
         sdk_path: &Path,
         accepted_license: bool,
     ) -> Result<EngineInstallStatus, String> {
+        let _work = self.begin_protected_work()?;
         self.installer
             .register_byob_path(engine_id, sdk_path, accepted_license)
             .map_err(|error| error.to_string())
@@ -1060,6 +1391,32 @@ impl AppRuntime {
             None => None,
         };
 
+        let approval = if private_mode && input.approve_private_remote {
+            let endpoint = remote
+                .as_ref()
+                .filter(|_| !input.local_only)
+                .ok_or("private approval requires a remote profile")?;
+            let origin = endpoint.url().origin().ascii_serialization();
+            if input.approved_private_remote_origin.as_deref() != Some(origin.as_str()) {
+                return Err("private approval origin missing or changed".into());
+            }
+            let id = input
+                .private_remote_approval_id
+                .as_deref()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or("missing private approval ID")?;
+            if !self
+                .used_approvals
+                .lock()
+                .map_err(|_| "approval registry unavailable")?
+                .insert(id)
+            {
+                return Err("private approval already consumed".into());
+            }
+            Some(SessionApproval::explicitly_approve(job_id, endpoint))
+        } else {
+            None
+        };
         let translation = if remote.is_some() || local.is_some() {
             let dictionary = match input
                 .dictionary_name
@@ -1073,13 +1430,6 @@ impl AppRuntime {
                     .map_err(|error| error.to_string())?
                     .ok_or_else(|| format!("Term Dictionary not found: {name}"))?,
                 None => TermDictionary::default(),
-            };
-            let approval = if private_mode && input.approve_private_remote {
-                remote
-                    .as_ref()
-                    .map(|endpoint| SessionApproval::explicitly_approve(job_id, endpoint))
-            } else {
-                None
             };
             let local_required_vram_mb = if local.is_some() {
                 input.local_required_vram_mb.max(1)
@@ -1121,32 +1471,50 @@ impl AppRuntime {
         &self,
         input: PreviewSampleInput,
     ) -> Result<PreviewSampleResponse, String> {
+        let _work = self.begin_protected_work()?;
         let source_media =
             SourceMedia::new(input.source_path).map_err(|error| error.to_string())?;
         let range =
             ClipRange::new(input.start_ms, input.end_ms).map_err(|error| error.to_string())?;
         let sample = PreviewSample::new(range).map_err(|error| error.to_string())?;
-        let command = self.resolve_lama_command()?;
-        let result = self
-            .scheduler
-            .run_preview_sample(
-                &self.media_tools,
-                PreviewSampleRequest {
-                    source_media,
-                    sample,
-                    engine_command: command,
-                    params: WatermarkLamaParams {
-                        mask_regions: input.mask_regions,
-                        crop_padding: input.crop_padding,
-                        dry_run_inpaint: input.dry_run_inpaint,
+        let result = if input.stages.is_empty() {
+            let command = self.resolve_lama_command()?;
+            self.scheduler
+                .run_preview_sample(
+                    &self.media_tools,
+                    PreviewSampleRequest {
+                        source_media,
+                        sample,
+                        engine_command: command,
+                        params: WatermarkLamaParams {
+                            mask_regions: input.mask_regions,
+                            crop_padding: input.crop_padding,
+                            dry_run_inpaint: input.dry_run_inpaint,
+                        },
+                        private_mode: PrivateMode(input.private_mode),
+                        frame_samples: input.frame_samples,
                     },
-                    private_mode: PrivateMode(input.private_mode),
-                    frame_samples: input.frame_samples,
-                },
-                CancellationToken::new(),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
+                    CancellationToken::new(),
+                )
+                .await
+        } else {
+            let (_, stages) = self.video_specs(input.stages, input.hardware_tier)?;
+            self.scheduler
+                .run_preview_stages(
+                    &self.media_tools,
+                    PreviewStagesRequest {
+                        hardware_tier: input.hardware_tier,
+                        source_media,
+                        sample,
+                        stages,
+                        private_mode: PrivateMode(input.private_mode),
+                        frame_samples: input.frame_samples,
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+        }
+        .map_err(|error| error.to_string())?;
         Ok(PreviewSampleResponse {
             start_ms: result.start_ms,
             end_ms: result.end_ms,
@@ -1170,6 +1538,14 @@ impl AppRuntime {
     ) -> Result<(StageOrder, Vec<VideoStageSpec>), String> {
         let stage_inputs = if input.stages.is_empty() {
             vec![VideoStageInput::WatermarkRemoval {
+                keep_zones: Default::default(),
+                auto_detect: Default::default(),
+                neighbor_length: Default::default(),
+                ref_stride: Default::default(),
+                subvideo_length: Default::default(),
+                raft_iter: Default::default(),
+                mask_dilation: Default::default(),
+                fp16: Default::default(),
                 engine_id: WATERMARK_LAMA_ENGINE_ID.to_owned(),
                 mask_regions: input.mask_regions.clone(),
                 crop_padding: Some(input.crop_padding),
@@ -1183,11 +1559,26 @@ impl AppRuntime {
             input.stages.clone()
         };
 
+        self.video_specs(stage_inputs, input.hardware_tier)
+    }
+    fn video_specs(
+        &self,
+        stage_inputs: Vec<VideoStageInput>,
+        hardware_tier: Option<HardwareTier>,
+    ) -> Result<(StageOrder, Vec<VideoStageSpec>), String> {
         let mut order = Vec::with_capacity(stage_inputs.len());
         let mut specs = Vec::with_capacity(stage_inputs.len());
         for stage_input in stage_inputs {
             match stage_input {
                 VideoStageInput::WatermarkRemoval {
+                    keep_zones,
+                    auto_detect,
+                    neighbor_length,
+                    ref_stride,
+                    subvideo_length,
+                    raft_iter,
+                    mask_dilation,
+                    fp16,
                     engine_id,
                     mask_regions,
                     crop_padding,
@@ -1196,120 +1587,200 @@ impl AppRuntime {
                     num_inference_steps,
                     model_path,
                     dry_run_inpaint,
-                } => match engine_id.as_str() {
-                    WATERMARK_LAMA_ENGINE_ID => {
-                        let command = self.resolve_engine_command(&engine_id)?;
-                        let effective_padding = crop_padding.unwrap_or_else(|| {
-                            input
-                                .hardware_tier
-                                .and_then(|tier| {
-                                    recommended_params(WATERMARK_LAMA_ENGINE_ID, tier)
-                                        .get("crop_padding")
-                                        .and_then(serde_json::Value::as_u64)
-                                })
-                                .unwrap_or(64) as u32
-                        });
-                        WatermarkLamaParams {
-                            mask_regions: mask_regions.clone(),
-                            crop_padding: effective_padding,
-                            dry_run_inpaint,
-                        }
-                        .validate()
-                        .map_err(|error| error.to_string())?;
-                        let mut params = serde_json::Map::new();
-                        params.insert("mask_regions".into(), serde_json::json!(mask_regions));
-                        if let Some(padding) = crop_padding {
-                            params.insert("crop_padding".into(), serde_json::json!(padding));
-                        }
-                        params.insert("dry_run_inpaint".into(), serde_json::json!(dry_run_inpaint));
-                        let mut spec = VideoStageSpec::custom(
-                            Stage::WatermarkRemoval,
-                            engine_id,
-                            command,
-                            params,
-                        );
-                        spec.artifact_name = Some(PathBuf::from("watermark-lama.mkv"));
-                        order.push(Stage::WatermarkRemoval);
-                        specs.push(spec);
+                } => {
+                    if !keep_zones.is_empty() {
+                        validate_mask_regions(&keep_zones).map_err(|e| e.to_string())?;
                     }
-                    WATERMARK_DIFFUERASER_ENGINE_ID => {
-                        let command = self.resolve_engine_command(&engine_id)?;
-                        let defaults = input
-                            .hardware_tier
-                            .map(|tier| recommended_params(WATERMARK_DIFFUERASER_ENGINE_ID, tier))
-                            .unwrap_or_default();
-                        let effective_padding = crop_padding.unwrap_or_else(|| {
-                            defaults
-                                .get("crop_padding")
-                                .and_then(serde_json::Value::as_u64)
-                                .unwrap_or(64) as u32
-                        });
-                        let effective_chunk = chunk_frames.unwrap_or_else(|| {
-                            defaults
-                                .get("chunk_frames")
-                                .and_then(serde_json::Value::as_u64)
-                                .unwrap_or(16) as u32
-                        });
-                        let effective_max_img = max_img_size.unwrap_or_else(|| {
-                            defaults
-                                .get("max_img_size")
-                                .and_then(serde_json::Value::as_u64)
-                                .unwrap_or(960) as u32
-                        });
-                        let effective_steps = num_inference_steps.unwrap_or_else(|| {
-                            defaults
-                                .get("num_inference_steps")
-                                .and_then(serde_json::Value::as_u64)
-                                .unwrap_or(2) as u32
-                        });
-                        if let Some(path) = &model_path {
-                            if path.as_os_str().is_empty() {
-                                return Err("DiffuEraser model_path cannot be empty".to_owned());
+                    let auto_enabled = match &auto_detect {
+                        None => false,
+                        Some(cfg) => cfg
+                            .get("enabled")
+                            .and_then(|v| v.as_bool())
+                            .ok_or("auto_detect.enabled must be a boolean")?,
+                    };
+                    if let Some(cfg) = &auto_detect {
+                        let valid = |key: &str| {
+                            cfg[key].as_array().is_some_and(|values| {
+                                !values.is_empty()
+                                    && values.iter().all(|v| {
+                                        v.as_str().is_some_and(|s| {
+                                            !s.trim().is_empty() && s.trim() != "re:"
+                                        })
+                                    })
+                            })
+                        };
+                        match cfg["backend"].as_str().unwrap_or("auto") {
+                            "ocr" if !valid("target_texts") => {
+                                return Err("INVALID_INPUT: OCR requires explicit target_texts; visual prompts are unsupported".into());
                             }
+                            "auto" | "florence2"
+                                if auto_enabled
+                                    && mask_regions.is_empty()
+                                    && !valid("target_texts")
+                                    && !valid("prompts") =>
+                            {
+                                return Err("INVALID_INPUT: auto_detect requires target_texts or prompts without a manual mask".into());
+                            }
+                            _ => {}
                         }
-                        WatermarkDiffuEraserParams {
-                            mask_regions: mask_regions.clone(),
-                            crop_padding: effective_padding,
-                            chunk_frames: effective_chunk,
-                            max_img_size: effective_max_img,
-                            num_inference_steps: effective_steps,
-                            dry_run_inpaint,
-                        }
-                        .validate()
-                        .map_err(|error| error.to_string())?;
-                        let mut params = serde_json::Map::new();
-                        params.insert("mask_regions".into(), serde_json::json!(mask_regions));
-                        if let Some(padding) = crop_padding {
-                            params.insert("crop_padding".into(), serde_json::json!(padding));
-                        }
-                        if let Some(frames) = chunk_frames {
-                            params.insert("chunk_frames".into(), serde_json::json!(frames));
-                        }
-                        if let Some(size) = max_img_size {
-                            params.insert("max_img_size".into(), serde_json::json!(size));
-                        }
-                        if let Some(steps) = num_inference_steps {
-                            params.insert("num_inference_steps".into(), serde_json::json!(steps));
-                        }
-                        if let Some(path) = model_path {
-                            params.insert(
-                                "model_path".into(),
-                                serde_json::json!(path.to_string_lossy()),
-                            );
-                        }
-                        params.insert("dry_run_inpaint".into(), serde_json::json!(dry_run_inpaint));
-                        let mut spec = VideoStageSpec::custom(
-                            Stage::WatermarkRemoval,
-                            engine_id,
-                            command,
-                            params,
-                        );
-                        spec.artifact_name = Some(PathBuf::from("watermark-diffueraser.mkv"));
-                        order.push(Stage::WatermarkRemoval);
-                        specs.push(spec);
                     }
-                    other => return Err(format!("unsupported watermark Engine: {other}")),
-                },
+                    if engine_id != WATERMARK_PROPAINTERX_ENGINE_ID
+                        && (auto_enabled || !keep_zones.is_empty())
+                    {
+                        return Err("auto_detect and keep_zones require ProPainterX".into());
+                    }
+                    if !mask_regions.is_empty() || !auto_enabled {
+                        validate_mask_regions(&mask_regions).map_err(|e| e.to_string())?;
+                    }
+                    let mut mask_params = non_null_params(
+                        serde_json::json!({"mask_regions":mask_regions,"auto_detect":auto_detect}),
+                    );
+                    if !keep_zones.is_empty() {
+                        mask_params.insert("keep_zones".into(), serde_json::json!(keep_zones));
+                    }
+                    match engine_id.as_str() {
+                        WATERMARK_PROPAINTERX_ENGINE_ID => {
+                            if [
+                                (neighbor_length, 2),
+                                (ref_stride, 1),
+                                (subvideo_length, 2),
+                                (raft_iter, 1),
+                                (mask_dilation, 0),
+                                (crop_padding, 0),
+                            ]
+                            .into_iter()
+                            .any(|(value, min)| value.is_some_and(|n| !(min..=4096).contains(&n)))
+                                || model_path
+                                    .as_ref()
+                                    .is_some_and(|p| p.to_string_lossy().trim().is_empty())
+                            {
+                                return Err("invalid ProPainterX frame parameters".into());
+                            }
+                            let command = self.resolve_engine_command(&engine_id)?;
+                            let mut params = mask_params;
+                            let options = serde_json::json!({
+                                "neighbor_length": neighbor_length,
+                                "ref_stride": ref_stride,
+                                "subvideo_length": subvideo_length,
+                                "raft_iter": raft_iter,
+                                "mask_dilation": mask_dilation,
+                                "fp16": fp16,
+                                "crop_padding": crop_padding,
+                                "dry_run_inpaint": dry_run_inpaint,
+                                "model_path": model_path,
+                            });
+                            params.extend(non_null_params(options));
+                            order.push(Stage::WatermarkRemoval);
+                            specs.push(VideoStageSpec::custom(
+                                Stage::WatermarkRemoval,
+                                engine_id,
+                                command,
+                                params,
+                            ));
+                        }
+                        WATERMARK_LAMA_ENGINE_ID => {
+                            let command = self.resolve_engine_command(&engine_id)?;
+                            let mut params = mask_params;
+                            if let Some(padding) = crop_padding {
+                                params.insert("crop_padding".into(), serde_json::json!(padding));
+                            }
+                            params.insert(
+                                "dry_run_inpaint".into(),
+                                serde_json::json!(dry_run_inpaint),
+                            );
+                            let mut spec = VideoStageSpec::custom(
+                                Stage::WatermarkRemoval,
+                                engine_id,
+                                command,
+                                params,
+                            );
+                            spec.artifact_name = Some(PathBuf::from("watermark-lama.mkv"));
+                            order.push(Stage::WatermarkRemoval);
+                            specs.push(spec);
+                        }
+                        WATERMARK_DIFFUERASER_ENGINE_ID => {
+                            let command = self.resolve_engine_command(&engine_id)?;
+                            let defaults = hardware_tier
+                                .map(|tier| {
+                                    recommended_params(WATERMARK_DIFFUERASER_ENGINE_ID, tier)
+                                })
+                                .unwrap_or_default();
+                            let effective_padding = crop_padding.unwrap_or_else(|| {
+                                defaults
+                                    .get("crop_padding")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(64) as u32
+                            });
+                            let effective_chunk = chunk_frames.unwrap_or_else(|| {
+                                defaults
+                                    .get("chunk_frames")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(16) as u32
+                            });
+                            let effective_max_img = max_img_size.unwrap_or_else(|| {
+                                defaults
+                                    .get("max_img_size")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(960) as u32
+                            });
+                            let effective_steps = num_inference_steps.unwrap_or_else(|| {
+                                defaults
+                                    .get("num_inference_steps")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(2) as u32
+                            });
+                            if let Some(path) = &model_path {
+                                if path.as_os_str().is_empty() {
+                                    return Err("DiffuEraser model_path cannot be empty".to_owned());
+                                }
+                            }
+                            WatermarkDiffuEraserParams {
+                                mask_regions,
+                                crop_padding: effective_padding,
+                                chunk_frames: effective_chunk,
+                                max_img_size: effective_max_img,
+                                num_inference_steps: effective_steps,
+                                dry_run_inpaint,
+                            }
+                            .validate_settings()
+                            .map_err(|error| error.to_string())?;
+                            let mut params = mask_params;
+                            if let Some(padding) = crop_padding {
+                                params.insert("crop_padding".into(), serde_json::json!(padding));
+                            }
+                            if let Some(frames) = chunk_frames {
+                                params.insert("chunk_frames".into(), serde_json::json!(frames));
+                            }
+                            if let Some(size) = max_img_size {
+                                params.insert("max_img_size".into(), serde_json::json!(size));
+                            }
+                            if let Some(steps) = num_inference_steps {
+                                params
+                                    .insert("num_inference_steps".into(), serde_json::json!(steps));
+                            }
+                            if let Some(path) = model_path {
+                                params.insert(
+                                    "model_path".into(),
+                                    serde_json::json!(path.to_string_lossy()),
+                                );
+                            }
+                            params.insert(
+                                "dry_run_inpaint".into(),
+                                serde_json::json!(dry_run_inpaint),
+                            );
+                            let mut spec = VideoStageSpec::custom(
+                                Stage::WatermarkRemoval,
+                                engine_id,
+                                command,
+                                params,
+                            );
+                            spec.artifact_name = Some(PathBuf::from("watermark-diffueraser.mkv"));
+                            order.push(Stage::WatermarkRemoval);
+                            specs.push(spec);
+                        }
+                        other => return Err(format!("unsupported watermark Engine: {other}")),
+                    }
+                }
                 VideoStageInput::MosaicRestoration {
                     engine_id,
                     model,
@@ -1322,8 +1793,7 @@ impl AppRuntime {
                 } => match engine_id.as_str() {
                     MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID => {
                         let command = self.resolve_engine_command(&engine_id)?;
-                        let defaults = input
-                            .hardware_tier
+                        let defaults = hardware_tier
                             .map(|tier| recommended_params(MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, tier))
                             .unwrap_or_default();
                         let effective_model = model.clone().unwrap_or_else(|| {
@@ -1369,8 +1839,7 @@ impl AppRuntime {
                     }
                     MOSAIC_KUKKIRI_LTX_ENGINE_ID => {
                         let command = self.resolve_engine_command(&engine_id)?;
-                        let defaults = input
-                            .hardware_tier
+                        let defaults = hardware_tier
                             .map(|tier| recommended_params(MOSAIC_KUKKIRI_LTX_ENGINE_ID, tier))
                             .unwrap_or_default();
                         let effective_model = model.clone().unwrap_or_else(|| {
@@ -1444,6 +1913,10 @@ impl AppRuntime {
                     other => return Err(format!("unsupported mosaic Engine: {other}")),
                 },
                 VideoStageInput::Upscaling {
+                    mode,
+                    sparse_ratio,
+                    local_range,
+                    color_fix,
                     engine_id,
                     scale,
                     tile_size,
@@ -1459,10 +1932,31 @@ impl AppRuntime {
                     model_path,
                     dry_run_upscale,
                 } => match engine_id.as_str() {
+                    UPSCALE_FLASHVSR_PLUS_ENGINE_ID => {
+                        let command = self.resolve_engine_command(&engine_id)?;
+                        let params = non_null_params(serde_json::json!({
+                            "scale": scale,
+                            "tile_size": tile_size,
+                            "tile_overlap": tile_overlap,
+                            "attention": attention,
+                            "mode": mode,
+                            "sparse_ratio": sparse_ratio,
+                            "local_range": local_range,
+                            "color_fix": color_fix,
+                            "model_path": model_path,
+                            "dry_run_upscale": dry_run_upscale,
+                        }));
+                        order.push(Stage::Upscaling);
+                        specs.push(VideoStageSpec::custom(
+                            Stage::Upscaling,
+                            engine_id,
+                            command,
+                            params,
+                        ));
+                    }
                     UPSCALE_TSPAN_ENGINE_ID => {
                         let command = self.resolve_engine_command(&engine_id)?;
-                        let defaults = input
-                            .hardware_tier
+                        let defaults = hardware_tier
                             .map(|tier| recommended_params(UPSCALE_TSPAN_ENGINE_ID, tier))
                             .unwrap_or_default();
                         let effective_scale = scale.unwrap_or_else(|| {
@@ -1518,8 +2012,7 @@ impl AppRuntime {
                     UPSCALE_SEEDVR2_3B_ENGINE_ID | UPSCALE_SEEDVR2_7B_ENGINE_ID => {
                         let command = self.resolve_engine_command(&engine_id)?;
                         let is_7b = engine_id == UPSCALE_SEEDVR2_7B_ENGINE_ID;
-                        let defaults = input
-                            .hardware_tier
+                        let defaults = hardware_tier
                             .map(|tier| recommended_params(&engine_id, tier))
                             .unwrap_or_default();
                         let effective = UpscaleSeedVr2Params {
@@ -1641,6 +2134,15 @@ impl AppRuntime {
             }
         }
         let stage_order = StageOrder::new(order).map_err(|error| error.to_string())?;
+        for spec in &mut specs {
+            spec.params = hinomo_runtime::pipeline::resolve_video_params(
+                &self.catalog,
+                &spec.engine_id,
+                hardware_tier,
+                &spec.params,
+            )
+            .map_err(|e| e.to_string())?;
+        }
         Ok((stage_order, specs))
     }
 
@@ -1874,6 +2376,7 @@ impl AppRuntime {
                 priority: 0,
             })
             .map_err(|error| error.to_string())?;
+            req.set_checkpoint_mode(input.checkpoint_mode);
             if let Some(sub_input) = input.subtitle.as_ref() {
                 let sub_spec =
                     self.build_subtitle_job_spec(&job_id, input.private_mode, sub_input)?;
@@ -1892,6 +2395,7 @@ impl AppRuntime {
         };
 
         let (progress_tx, progress_rx) = mpsc::unbounded_channel::<JobProgressUpdate>();
+        let _power_guard = self.reserve_job_start()?;
         let handle = self.scheduler.submit_with_options(
             request,
             SubmitOptions {
@@ -1958,6 +2462,7 @@ impl AppRuntime {
     where
         F: Fn(JobProgressEvent) + Send + Sync + 'static,
     {
+        let _power_guard = self.reserve_job_start()?;
         let submit_order = self.next_job_order.fetch_add(1, Ordering::Relaxed);
         // Atomically reserve the job slot and bump run_generation under the jobs mutex
         // so concurrent double-resume calls cannot race past the "running" guard.
@@ -2405,6 +2910,7 @@ mod tests {
         let submitted = runtime
             .submit_job(
                 SubmitJobInput {
+                    checkpoint_mode: Default::default(),
                     source_path: source,
                     output_directory: output_dir.clone(),
                     clip_range: None,
@@ -2494,6 +3000,7 @@ mod tests {
         let submitted = runtime
             .submit_job(
                 SubmitJobInput {
+                    checkpoint_mode: Default::default(),
                     source_path: source,
                     output_directory: output_dir,
                     clip_range: Some(ClipRangeInput {
@@ -2574,6 +3081,472 @@ mod tests {
         map
     }
 
+    fn test_runtime(root: &Path) -> AppRuntime {
+        let engines = test_engines_dir();
+        AppRuntime::new(
+            root.join("data"),
+            engines.clone(),
+            Arc::new(ReadyGpu),
+            Arc::new(StubUv),
+            MediaTools::default(),
+            None,
+        )
+        .unwrap()
+        .with_engine_command_overrides(all_engine_overrides(&engines))
+    }
+
+    #[test]
+    fn private_approval_is_origin_bound_and_consumed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = test_runtime(dir.path());
+        runtime.engine_command_overrides.insert(
+            STT_KOTOBA_WHISPER_ENGINE_ID.into(),
+            EngineCommand {
+                program: "python".into(),
+                args: vec![],
+            },
+        );
+        runtime
+            .save_translation_profile(SaveTranslationProfileInput {
+                id: Some("remote".into()),
+                name: "fixture".into(),
+                base_url: "https://B.invalid:443/v1".into(),
+                model: "fixture".into(),
+                is_local: false,
+                api_key: None,
+                clear_api_key: false,
+            })
+            .unwrap();
+        let mut input: SubtitleJobInput = serde_json::from_value(serde_json::json!({
+            "stt_engine_id": STT_KOTOBA_WHISPER_ENGINE_ID, "remote_profile_id":"remote",
+            "approve_private_remote":true, "private_remote_approval_id":Uuid::new_v4().to_string()
+        }))
+        .unwrap();
+        for origin in [
+            None,
+            Some("https://a.invalid"),
+            Some("https://b.invalid:444"),
+        ] {
+            input.approved_private_remote_origin = origin.map(str::to_owned);
+            assert!(
+                matches!(runtime.build_subtitle_job_spec("one",true,&input),Err(e) if e.contains("origin"))
+            );
+        }
+        input.approved_private_remote_origin = Some("https://b.invalid".into());
+        let first = runtime
+            .build_subtitle_job_spec("one", true, &input)
+            .unwrap();
+        assert!(first.translation.unwrap().approval.is_some());
+        assert!(
+            matches!(runtime.build_subtitle_job_spec("two",true,&input),Err(e) if e.contains("consumed"))
+        );
+        input.approve_private_remote = false;
+        assert!(runtime
+            .build_subtitle_job_spec("two", true, &input)
+            .unwrap()
+            .translation
+            .unwrap()
+            .approval
+            .is_none());
+    }
+
+    #[test]
+    fn power_checks_current_queue_success_and_global_activity() {
+        let job = |id: &str, state: &str| JobSummary {
+            id: id.into(),
+            state: state.into(),
+            source_media: String::new(),
+            output_directory: PathBuf::new(),
+            phase: String::new(),
+            completed: 1,
+            total: 1,
+            message: None,
+            outputs: vec![],
+            untranslated_count: 0,
+            private_mode: false,
+            codec: None,
+            failure: None,
+            stage_order: vec![],
+            completed_stages: vec![],
+            resumable: false,
+            run_generation: 1,
+        };
+        let ids = ["current".to_owned()];
+        let mut jobs = [job("old", "failed"), job("current", "completed")];
+        assert!(!queue_blocks_power(&jobs, &ids, true));
+        for state in ["failed", "cancelled", "interrupted"] {
+            jobs[1].state = state.into();
+            assert!(queue_blocks_power(&jobs, &ids, true));
+            assert!(!queue_blocks_power(&jobs, &ids, false));
+        }
+        jobs[0].state = "running".into();
+        assert!(queue_blocks_power(&jobs, &ids, false));
+    }
+
+    #[tokio::test]
+    async fn countdown_delivery_failure_releases_reservation_without_executing() {
+        use hinomo_runtime::power::RecordingPowerExecutor;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(test_runtime(dir.path()));
+        let recorder = Arc::new(RecordingPowerExecutor::default());
+        let request = |grace_seconds| SchedulePowerActionInput {
+            action: PowerAction::Sleep,
+            grace_seconds,
+            only_if_all_succeeded: false,
+            tracked_job_ids: vec![],
+        };
+        let result = runtime.schedule_with_executor(
+            request(0),
+            |_| Err("listener unavailable".into()),
+            recorder.clone(),
+        );
+        assert!(matches!(result, Err(e) if e == "listener unavailable"));
+        assert!(matches!(*runtime.lock_power().unwrap(), PowerState::Idle));
+        assert!(recorder.0.lock().unwrap().is_empty());
+
+        for grace in [60, 1] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let scheduled = runtime
+                .schedule_with_executor(
+                    request(grace),
+                    move |event| {
+                        if event.status == "countdown" && event.remaining_seconds < grace {
+                            return Err("delivery failed".into());
+                        }
+                        tx.send(event).map_err(|e| e.to_string())
+                    },
+                    recorder.clone(),
+                )
+                .unwrap();
+            assert!(scheduled.scheduled);
+            assert_eq!(rx.recv().await.unwrap().remaining_seconds, grace);
+            let terminal = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(terminal.status, "skipped");
+            assert_eq!(terminal.message.as_deref(), Some("delivery failed"));
+            assert!(matches!(*runtime.lock_power().unwrap(), PowerState::Idle));
+            assert!(recorder.0.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn power_guard_and_countdown_events() {
+        use hinomo_runtime::power::RecordingPowerExecutor;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(test_runtime(dir.path()));
+        let recorder = Arc::new(RecordingPowerExecutor::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let schedule = |seconds, action| {
+            let tx = tx.clone();
+            runtime
+                .schedule_with_executor(
+                    SchedulePowerActionInput {
+                        action,
+                        grace_seconds: seconds,
+                        only_if_all_succeeded: false,
+                        tracked_job_ids: vec![],
+                    },
+                    move |event| tx.send(event.status).map_err(|e| e.to_string()),
+                    recorder.clone(),
+                )
+                .unwrap()
+        };
+        let defaults: SchedulePowerActionInput =
+            serde_json::from_str(r#"{"action":"sleep"}"#).unwrap();
+        assert!(defaults.only_if_all_succeeded);
+        assert_eq!(defaults.grace_seconds, 60);
+        let mut installing = false;
+        let result = runtime
+            .install_engine(WATERMARK_LAMA_ENGINE_ID.to_owned(), true, |_| {
+                installing = true;
+                assert!(!schedule(0, PowerAction::Sleep).scheduled);
+            })
+            .await;
+        assert!(installing && result.is_err());
+        assert_eq!(rx.recv().await.unwrap(), "skipped");
+        assert!(recorder.0.lock().unwrap().is_empty());
+        assert!(!schedule(0, PowerAction::None).scheduled);
+        assert_eq!(rx.recv().await.unwrap(), "skipped");
+        assert!(schedule(60, PowerAction::Shutdown).scheduled);
+        assert_eq!(rx.recv().await.unwrap(), "countdown");
+        assert!(runtime.cancel_power_action().unwrap());
+        assert_eq!(rx.recv().await.unwrap(), "cancelled");
+        assert!(!runtime.cancel_power_action().unwrap());
+        assert!(schedule(0, PowerAction::Sleep).scheduled);
+        assert_eq!(rx.recv().await.unwrap(), "countdown");
+        assert_eq!(rx.recv().await.unwrap(), "executed");
+        assert!(schedule(60, PowerAction::Shutdown).scheduled);
+        assert_eq!(rx.recv().await.unwrap(), "countdown");
+        drop(runtime.reserve_job_start().unwrap());
+        assert_eq!(rx.recv().await.unwrap(), "cancelled");
+        assert_eq!(*recorder.0.lock().unwrap(), [PowerAction::Sleep]);
+
+        struct FailingPower;
+        #[async_trait]
+        impl PowerExecutor for FailingPower {
+            async fn execute(&self, _: PowerAction) -> std::io::Result<()> {
+                Err(std::io::Error::other("test failure"))
+            }
+        }
+        runtime
+            .schedule_with_executor(
+                SchedulePowerActionInput {
+                    grace_seconds: 0,
+                    only_if_all_succeeded: false,
+                    ..defaults
+                },
+                move |event| tx.send(event.status).map_err(|e| e.to_string()),
+                Arc::new(FailingPower),
+            )
+            .unwrap();
+        assert_eq!(rx.recv().await.unwrap(), "countdown");
+        assert_eq!(rx.recv().await.unwrap(), "failed");
+    }
+
+    #[test]
+    fn propainter_auto_requires_targets_or_manual_mask() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = test_runtime(dir.path());
+        runtime.engine_command_overrides.insert(
+            WATERMARK_PROPAINTERX_ENGINE_ID.into(),
+            EngineCommand {
+                program: "python".into(),
+                args: vec![],
+            },
+        );
+        for backend in [None, Some("auto"), Some("florence2")] {
+            let check = |manual: bool, texts: Vec<&str>, prompts: Vec<&str>| {
+                let mut cfg =
+                    serde_json::json!({"enabled":true,"target_texts":texts,"prompts":prompts});
+                if let Some(name) = backend {
+                    cfg["backend"] = name.into();
+                }
+                let masks = if manual {
+                    vec![[0.1, 0.1, 0.2, 0.2]]
+                } else {
+                    vec![]
+                };
+                let stages = serde_json::from_value(serde_json::json!([{
+                    "stage":"watermark_removal","engine_id":"watermark-propainterx",
+                    "auto_detect":cfg,"mask_regions":masks
+                }]))
+                .unwrap();
+                runtime.video_specs(stages, None)
+            };
+            for empty in [vec![], vec!["  "]] {
+                assert!(
+                    matches!(check(false,empty.clone(),empty),Err(e) if e.contains("INVALID_INPUT"))
+                );
+            }
+            assert!(check(true, vec![], vec![]).is_ok());
+            assert!(check(false, vec!["logo"], vec![]).is_ok());
+            assert!(check(false, vec![], vec!["logo"]).is_ok());
+        }
+    }
+
+    #[test]
+    fn audit_major_ocr_requires_explicit_text_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = test_runtime(dir.path());
+        runtime.engine_command_overrides.insert(
+            WATERMARK_PROPAINTERX_ENGINE_ID.into(),
+            EngineCommand {
+                program: "python".into(),
+                args: vec![],
+            },
+        );
+        for targets in [
+            serde_json::json!([]),
+            serde_json::json!([" "]),
+            serde_json::json!(["logo"]),
+        ] {
+            let stages = serde_json::from_value(serde_json::json!([{
+                "stage":"watermark_removal","engine_id":"watermark-propainterx",
+                "auto_detect":{"enabled":true,"backend":"ocr","prompts":["logo"],"target_texts":targets}
+            }])).unwrap();
+            let result = runtime.video_specs(stages, None);
+            if targets == serde_json::json!(["logo"]) {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result,Err(e) if e.contains("target_texts")));
+            }
+        }
+    }
+
+    #[test]
+    fn audit_major_preview_and_job_share_tier_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = test_runtime(dir.path());
+        for (id, tier, expected) in [
+            (
+                WATERMARK_PROPAINTERX_ENGINE_ID,
+                HardwareTier::Gb8,
+                serde_json::json!({"neighbor_length":6,"subvideo_length":40,"crop_padding":32}),
+            ),
+            (
+                WATERMARK_DIFFUERASER_ENGINE_ID,
+                HardwareTier::Gb12,
+                serde_json::json!({"chunk_frames":12,"max_img_size":840}),
+            ),
+            (
+                UPSCALE_FLASHVSR_PLUS_ENGINE_ID,
+                HardwareTier::Gb8,
+                serde_json::json!({"tile_size":256,"tile_overlap":64}),
+            ),
+            (
+                MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID,
+                HardwareTier::Gb8,
+                serde_json::json!({"model":"kiyo-v4","sensitivity":"high"}),
+            ),
+        ] {
+            runtime.engine_command_overrides.insert(
+                id.into(),
+                EngineCommand {
+                    program: "python".into(),
+                    args: vec![],
+                },
+            );
+            let stage = runtime.catalog.get(id).unwrap().stage;
+            let input: SubmitJobInput = serde_json::from_value(serde_json::json!({
+                "source_path":"input.mp4","output_directory":"out","hardware_tier":tier,
+                "stages":[{"stage":stage,"engine_id":id,"mask_regions":[[0.1,0.1,0.2,0.2]]}]
+            }))
+            .unwrap();
+            let (_, preview) = runtime
+                .video_specs(input.stages.clone(), Some(tier))
+                .unwrap();
+            let (stage_order, stages) = runtime.build_stage_specs(&input).unwrap();
+            let job = build_video_pipeline_job(VideoPipelineJobSpec {
+                job_id: "fixture".into(),
+                source_media: SourceMedia::new(input.source_path).unwrap(),
+                clip_range: None,
+                stage_order,
+                stages,
+                output_directory: input.output_directory,
+                private_mode: PrivateMode(false),
+                hardware_tier: Some(tier),
+                priority: 0,
+            })
+            .unwrap();
+            assert_eq!(preview[0].params, job.stages[0].params, "{id}");
+            for (key, value) in expected.as_object().unwrap() {
+                assert_eq!(&preview[0].params[key], value, "{id}: {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn new_stage_params_and_checkpoint_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = test_runtime(dir.path());
+        for id in [
+            WATERMARK_PROPAINTERX_ENGINE_ID,
+            UPSCALE_FLASHVSR_PLUS_ENGINE_ID,
+        ] {
+            runtime.engine_command_overrides.insert(
+                id.into(),
+                EngineCommand {
+                    program: "python".into(),
+                    args: vec![],
+                },
+            );
+        }
+        let input:SubmitJobInput=serde_json::from_value(serde_json::json!({
+ "source_path":"input.mp4","output_directory":"out",
+ "stages":[{"stage":"watermark_removal","engine_id":"watermark-propainterx","auto_detect":{"enabled":true,"prompts":["logo"]},"keep_zones":[[0.1,0.1,0.2,0.2]],"neighbor_length":8,"fp16":false},
+ {"stage":"upscaling","engine_id":"upscale-flashvsr-plus","mode":"tiny","sparse_ratio":1.5,"color_fix":false}]
+ })).unwrap();
+        assert_eq!(input.checkpoint_mode, CheckpointMode::LosslessFfv1);
+        let (_, stages) = runtime.build_stage_specs(&input).unwrap();
+        assert_eq!(stages[0].params["neighbor_length"], 8);
+        assert_eq!(stages[0].params["fp16"], false);
+        assert_eq!(stages[0].params["auto_detect"]["enabled"], true);
+        assert_eq!(stages[0].params["keep_zones"][0][0], 0.1);
+        assert_eq!(stages[1].params["sparse_ratio"], 1.5);
+        assert_eq!(stages[1].params["color_fix"], false);
+        for overlap in [64, 128] {
+            let mut job = input.clone();
+            job.hardware_tier = Some(HardwareTier::Gb8);
+            job.stages = serde_json::from_value(serde_json::json!([{
+                "stage":"upscaling","engine_id":"upscale-flashvsr-plus","tile_overlap":overlap
+            }]))
+            .unwrap();
+            let preview = runtime.video_specs(job.stages.clone(), job.hardware_tier);
+            let actual = runtime.build_stage_specs(&job);
+            if overlap == 128 {
+                assert!(preview.is_err() && actual.is_err());
+            } else {
+                let params = &preview.unwrap().1[0].params;
+                assert_eq!(params, &actual.unwrap().1[0].params);
+                assert_eq!(params["tile_size"], 256);
+                assert_eq!(params["tile_overlap"], 64);
+            }
+        }
+        for invalid in [
+            serde_json::json!({"stage":"upscaling","engine_id":"upscale-flashvsr-plus","tile_size":128,"tile_overlap":64}),
+            serde_json::json!({"stage":"upscaling","engine_id":"upscale-flashvsr-plus","mode":"bad"}),
+            serde_json::json!({"stage":"watermark_removal","engine_id":"watermark-propainterx","auto_detect":{"enabled":true,"prompts":["logo"]},"neighbor_length":1}),
+            serde_json::json!({"stage":"watermark_removal","engine_id":"watermark-propainterx","auto_detect":true}),
+        ] {
+            let mut request = input.clone();
+            request.stages = vec![serde_json::from_value(invalid).unwrap()];
+            assert!(runtime.build_stage_specs(&request).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_applies_clip_once_and_runs_both_stages() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(test_runtime(dir.path()));
+        let source = dir.path().join("clip.mp4");
+        make_test_video(&source, 3);
+        let input:PreviewSampleInput=serde_json::from_value(serde_json::json!({
+ "source_path":source,"start_ms":1500,"end_ms":2500,"frame_samples":2,
+ "stages":[{"stage":"watermark_removal","mask_regions":[[0.1,0.1,0.2,0.2]],"dry_run_inpaint":true},
+ {"stage":"upscaling","scale":2,"dry_run_upscale":true}]
+ })).unwrap();
+        let recorder = Arc::new(hinomo_runtime::power::RecordingPowerExecutor::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let schedule = |seconds| {
+            let tx = tx.clone();
+            runtime
+                .schedule_with_executor(
+                    SchedulePowerActionInput {
+                        action: PowerAction::Sleep,
+                        grace_seconds: seconds,
+                        only_if_all_succeeded: false,
+                        tracked_job_ids: vec![],
+                    },
+                    move |event| tx.send(event.status).map_err(|e| e.to_string()),
+                    recorder.clone(),
+                )
+                .unwrap()
+        };
+        assert!(schedule(60).scheduled);
+        assert_eq!(rx.recv().await.unwrap(), "countdown");
+        let preview = runtime.run_preview_sample(input);
+        tokio::pin!(preview);
+        tokio::select! {
+            biased;
+            result = &mut preview => panic!("preview finished synchronously: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(rx.recv().await.unwrap(), "cancelled");
+        assert!(!schedule(0).scheduled);
+        assert_eq!(rx.recv().await.unwrap(), "skipped");
+        let preview = preview.await.unwrap();
+        assert!(recorder.0.lock().unwrap().is_empty());
+        assert_eq!((preview.width, preview.height), (320, 240));
+        assert_eq!(preview.frames.len(), 2);
+        assert_eq!(preview.frames[0].timestamp_ms, 1500);
+        for frame in preview.frames {
+            assert!(frame.before_data_url.starts_with("data:image/png;base64,"));
+            assert!(frame.after_data_url.starts_with("data:image/png;base64,"));
+        }
+    }
+
     #[tokio::test]
     async fn detect_hardware_tier_returns_presets_and_safe_fallback() {
         let dir = tempfile::tempdir().unwrap();
@@ -2587,6 +3560,10 @@ mod tests {
         )
         .unwrap();
         let detected = runtime.detect_hardware_tier().await;
+        let resources = runtime.get_system_resources().await;
+        assert_eq!(resources.total_vram_mb, 16384);
+        assert_eq!(resources.tier, HardwareTier::Gb16);
+        assert!(resources.total_ram_gb > 0);
         assert!(detected.detected);
         assert_eq!(detected.tier, HardwareTier::Gb16);
         assert_eq!(detected.tier_key, "tier_16gb");
@@ -2650,6 +3627,7 @@ mod tests {
         let submitted1 = runtime
             .submit_job(
                 SubmitJobInput {
+                    checkpoint_mode: Default::default(),
                     source_path: source.clone(),
                     output_directory: output_dir.clone(),
                     clip_range: Some(ClipRangeInput {
@@ -2658,6 +3636,14 @@ mod tests {
                     }),
                     stages: vec![
                         VideoStageInput::WatermarkRemoval {
+                            keep_zones: Default::default(),
+                            auto_detect: Default::default(),
+                            neighbor_length: Default::default(),
+                            ref_stride: Default::default(),
+                            subvideo_length: Default::default(),
+                            raft_iter: Default::default(),
+                            mask_dilation: Default::default(),
+                            fp16: Default::default(),
                             engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
                             mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
                             crop_padding: Some(16),
@@ -2678,6 +3664,10 @@ mod tests {
                             dry_run_restore: true,
                         },
                         VideoStageInput::Upscaling {
+                            mode: Default::default(),
+                            sparse_ratio: Default::default(),
+                            local_range: Default::default(),
+                            color_fix: Default::default(),
                             engine_id: UPSCALE_TSPAN_ENGINE_ID.into(),
                             scale: Some(2),
                             tile_size: Some(512),
@@ -2738,6 +3728,7 @@ mod tests {
         let submitted2 = runtime
             .submit_job(
                 SubmitJobInput {
+                    checkpoint_mode: Default::default(),
                     source_path: source,
                     output_directory: output_dir,
                     clip_range: Some(ClipRangeInput {
@@ -2746,6 +3737,10 @@ mod tests {
                     }),
                     stages: vec![
                         VideoStageInput::Upscaling {
+                            mode: Default::default(),
+                            sparse_ratio: Default::default(),
+                            local_range: Default::default(),
+                            color_fix: Default::default(),
                             engine_id: UPSCALE_TSPAN_ENGINE_ID.into(),
                             scale: Some(2),
                             tile_size: Some(256),
@@ -2813,6 +3808,14 @@ mod tests {
 
     #[tokio::test]
     async fn resume_job_skips_completed_stage_one_and_drains_progress() {
+        verify_resume_checkpoint(CheckpointMode::LosslessFfv1, "ffv1").await;
+    }
+    #[tokio::test]
+    async fn resume_reuses_nvenc_checkpoint() {
+        verify_resume_checkpoint(CheckpointMode::NearLosslessNvenc, "hevc").await;
+    }
+
+    async fn verify_resume_checkpoint(checkpoint_mode: CheckpointMode, codec: &str) {
         if !lama_deps_available() {
             return;
         }
@@ -2905,6 +3908,7 @@ runpy.run_path({target:?}, run_name="__main__")
         let submitted = runtime
             .submit_job(
                 SubmitJobInput {
+                    checkpoint_mode,
                     source_path: source,
                     output_directory: output_dir,
                     clip_range: Some(ClipRangeInput {
@@ -2913,6 +3917,14 @@ runpy.run_path({target:?}, run_name="__main__")
                     }),
                     stages: vec![
                         VideoStageInput::WatermarkRemoval {
+                            keep_zones: Default::default(),
+                            auto_detect: Default::default(),
+                            neighbor_length: Default::default(),
+                            ref_stride: Default::default(),
+                            subvideo_length: Default::default(),
+                            raft_iter: Default::default(),
+                            mask_dilation: Default::default(),
+                            fp16: Default::default(),
                             engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
                             mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
                             crop_padding: Some(16),
@@ -2933,6 +3945,10 @@ runpy.run_path({target:?}, run_name="__main__")
                             dry_run_restore: true,
                         },
                         VideoStageInput::Upscaling {
+                            mode: Default::default(),
+                            sparse_ratio: Default::default(),
+                            local_range: Default::default(),
+                            color_fix: Default::default(),
                             engine_id: UPSCALE_TSPAN_ENGINE_ID.into(),
                             scale: Some(2),
                             tile_size: Some(512),
@@ -2980,6 +3996,18 @@ runpy.run_path({target:?}, run_name="__main__")
         assert!(first_terminal.resumable);
         assert_eq!(fs::read_to_string(&stage1_log).unwrap().lines().count(), 1);
 
+        let checkpoints = runtime.sqlite.checkpoints(&submitted.id).unwrap();
+        assert_eq!(
+            MediaTools::default()
+                .probe(&checkpoints[0].path)
+                .unwrap()
+                .video_codec,
+            codec
+        );
+        assert!(runtime
+            .power_blocked(true, std::slice::from_ref(&submitted.id))
+            .unwrap());
+        assert!(!runtime.power_blocked(false, &[]).unwrap());
         let listed_failed = runtime.list_jobs().unwrap();
         let failed_summary = listed_failed
             .iter()
@@ -3122,11 +4150,20 @@ runpy.run_path({target:?}, run_name="__main__")
         let submitted = runtime
             .submit_job(
                 SubmitJobInput {
+                    checkpoint_mode: Default::default(),
                     source_path: source,
                     output_directory: output_dir,
                     clip_range: None,
                     stages: vec![
                         VideoStageInput::WatermarkRemoval {
+                            keep_zones: Default::default(),
+                            auto_detect: Default::default(),
+                            neighbor_length: Default::default(),
+                            ref_stride: Default::default(),
+                            subvideo_length: Default::default(),
+                            raft_iter: Default::default(),
+                            mask_dilation: Default::default(),
+                            fp16: Default::default(),
                             engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
                             mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
                             crop_padding: Some(16),
@@ -3216,6 +4253,7 @@ runpy.run_path({target:?}, run_name="__main__")
             .expect("timed out waiting for winner events")
         {
             if !cancelled && event.state == "running" && event.completed > 0 {
+                assert!(runtime.power_blocked(false, &[]).unwrap());
                 let listed = runtime.list_jobs().unwrap();
                 let current = listed.iter().find(|j| j.id == submitted.id).unwrap();
                 assert_eq!(
@@ -3302,10 +4340,15 @@ raise SystemExit(mod.run(session, mod.parse_request(spec)))
         runtime
             .submit_job(
                 SubmitJobInput {
+                    checkpoint_mode: Default::default(),
                     source_path: source,
                     output_directory: output_dir,
                     clip_range: None,
                     stages: vec![VideoStageInput::Upscaling {
+                        mode: Default::default(),
+                        sparse_ratio: Default::default(),
+                        local_range: Default::default(),
+                        color_fix: Default::default(),
                         engine_id: UPSCALE_TSPAN_ENGINE_ID.into(),
                         scale: None,
                         tile_size: None,
@@ -3428,11 +4471,20 @@ runpy.run_path({target:?}, run_name="__main__")
             let submitted = runtime
                 .submit_job(
                     SubmitJobInput {
+                        checkpoint_mode: Default::default(),
                         source_path: source,
                         output_directory: output_dir,
                         clip_range: None,
                         stages: vec![
                             VideoStageInput::WatermarkRemoval {
+                                keep_zones: Default::default(),
+                                auto_detect: Default::default(),
+                                neighbor_length: Default::default(),
+                                ref_stride: Default::default(),
+                                subvideo_length: Default::default(),
+                                raft_iter: Default::default(),
+                                mask_dilation: Default::default(),
+                                fp16: Default::default(),
                                 engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
                                 mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
                                 crop_padding: Some(16),
@@ -3556,6 +4608,7 @@ runpy.run_path({target:?}, run_name="__main__")
                 let summary = runtime
                     .submit_job(
                         SubmitJobInput {
+                            checkpoint_mode: Default::default(),
                             source_path: source.clone(),
                             output_directory: output_dir.clone(),
                             clip_range: None,
@@ -3979,6 +5032,7 @@ runpy.run_path({target:?}, run_name="__main__")
         let submitted = runtime
             .submit_job(
                 SubmitJobInput {
+                    checkpoint_mode: Default::default(),
                     source_path: source,
                     output_directory: output_dir.clone(),
                     clip_range: Some(ClipRangeInput {
@@ -3986,6 +5040,14 @@ runpy.run_path({target:?}, run_name="__main__")
                         end_ms: 5200,
                     }),
                     stages: vec![VideoStageInput::WatermarkRemoval {
+                        keep_zones: Default::default(),
+                        auto_detect: Default::default(),
+                        neighbor_length: Default::default(),
+                        ref_stride: Default::default(),
+                        subvideo_length: Default::default(),
+                        raft_iter: Default::default(),
+                        mask_dilation: Default::default(),
+                        fp16: Default::default(),
                         engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
                         mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
                         crop_padding: Some(16),
@@ -4015,6 +5077,8 @@ runpy.run_path({target:?}, run_name="__main__")
                         dual_subtitles: true,
                         soft_mux: true,
                         approve_private_remote: false,
+                        approved_private_remote_origin: None,
+                        private_remote_approval_id: None,
                         chunk_lines: Some(2),
                     }),
                 },
@@ -4129,6 +5193,7 @@ runpy.run_path({target:?}, run_name="__main__")
         runtime
             .submit_job(
                 SubmitJobInput {
+                    checkpoint_mode: Default::default(),
                     source_path: source,
                     output_directory: output_dir,
                     clip_range: None,
@@ -4153,6 +5218,8 @@ runpy.run_path({target:?}, run_name="__main__")
                         dual_subtitles: false,
                         soft_mux: false,
                         approve_private_remote: false,
+                        approved_private_remote_origin: None,
+                        private_remote_approval_id: None,
                         chunk_lines: None,
                     }),
                 },
@@ -4447,6 +5514,7 @@ runpy.run_path({target:?}, run_name="__main__")
         let submitted = runtime
             .submit_job(
                 SubmitJobInput {
+                    checkpoint_mode: Default::default(),
                     source_path: source,
                     output_directory: output_dir,
                     clip_range: Some(ClipRangeInput {
@@ -4455,6 +5523,14 @@ runpy.run_path({target:?}, run_name="__main__")
                     }),
                     stages: vec![
                         VideoStageInput::WatermarkRemoval {
+                            keep_zones: Default::default(),
+                            auto_detect: Default::default(),
+                            neighbor_length: Default::default(),
+                            ref_stride: Default::default(),
+                            subvideo_length: Default::default(),
+                            raft_iter: Default::default(),
+                            mask_dilation: Default::default(),
+                            fp16: Default::default(),
                             engine_id: WATERMARK_LAMA_ENGINE_ID.into(),
                             mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
                             crop_padding: Some(16),
@@ -4495,6 +5571,8 @@ runpy.run_path({target:?}, run_name="__main__")
                         dual_subtitles: true,
                         soft_mux: true,
                         approve_private_remote: false,
+                        approved_private_remote_origin: None,
+                        private_remote_approval_id: None,
                         chunk_lines: None,
                     }),
                 },
@@ -4539,7 +5617,7 @@ runpy.run_path({target:?}, run_name="__main__")
     }
 
     #[tokio::test]
-    async fn m4_detect_hardware_tier_returns_all_seven_video_engine_presets() {
+    async fn m4_detect_hardware_tier_returns_all_nine_video_engine_presets() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = AppRuntime::new(
             dir.path().join("data"),
@@ -4552,6 +5630,8 @@ runpy.run_path({target:?}, run_name="__main__")
         .unwrap();
         let detected = runtime.detect_hardware_tier().await;
         for engine_id in [
+            WATERMARK_PROPAINTERX_ENGINE_ID,
+            UPSCALE_FLASHVSR_PLUS_ENGINE_ID,
             WATERMARK_LAMA_ENGINE_ID,
             WATERMARK_DIFFUERASER_ENGINE_ID,
             MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID,
@@ -4615,6 +5695,7 @@ runpy.run_path({target:?}, run_name="__main__")
         .with_engine_command_overrides(overrides);
 
         let base_input = |stages: Vec<VideoStageInput>| SubmitJobInput {
+            checkpoint_mode: Default::default(),
             source_path: dir.path().join("src.mp4"),
             output_directory: dir.path().join("out"),
             clip_range: None,
@@ -4631,6 +5712,14 @@ runpy.run_path({target:?}, run_name="__main__")
         let (_, specs_3b) = runtime
             .build_stage_specs(&base_input(vec![
                 VideoStageInput::WatermarkRemoval {
+                    keep_zones: Default::default(),
+                    auto_detect: Default::default(),
+                    neighbor_length: Default::default(),
+                    ref_stride: Default::default(),
+                    subvideo_length: Default::default(),
+                    raft_iter: Default::default(),
+                    mask_dilation: Default::default(),
+                    fp16: Default::default(),
                     engine_id: WATERMARK_DIFFUERASER_ENGINE_ID.into(),
                     mask_regions: vec![[0.1, 0.1, 0.2, 0.2]],
                     crop_padding: Some(32),
@@ -4651,6 +5740,10 @@ runpy.run_path({target:?}, run_name="__main__")
                     dry_run_restore: true,
                 },
                 VideoStageInput::Upscaling {
+                    mode: Default::default(),
+                    sparse_ratio: Default::default(),
+                    local_range: Default::default(),
+                    color_fix: Default::default(),
                     engine_id: UPSCALE_SEEDVR2_3B_ENGINE_ID.into(),
                     scale: Some(2),
                     tile_size: None,
@@ -4685,6 +5778,10 @@ runpy.run_path({target:?}, run_name="__main__")
 
         let (_, specs_7b) = runtime
             .build_stage_specs(&base_input(vec![VideoStageInput::Upscaling {
+                mode: Default::default(),
+                sparse_ratio: Default::default(),
+                local_range: Default::default(),
+                color_fix: Default::default(),
                 engine_id: UPSCALE_SEEDVR2_7B_ENGINE_ID.into(),
                 scale: Some(2),
                 tile_size: None,
@@ -4710,6 +5807,10 @@ runpy.run_path({target:?}, run_name="__main__")
         for engine_id in [UPSCALE_SEEDVR2_3B_ENGINE_ID, UPSCALE_SEEDVR2_7B_ENGINE_ID] {
             let err = runtime
                 .build_stage_specs(&base_input(vec![VideoStageInput::Upscaling {
+                    mode: Default::default(),
+                    sparse_ratio: Default::default(),
+                    local_range: Default::default(),
+                    color_fix: Default::default(),
                     engine_id: engine_id.into(),
                     scale: Some(2),
                     tile_size: None,
@@ -4791,6 +5892,7 @@ runpy.run_path({target:?}, run_name="__main__")
         runtime
             .submit_job(
                 SubmitJobInput {
+                    checkpoint_mode: Default::default(),
                     source_path: source,
                     output_directory: output_dir,
                     clip_range: Some(ClipRangeInput {
@@ -4799,6 +5901,14 @@ runpy.run_path({target:?}, run_name="__main__")
                     }),
                     stages: vec![
                         VideoStageInput::WatermarkRemoval {
+                            keep_zones: Default::default(),
+                            auto_detect: Default::default(),
+                            neighbor_length: Default::default(),
+                            ref_stride: Default::default(),
+                            subvideo_length: Default::default(),
+                            raft_iter: Default::default(),
+                            mask_dilation: Default::default(),
+                            fp16: Default::default(),
                             engine_id: WATERMARK_DIFFUERASER_ENGINE_ID.into(),
                             mask_regions: vec![[0.5, 0.5, 0.3, 0.2]],
                             crop_padding: Some(16),
@@ -4819,6 +5929,10 @@ runpy.run_path({target:?}, run_name="__main__")
                             dry_run_restore: true,
                         },
                         VideoStageInput::Upscaling {
+                            mode: Default::default(),
+                            sparse_ratio: Default::default(),
+                            local_range: Default::default(),
+                            color_fix: Default::default(),
                             engine_id: UPSCALE_SEEDVR2_3B_ENGINE_ID.into(),
                             scale: Some(2),
                             tile_size: None,

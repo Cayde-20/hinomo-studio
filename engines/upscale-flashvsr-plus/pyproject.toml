@@ -1,0 +1,27 @@
+[project]
+name = "hinomo-upscale-flashvsr-plus"
+version = "0.1.0"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "torch==2.7.1",
+    "flashvsr-plus @ git+https://github.com/OpenImagingLab/FlashVSR_Plus.git@b515ffc6dba57fdc9ad84c66cadd87d05f27590a",
+    "einops>=0.8",
+    "imageio>=2.37",
+    "imageio-ffmpeg>=0.6",
+    "safetensors>=0.5",
+    "tqdm>=4.66",
+    "huggingface_hub>=0.28",
+    "av>=14.0",
+    "opencv-python-headless>=4.10",
+    "numpy>=2.0",
+    "pillow>=10.0",
+]
+
+[tool.uv]
+package = false
+exclude-dependencies = ["opencv-python"]
+environments = [
+    "sys_platform == 'win32' and platform_machine == 'AMD64' and python_version == '3.12'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.12'",
+]

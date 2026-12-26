@@ -9,6 +9,7 @@ import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every n
 import collections  # noqa: E402
 import importlib.util  # noqa: E402
 import math  # noqa: E402
+import re  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 import threading  # noqa: E402
@@ -314,7 +315,7 @@ def _transcode_result(session, restored_path, output_path, av):
                 done += 1
                 now = time.monotonic()
                 if done == 1 or now - last_report >= PROGRESS_INTERVAL_SECONDS:
-                    session.progress(done, max(total, done), PROGRESS_MESSAGE)
+                    session.progress(90 + min(9, done * 10 // max(total, 1)), 100, "encoding")
                     last_report = now
             if session.cancelled.is_set():
                 return False
@@ -322,8 +323,27 @@ def _transcode_result(session, restored_path, output_path, av):
                 raise EngineFailure("ENGINE_CRASH", "kukkiri produced zero frames")
             for packet in video.encode(None):
                 sink.mux(packet)
-        session.progress(done, done, PROGRESS_MESSAGE)
+        session.progress(100, 100, PROGRESS_MESSAGE)
     return True
+
+
+def _cli_progress(line, frames, previous):
+    percent = re.search(r"(\d{1,3}(?:\.\d+)?)\s*%", line)
+    fraction = re.search(r"(\d{1,12})\s*/\s*(\d{1,12})", line)
+    frame = re.search(r"\bframes?\s*[=:]?\s*(\d{1,12})", line, re.I)
+    stage = re.search(r"\b(loading|detecting|restoring|processing|encoding|pass)\b", line, re.I)
+    if percent:
+        value = int(float(percent[1]) * 0.9)
+    elif fraction and int(fraction[2]):
+        value = 90 * int(fraction[1]) // int(fraction[2])
+    elif frame and frames:
+        value = 90 * int(frame[1]) // frames
+    elif stage:
+        value = previous[0]
+    else:
+        return previous
+    label = stage[1].lower() if stage else previous[1]
+    return max(previous[0], min(90, value)), label
 
 
 def run_kukkiri_cli(session, request, modules):
@@ -354,6 +374,7 @@ def run_kukkiri_cli(session, request, modules):
         tmp_out = tmp_dir / "restored.mp4"
         command = [
             sys.executable,
+            "-u",
             "-m",
             "kukkiri",
             "restore",
@@ -368,6 +389,10 @@ def run_kukkiri_cli(session, request, modules):
         if request["skip_check"]:
             command.append("--skip-check")
 
+        with av.open(str(cli_input)) as container:
+            stream = container.streams.video[0]
+            frames = estimate_total(container, stream, stream.average_rate or Fraction(24, 1), None)
+
         tail = collections.deque(maxlen=64)
         proc = subprocess.Popen(
             command,
@@ -381,10 +406,15 @@ def run_kukkiri_cli(session, request, modules):
 
         def _drain():
             assert proc.stdout is not None
+            previous = (0, "restoring")
             for line in proc.stdout:
                 tail.append(line.strip())
                 sys.stderr.write(line)
                 sys.stderr.flush()
+                current = _cli_progress(line, frames, previous)
+                if current != previous and not session.cancelled.is_set():
+                    session.progress(current[0], 100, f"kukkiri {current[1]}")
+                    previous = current
 
         reader = threading.Thread(target=_drain, daemon=True)
         reader.start()

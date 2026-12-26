@@ -326,6 +326,14 @@ pub struct TermDictionary {
 #[serde(transparent)]
 pub struct PrivateMode(pub bool);
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointMode {
+    #[default]
+    LosslessFfv1,
+    NearLosslessNvenc,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HardwareTier {
@@ -364,6 +372,22 @@ pub fn recommended_params(
                 HardwareTier::Gb12 | HardwareTier::Gb16 | HardwareTier::Gb24Plus => 64,
             };
             params.insert("crop_padding".into(), serde_json::json!(crop_padding));
+        }
+        "watermark-propainterx" => {
+            let (neighbor, length, padding) = match tier {
+                HardwareTier::Below8Gb | HardwareTier::Gb8 => (6, 40, 32),
+                HardwareTier::Gb12 => (8, 60, 64),
+                _ => (10, 80, 64),
+            };
+            params.extend(serde_json::json!({"neighbor_length":neighbor,"ref_stride":10,"subvideo_length":length,"raft_iter":20,"mask_dilation":4,"fp16":true,"crop_padding":padding}).as_object().unwrap().clone());
+        }
+        "upscale-flashvsr-plus" => {
+            let tile = match tier {
+                HardwareTier::Below8Gb | HardwareTier::Gb8 => 256,
+                HardwareTier::Gb12 => 384,
+                _ => 512,
+            };
+            params.extend(serde_json::json!({"scale":2,"attention":"sdpa","mode":"tiny","tile_size":tile,"tile_overlap":64,"sparse_ratio":2.0,"local_range":11,"color_fix":true}).as_object().unwrap().clone());
         }
         "watermark-diffueraser" => {
             let (crop_padding, chunk_frames, max_img_size) = match tier {
@@ -417,7 +441,10 @@ pub fn recommended_params(
             params.insert("color_correction".into(), serde_json::json!("lab"));
             params.insert("scale".into(), serde_json::json!(2));
             params.insert("vae_encode_tile_size".into(), serde_json::json!(tile));
-            params.insert("vae_decode_tile_size".into(), serde_json::json!(tile));
+            params.insert(
+                "vae_decode_tile_size".into(),
+                serde_json::json!(tile.min(512)),
+            );
             params.insert("vae_overlap".into(), serde_json::json!(overlap));
             params.insert("batch_size".into(), serde_json::json!(batch));
             params.insert("blocks_to_swap".into(), serde_json::json!(swap));
@@ -767,7 +794,29 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_modes_round_trip() {
+        assert_eq!(CheckpointMode::default(), CheckpointMode::LosslessFfv1);
+        for (mode, name) in [
+            (CheckpointMode::LosslessFfv1, "lossless_ffv1"),
+            (CheckpointMode::NearLosslessNvenc, "near_lossless_nvenc"),
+        ] {
+            assert_eq!(serde_json::to_value(mode).unwrap(), name);
+            assert_eq!(
+                serde_json::from_value::<CheckpointMode>(serde_json::json!(name)).unwrap(),
+                mode
+            );
+        }
+    }
+    #[test]
     fn hardware_tier_recommended_params_cover_v1_engines() {
+        assert_eq!(
+            HardwareTier::Gb8.recommended_params("watermark-propainterx")["subvideo_length"],
+            40
+        );
+        assert_eq!(
+            HardwareTier::Gb16.recommended_params("upscale-flashvsr-plus")["tile_size"],
+            512
+        );
         assert_eq!(
             recommended_params("watermark-lama", HardwareTier::Gb8)["crop_padding"],
             32
@@ -815,6 +864,7 @@ mod tests {
 
         let seed24 = recommended_params("upscale-seedvr2-3b", HardwareTier::Gb24Plus);
         assert_eq!(seed24["vae_encode_tile_size"], 768);
+        assert_eq!(seed24["vae_decode_tile_size"], 512);
         assert_eq!(seed24["batch_size"], 9);
         assert_eq!(seed24["blocks_to_swap"], 0);
 

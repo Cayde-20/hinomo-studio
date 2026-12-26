@@ -9,8 +9,8 @@ use crate::{
 };
 use hinomo_core::{
     domain::{
-        recommended_params, ClipRange, HardwareTier, Job, OomBackoffPolicy, PreviewSample,
-        PrivateMode, SourceMedia, Stage, StageOrder, SubtitleOutputOptions,
+        recommended_params, CheckpointMode, ClipRange, HardwareTier, Job, OomBackoffPolicy,
+        PreviewSample, PrivateMode, SourceMedia, Stage, StageOrder, SubtitleOutputOptions,
     },
     ipc::RunSpec,
 };
@@ -24,6 +24,36 @@ use std::{
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+pub const WATERMARK_PROPAINTERX_ENGINE_ID: &str = "watermark-propainterx";
+pub const UPSCALE_FLASHVSR_PLUS_ENGINE_ID: &str = "upscale-flashvsr-plus";
+
+pub(crate) const CHECKPOINT_PARAM: &str = "_hinomo_checkpoint_mode";
+
+impl JobRequest {
+    pub fn set_checkpoint_mode(&mut self, mode: CheckpointMode) {
+        let intermediate = self.stages.len().saturating_sub(1);
+        for stage in &mut self.stages[..intermediate] {
+            match mode {
+                CheckpointMode::LosslessFfv1 => {
+                    stage.params.remove(CHECKPOINT_PARAM);
+                }
+                CheckpointMode::NearLosslessNvenc => {
+                    stage.params.insert(CHECKPOINT_PARAM.into(), json!(mode));
+                }
+            }
+        }
+    }
+}
+
+pub struct PreviewStagesRequest {
+    pub hardware_tier: Option<HardwareTier>,
+    pub source_media: SourceMedia,
+    pub sample: PreviewSample,
+    pub stages: Vec<VideoStageSpec>,
+    pub private_mode: PrivateMode,
+    pub frame_samples: usize,
+}
 
 pub const WATERMARK_LAMA_ENGINE_ID: &str = "watermark-lama";
 pub const WATERMARK_DIFFUERASER_ENGINE_ID: &str = "watermark-diffueraser";
@@ -68,7 +98,7 @@ pub struct WatermarkLamaParams {
     pub dry_run_inpaint: bool,
 }
 
-fn validate_mask_regions(regions: &[[f64; 4]]) -> Result<(), PipelineError> {
+pub fn validate_mask_regions(regions: &[[f64; 4]]) -> Result<(), PipelineError> {
     if regions.is_empty() {
         return Err(PipelineError::InvalidMaskRegions);
     }
@@ -151,6 +181,9 @@ impl WatermarkDiffuEraserParams {
 
     pub fn validate(&self) -> Result<(), PipelineError> {
         validate_mask_regions(&self.mask_regions)?;
+        self.validate_settings()
+    }
+    pub fn validate_settings(&self) -> Result<(), PipelineError> {
         if !(1..=64).contains(&self.chunk_frames) {
             return Err(PipelineError::InvalidParams(
                 "DiffuEraser chunk_frames must be between 1 and 64",
@@ -512,9 +545,9 @@ impl UpscaleSeedVr2Params {
                 "SeedVR2 color_correction must be lab or none",
             ));
         }
-        if self.vae_encode_tile_size < 128 || self.vae_decode_tile_size < 128 {
+        if self.vae_encode_tile_size < 128 || !(128..=512).contains(&self.vae_decode_tile_size) {
             return Err(PipelineError::InvalidParams(
-                "SeedVR2 VAE tile sizes must be >= 128",
+                "SeedVR2 VAE tiles must be >= 128 and decode tile <= 512",
             ));
         }
         let min_tile = self.vae_encode_tile_size.min(self.vae_decode_tile_size);
@@ -732,6 +765,44 @@ pub(crate) fn canonical_stage_id(stage: Stage) -> &'static str {
     }
 }
 
+pub fn resolve_video_params(
+    catalog: &EngineCatalog,
+    id: &str,
+    tier: Option<HardwareTier>,
+    options: &Map<String, Value>,
+) -> Result<Map<String, Value>, PipelineError> {
+    let mut params = catalog
+        .get(id)
+        .and_then(|e| serde_json::to_value(&e.default_params).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if let Some(tier) = tier {
+        params.extend(recommended_params(id, tier));
+    }
+    params.extend(options.clone());
+    if id == UPSCALE_FLASHVSR_PLUS_ENGINE_ID {
+        let tile = params.get("tile_size").and_then(Value::as_u64).unwrap_or(0);
+        let overlap = params
+            .get("tile_overlap")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::MAX);
+        if tile < 128
+            || overlap.saturating_mul(2) >= tile
+            || !matches!(params["scale"].as_u64(), Some(2 | 4))
+            || !matches!(params["mode"].as_str(), Some("tiny" | "tiny-long" | "full"))
+            || !matches!(params["attention"].as_str(), Some("sdpa" | "flash_attn"))
+            || !params["sparse_ratio"]
+                .as_f64()
+                .is_some_and(|r| r.is_finite() && r > 0.0)
+            || params["local_range"].as_u64().unwrap_or(0) == 0
+            || !params["color_fix"].is_boolean()
+        {
+            return Err(PipelineError::InvalidParams("invalid FlashVSR+ parameters"));
+        }
+    }
+    Ok(params)
+}
+
 pub fn build_video_pipeline_job(spec: VideoPipelineJobSpec) -> Result<JobRequest, PipelineError> {
     let order = spec.stage_order.stages();
     if order.is_empty() {
@@ -780,11 +851,12 @@ pub fn build_video_pipeline_job(spec: VideoPipelineJobSpec) -> Result<JobRequest
             .ok_or(PipelineError::InvalidStagePlan(
                 "missing Stage spec for Stage Order entry",
             ))?;
-        let mut merged_params = match spec.hardware_tier {
-            Some(tier) => recommended_params(&stage_spec.engine_id, tier),
-            None => Map::new(),
-        };
-        merged_params.extend(stage_spec.params);
+        let merged_params = resolve_video_params(
+            &catalog,
+            &stage_spec.engine_id,
+            spec.hardware_tier,
+            &stage_spec.params,
+        )?;
 
         let stage_id = stage_spec
             .stage_id

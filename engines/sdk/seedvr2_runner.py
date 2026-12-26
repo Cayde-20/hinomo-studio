@@ -1,8 +1,12 @@
-"""Shared SeedVR2 (3B / 7B) IPC v1 runner. Callers must import hinomo_ipc first."""
+"""Shared video upscaling and SeedVR2 IPC v1 runner. Callers must import hinomo_ipc first."""
 
+import hashlib
+import json
 import math
 import os
 import sys
+import tempfile
+import urllib.request
 from fractions import Fraction
 from pathlib import Path
 
@@ -26,7 +30,7 @@ def _invalid(message):
     raise EngineFailure("INVALID_INPUT", message)
 
 
-def parse_request(spec, defaults):
+def parse_video_request(spec, defaults):
     params = spec["params"]
     source = Path(spec["source_media"])
     output = Path(spec["output_path"])
@@ -41,13 +45,43 @@ def parse_request(spec, defaults):
     if type(scale) is not int or scale not in SCALES:
         _invalid("params.scale must be 2 or 4")
 
-    precision = params.get("precision", defaults.get("precision", "fp8"))
-    if type(precision) is not str or precision not in PRECISIONS:
-        _invalid("params.precision must be fp8, bf16 or fp16")
-
     attention = params.get("attention", defaults.get("attention", "sdpa"))
     if type(attention) is not str or attention not in ATTENTIONS:
         _invalid("params.attention must be sdpa or flash_attn")
+
+    model_path = params.get("model_path")
+    if model_path is not None:
+        if type(model_path) is not str or not model_path.strip():
+            _invalid("params.model_path must be a non-empty string when provided")
+        model_path = Path(model_path)
+
+    dry_run = params.get("dry_run_upscale", False)
+    if type(dry_run) is not bool:
+        _invalid("params.dry_run_upscale must be a boolean")
+
+    allow_download = params.get("allow_download", defaults.get("allow_download", True))
+    if type(allow_download) is not bool:
+        _invalid("params.allow_download must be a boolean")
+
+    return {
+        "source": source,
+        "output": output,
+        "scale": scale,
+        "attention": attention,
+        "model_path": model_path,
+        "dry_run": dry_run,
+        "allow_download": allow_download,
+        "private_mode": spec["private_mode"],
+        "clip_range": spec.get("clip_range"),
+    }
+
+
+def parse_request(spec, defaults):
+    request = parse_video_request(spec, defaults)
+    params = spec["params"]
+    precision = params.get("precision", defaults.get("precision", "fp8"))
+    if type(precision) is not str or precision not in PRECISIONS:
+        _invalid("params.precision must be fp8, bf16 or fp16")
 
     color_correction = params.get("color_correction", defaults.get("color_correction", "lab"))
     if type(color_correction) is not str or color_correction not in COLOR_CORRECTIONS:
@@ -58,8 +92,8 @@ def parse_request(spec, defaults):
         _invalid(f"params.vae_encode_tile_size must be an integer >= {MIN_VAE_TILE}")
 
     dec_tile = params.get("vae_decode_tile_size", defaults.get("vae_decode_tile_size", 512))
-    if type(dec_tile) is not int or dec_tile < MIN_VAE_TILE:
-        _invalid(f"params.vae_decode_tile_size must be an integer >= {MIN_VAE_TILE}")
+    if type(dec_tile) is not int or not MIN_VAE_TILE <= dec_tile <= 512:
+        _invalid(f"params.vae_decode_tile_size must be an integer between {MIN_VAE_TILE} and 512")
 
     vae_overlap = params.get("vae_overlap", defaults.get("vae_overlap", 64))
     min_tile = min(enc_tile, dec_tile)
@@ -78,22 +112,9 @@ def parse_request(spec, defaults):
     if type(device) is not str or device not in DEVICES:
         _invalid("params.device must be auto, cuda or cpu")
 
-    model_path = params.get("model_path")
-    if model_path is not None:
-        if type(model_path) is not str or not model_path.strip():
-            _invalid("params.model_path must be a non-empty string when provided")
-        model_path = Path(model_path)
-
-    dry_run = params.get("dry_run_upscale", False)
-    if type(dry_run) is not bool:
-        _invalid("params.dry_run_upscale must be a boolean")
-
     return {
-        "source": source,
-        "output": output,
-        "scale": scale,
+        **request,
         "precision": precision,
-        "attention": attention,
         "color_correction": color_correction,
         "vae_encode_tile_size": enc_tile,
         "vae_decode_tile_size": dec_tile,
@@ -101,9 +122,6 @@ def parse_request(spec, defaults):
         "batch_size": batch_size,
         "blocks_to_swap": blocks_to_swap,
         "device": device,
-        "model_path": model_path,
-        "dry_run": dry_run,
-        "clip_range": spec.get("clip_range"),
     }
 
 
@@ -123,7 +141,7 @@ def load_modules():
     return av, cv2, numpy
 
 
-def resolve_default_model_dir(variant):
+def resolve_default_model_dir(engine_id):
     override = os.environ.get("HINOMO_DATA_DIR")
     if override:
         base = Path(override)
@@ -135,7 +153,7 @@ def resolve_default_model_dir(variant):
             base = Path(xdg) / "hinomo-studio"
         else:
             base = Path.home() / ".local" / "share" / "hinomo-studio"
-    return base / "models" / f"upscale-seedvr2-{variant}"
+    return base / "models" / engine_id
 
 
 def apply_lab_color_correction(reference_rgb, target_rgb, cv2, numpy):
@@ -169,43 +187,124 @@ def build_dry_run_batch_upscaler(request, cv2, numpy):
     return upscale_batch
 
 
-def build_seedvr2_batch_upscaler(variant, request, cv2, numpy):
+WEIGHT_SETS = json.loads(Path(__file__).with_name("upscale_weights.json").read_text(encoding="utf8"))
+
+
+def download_weight(target, url, expected, session):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".part", delete=False) as out:
+            temporary = Path(out.name)
+            with urllib.request.urlopen(url, timeout=180) as response:
+                while chunk := response.read(1024 * 1024):
+                    if session.cancelled.is_set():
+                        return
+                    digest.update(chunk)
+                    out.write(chunk)
+        if digest.hexdigest() != expected:
+            raise EngineFailure("MODEL_MISSING", f"SHA-256 mismatch for {target.name}")
+        temporary.replace(target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def prepare_weights(session, engine_id, request, weights):
+    root = request["model_path"] or resolve_default_model_dir(engine_id)
+    can_download = (
+        request["model_path"] is None
+        and request["allow_download"]
+        and not request["private_mode"]
+        and os.environ.get("HINOMO_OFFLINE") != "1"
+    )
+    try:
+        for name, (url, expected) in weights.items():
+            target = root / name
+            if target.is_file():
+                with target.open("rb") as local:
+                    if hashlib.file_digest(local, "sha256").hexdigest() == expected:
+                        continue
+            if not can_download:
+                raise EngineFailure("MODEL_MISSING", f"missing or invalid model weight: {name}")
+            session.progress(0, 1, f"downloading {name}")
+            download_weight(target, url, expected, session)
+            if session.cancelled.is_set():
+                break
+    except OSError as error:
+        raise EngineFailure("MODEL_MISSING", f"weight preparation failed: {type(error).__name__}") from error
+    return root.resolve()
+
+
+def prepare_seedvr2(session, variant, request):
+    precision = "fp8" if request["precision"] == "fp8" else "fp16"
+    required = WEIGHT_SETS[f"seed-{variant}-{precision}"]
+    dit = next(name for name in required if name.startswith("seedvr2_"))
+    base = "https://huggingface.co/numz/SeedVR2_comfyUI/resolve/main/"
+    dit_base = base.replace("numz/", "AInVFX/") if variant == "7b" and precision == "fp8" else base
+    vae = "ema_vae_fp16.safetensors"
+    weights = {dit: (dit_base + dit, required[dit]), vae: (base + vae, required[vae])}
+    root = prepare_weights(session, f"upscale-seedvr2-{variant}", request, weights)
+    return root, dit
+
+
+def build_seedvr2_batch_upscaler(request, modules, model):
+    _, cv2, numpy = modules
+    model_dir, dit = model
+    checkout = os.environ.get("HINOMO_SEEDVR2_DIR")
+    if checkout:
+        sys.path.insert(0, str(Path(checkout).resolve()))
     try:
         import torch
+        import inference_cli
     except ImportError as error:
-        raise EngineFailure("UNSUPPORTED", "torch is not installed in the Engine environment") from error
+        raise EngineFailure("UNSUPPORTED", f"missing NumZ runtime dependency: {error.name}") from error
 
-    cuda_available = torch.cuda.is_available()
-    if request["device"] == "cuda" and not cuda_available:
-        raise EngineFailure("UNSUPPORTED", "CUDA was requested but is not available")
+    if request["device"] == "cpu" or not torch.cuda.is_available():
+        raise EngineFailure("UNSUPPORTED", "NumZ SeedVR2 requires CUDA")
+    if request["precision"] == "bf16" and not torch.cuda.is_bf16_supported():
+        raise EngineFailure("UNSUPPORTED", "CUDA device does not support bf16")
 
+    attention = "flash_attn_2" if request["attention"] == "flash_attn" else "sdpa"
+    argv = [
+        "inference_cli.py", str(request["source"]),
+        "--model_dir", str(model_dir), "--dit_model", dit,
+        "--attention_mode", attention, "--color_correction", request["color_correction"],
+        "--batch_size", str(request["batch_size"]), "--uniform_batch_size",
+        "--blocks_to_swap", str(request["blocks_to_swap"]),
+        "--vae_encode_tiled", "--vae_decode_tiled",
+        "--vae_encode_tile_size", str(request["vae_encode_tile_size"]),
+        "--vae_decode_tile_size", str(request["vae_decode_tile_size"]),
+        "--vae_encode_tile_overlap", str(request["vae_overlap"]),
+        "--vae_decode_tile_overlap", str(request["vae_overlap"]),
+        "--cache_dit", "--cache_vae", "--dit_offload_device", "cpu", "--vae_offload_device", "cpu",
+    ]
     try:
-        import diffusers  # noqa: F401
-        import einops  # noqa: F401
-        import gguf  # noqa: F401
-        import peft  # noqa: F401
-    except ImportError as error:
-        raise EngineFailure("UNSUPPORTED", f"required SeedVR2 package is missing: {error.name}") from error
+        original_argv, sys.argv = sys.argv, argv
+        args = inference_cli.parse_arguments()
+    except SystemExit as error:
+        raise EngineFailure("UNSUPPORTED", "incompatible NumZ inference_cli.py arguments") from error
+    finally:
+        sys.argv = original_argv
 
-    model_dir = request["model_path"] or resolve_default_model_dir(variant)
-    if not model_dir.exists():
-        raise EngineFailure(
-            "MODEL_MISSING",
-            f"SeedVR2-{variant.upper()} model weights not found. Provide model_path or place weights in the default models directory.",
-        )
+    cache = {}
 
-    try:
-        import seedvr2_videoupscaler  # noqa: F401
-    except ImportError as error:
-        raise EngineFailure(
-            "MODEL_MISSING",
-            f"NumZ SeedVR2 runtime package (seedvr2_videoupscaler) is not installed for SeedVR2-{variant.upper()}. Use dry-run mode or install the NumZ runtime and weights.",
-        ) from error
+    def upscale_batch(frames, session):
+        height, width = frames[0].shape[:2]
+        target = (width * request["scale"], height * request["scale"])
+        args.resolution = min(target)
+        pixels = torch.from_numpy(numpy.stack(frames)).float().div_(255)
+        # The CLI's file entry point downloads weights and re-encodes video.
+        result = inference_cli._single_gpu_direct_processing(pixels, args, "0", cache)
+        if session.cancelled.is_set():
+            return None
+        if result.shape[0] != len(frames):
+            raise EngineFailure("ENGINE_CRASH", "SeedVR2 returned an unexpected frame count")
+        rgb = result.float().clamp(0, 1).mul(255).round().byte().cpu().numpy()
+        return [cv2.resize(frame, target) if frame.shape[:2] != target[::-1] else frame for frame in rgb]
 
-    raise EngineFailure(
-        "UNSUPPORTED",
-        f"SeedVR2-{variant.upper()} real inference is not yet connected to the installed NumZ runtime entrypoint; use dry_run_upscale=true until provisioned.",
-    )
+    return upscale_batch
 
 
 def estimate_total(container, stream, rate, clip_range):
@@ -220,7 +319,7 @@ def estimate_total(container, stream, rate, clip_range):
     return 1
 
 
-def encode_frames(session, variant, request, modules, upscaler_factory):
+def encode_frames(session, engine_id, request, modules, upscaler_factory):
     av, _, _ = modules
     output = request["output"]
     codec = CODECS[output.suffix.lower()]
@@ -247,7 +346,7 @@ def encode_frames(session, variant, request, modules, upscaler_factory):
         session.progress(
             0,
             total,
-            f"loading seedvr2-{variant} (precision={request['precision']}, batch={batch_size}, swap={request['blocks_to_swap']})",
+            f"loading {engine_id} (batch={batch_size})",
         )
 
         upscale_batch = upscaler_factory()
@@ -300,7 +399,7 @@ def encode_frames(session, variant, request, modules, upscaler_factory):
                 session.progress(
                     done,
                     max(total, done),
-                    f"{PROGRESS_MESSAGE} {batch_idx} (4n+1={batch_size}, tile={request['vae_encode_tile_size']}/{request['vae_decode_tile_size']}, swap={request['blocks_to_swap']})",
+                    f"{PROGRESS_MESSAGE} {batch_idx} ({engine_id})",
                 )
                 return True
 
@@ -324,20 +423,26 @@ def encode_frames(session, variant, request, modules, upscaler_factory):
                 _invalid("no frames fall inside the requested range")
             for packet in video.encode(None):
                 sink.mux(packet)
-        session.progress(done, done, f"upscale complete (seedvr2-{variant})")
+        session.progress(done, done, f"upscale complete ({engine_id})")
     return True
 
 
-def run(session, variant, request):
+def run(session, engine_id, request, prepare, build):
+    model = None
+    if not request["dry_run"]:
+        model = prepare(session, request)
+        if session.cancelled.is_set():
+            session.emit("cancelled")
+            return 0
     modules = load_modules()
     _, cv2, numpy = modules
     if request["dry_run"]:
         factory = lambda: build_dry_run_batch_upscaler(request, cv2, numpy)
     else:
-        factory = lambda: build_seedvr2_batch_upscaler(variant, request, cv2, numpy)
+        factory = lambda: build(request, modules, model)
     finished = False
     try:
-        finished = encode_frames(session, variant, request, modules, factory)
+        finished = encode_frames(session, engine_id, request, modules, factory)
     finally:
         if not finished:
             request["output"].unlink(missing_ok=True)
@@ -348,7 +453,7 @@ def run(session, variant, request):
     return 0
 
 
-def main(hinomo_ipc, variant, defaults):
+def run_engine(hinomo_ipc, engine_id, parse, prepare, build):
     session = hinomo_ipc.EngineSession()
     try:
         spec = session.receive_run()
@@ -356,7 +461,7 @@ def main(hinomo_ipc, variant, defaults):
         return 2
     session.emit("ready")
     try:
-        return run(session, variant, parse_request(spec, defaults))
+        return run(session, engine_id, parse(spec), prepare, build)
     except EngineFailure as failure:
         session.error(failure.code, str(failure))
         return 1
@@ -365,9 +470,20 @@ def main(hinomo_ipc, variant, defaults):
             torch = sys.modules.get("torch")
             if torch is not None and torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            session.error("OOM", f"out of memory during SeedVR2-{variant.upper()} upscaling")
+            session.error("OOM", f"out of memory during {engine_id} upscaling")
         elif type(error).__module__.startswith("av") and type(error).__name__ == "InvalidDataError":
             session.error("INVALID_INPUT", "source media is corrupt")
         else:
             session.error("ENGINE_CRASH", f"unexpected {type(error).__name__}")
         return 1
+
+
+
+def main(hinomo_ipc, variant, defaults):
+    return run_engine(
+        hinomo_ipc,
+        f"upscale-seedvr2-{variant}",
+        lambda spec: parse_request(spec, defaults),
+        lambda session, request: prepare_seedvr2(session, variant, request),
+        build_seedvr2_batch_upscaler,
+    )
