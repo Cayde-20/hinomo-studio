@@ -10,12 +10,12 @@
 | 검증 항목 | 결과 | 실측 근거 |
 |---|---|---|
 | 독립형 `uv 0.14.0` 부트스트랩 | 통과 | Windows 단일 바이너리 다운로드 및 Python 3.12 격리 `.venv` 생성 완료 |
-| PyTorch Blackwell 휠 가용성 | 통과 | `cu128`(2.7.0~2.9.1), `cu130`(2.9~2.14.1), `cu132`(2.13~2.16.0) 모두 `cp312-win_amd64` 공식 휠 존재 |
+| PyTorch Blackwell 휠 가용성 | 통과 | `cu128`(2.7.0–2.9.1), `cu130`(2.9–2.14.1), `cu132`(2.13–2.16.0) 모두 `cp312-win_amd64` 공식 휠 존재 |
 | `venv-cu128` 설치 (`torch 2.7.1+cu128` 포함 71종) | 통과 | 의존성 해결 3.54초, 설치 5.76초, MSVC/`nvcc` 불필요 |
 | Blackwell `sm_120` CUDA 커널 실행 | 통과 | `compute_capability=[12, 0]`, `arch_list`에 `sm_120` 포함; FP16·BF16·SDPA·`torchvision.ops.deform_conv2d` CUDA 실행 통과 (2,463.29 ms, 콜드 초기화 포함) |
 | 핵심 라이브러리 임포트 | 통과 | `diffusers 0.43.0`, `peft 0.22.0`, `transformers 5.27.1`, `spandrel 0.4.2`, `gguf 0.19.0`, `av 19.1.0`, `faster-whisper 1.2.1`(`ctranslate2 4.9.4`), `simple-lama-inpainting 0.1.0`, `nvidia-ml-py 13.620.70` |
 | FFmpeg `FFV1` 무손실 Checkpoint + NVENC | 통과 | 2초 1080p30 합성 영상 기준: `ffv1` 208 ms (8.4 MB), `hevc_nvenc` 501 ms (2.74 MB), `av1_nvenc` 602 ms (3.12 MB), 오디오 패스스루(`-c:a copy`) |
-| NVML 서브프로세스 VRAM 회복 계측 | 설계 근거 확보 | 테스트 시점 외부 세션이 14.4~14.9 GB 점유 중 변동(+462 MB) 발생 → `cur_used <= base_used` 기준은 외부 앱 변동 시 실패함. **프로세스 트리 종료 확인 + `free_mb >= required_mb` + 제한 시간** 기준으로 확정 필요 |
+| NVML 서브프로세스 VRAM 회복 계측 | 설계 근거 확보 | 테스트 시점 외부 세션이 14.4–14.9 GB 점유 중 변동(+462 MB) 발생 → `cur_used <= base_used` 기준은 외부 앱 변동 시 실패함. **프로세스 트리 종료 확인 + `free_mb >= required_mb` + 제한 시간** 기준으로 확정 필요 |
 
 ## 2. 엔진별 의존성·라이선스·Windows 휠 해결 매트릭스
 
@@ -66,7 +66,7 @@ RTX 5070 Ti 16 GB, 1280×720 30fps, 300프레임(10초) 모자이크 클립, `to
 | 웜(TRT 캐시 재사용) | **30.41초** | **9.87 fps**, 콜드 대비 7.3배 | 시작 3,977.67 MiB(약 3.98 GB) → 피크 7,747.51 MiB(약 7.75 GB), 증가 3,769.84 MiB(**+3.77 GB**) → 종료 직후 3,964.23 MiB(약 3.96 GB)로 즉시 반환 |
 
 - 표의 GB 수치는 NVML MiB 원자료를 천 단위로 환산해 표기한 보고값이다. GPU 전체 VRAM을 50ms 간격으로 측정했으며 외부 프로세스 사용량도 포함된다.
-- 웜의 순수 복원 구간은 Kukkiri 자체 로그 기준 약 6초(~50 fps)였다. 전체 시간에는 초기화 및 사전 모자이크 검사 등이 포함된다.
+- 웜의 순수 복원 구간은 Kukkiri 자체 로그 기준 약 6초(약 50 fps)였다. 전체 시간에는 초기화 및 사전 모자이크 검사 등이 포함된다.
 - 콜드·웜 모두 종료 코드 0, `ffprobe` 검증 완료(1280×720, 30fps, 300f, 10초, 2,310,749 B H.264 MP4). 두 출력의 SHA-256 `b521f5ed55311717e61c6c4bfc9dac4f63e6a829f0fbace974f147a4461145c4` 완전 일치.
 - Windows 설치기에서는 `nvidia-cuda-runtime-cu12`의 `cudart64_12.dll`을 `site-packages\PyNvVideoCodec\`에 복사하는 단계가 필수다.
 
@@ -79,6 +79,6 @@ RTX 5070 Ti 16 GB, 1280×720 30fps, 300프레임(10초) 모자이크 클립, `to
 
 ## 4. 미검증 항목 (다음 단계 이월)
 
-- 테스트 시점 외부 세션이 VRAM 14.4~14.9 GB를 점유 중이어서(여유 1.08 GB) `LaMa` 720p 실추론과 `faster-whisper` CUDA 실추론은 안전 가드에 의해 건너뛰었다(VRAM 여유 확보 시 또는 M2/M3b 진입 시 즉시 실측).
+- 테스트 시점 외부 세션이 VRAM 14.4–14.9 GB를 점유 중이어서(여유 1.08 GB) `LaMa` 720p 실추론과 `faster-whisper` CUDA 실추론은 안전 가드에 의해 건너뛰었다(VRAM 여유 확보 시 또는 M2/M3b 진입 시 즉시 실측).
 - DiffuEraser·SeedVR2 7B 및 GGUF 변형·FlashVSR+·`kiyo-ltx-v1.2`의 가중치 다운로드 및 종단간 추론 속도/피크 VRAM 실측은 각 엔진 통합 마일스톤(M4·M5) 착수 전 별도 실측 게이트로 이월한다.
 - Linux(CUDA) 환경 실측은 ADR 0009에 따라 Windows 11 1차 검증 이후 호환성 점검(M6)에서 수행한다.

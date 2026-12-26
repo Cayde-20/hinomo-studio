@@ -1,6 +1,6 @@
 # Hinomo Studio Architecture & Milestone Blueprint
 
-본 문서는 [GLOSSARY.md](../GLOSSARY.md) 및 [ADR 0001](./adr/0001-open-source-plugin-licensing-boundary.md)~[ADR 0009](./adr/0009-v1-platform-scope-windows-cuda-first.md)에서 확정된 Hinomo Studio의 저장소 구조, 깊은 모듈 경계(Seam), Rust↔Python IPC 계약, 프라이버시·완료 불변식, 구현 마일스톤(M0~M6)을 정의한다.
+본 문서는 [GLOSSARY.md](../GLOSSARY.md) 및 [ADR 0001](./adr/0001-open-source-plugin-licensing-boundary.md)–[ADR 0009](./adr/0009-v1-platform-scope-windows-cuda-first.md)에서 확정된 Hinomo Studio의 저장소 구조, 깊은 모듈 경계(Seam), Rust↔Python IPC 계약, 프라이버시·완료 불변식, 구현 마일스톤(M0–M6)을 정의한다.
 
 ## 1. Repository Layout (Cargo Workspace + Isolated Engines)
 
@@ -37,7 +37,7 @@ Hinomo/
   - `installer`: `uv` 기반 **Engine**별 격리 `.venv` 및 온디맨드 가중치 설치·제거와 BYOB(NVIDIA RTX Video SDK) 감지를 담당한다.
   - `translate`: OpenAI 호환 HTTP 클라이언트(DeepSeek·Basalt·Ollama 등), 응답 정규화, 타임아웃·재시도 실행을 담당하며 폴백 여부는 `core`에 위임한다.
   - `persistence` & `privacy`: 일반 모드 SQLite·OS Keyring 관리와 **Private Mode** 메모리 전용 상태·난수 임시 디렉터리 정리를 담당한다.
-- **`crates/media`**: 프레임 타임코드, 색공간, 오디오 동기화, 무손실 **Checkpoint**(FFV1), **Preview Sample**(1~5초), 최종 NVENC(H.265/AV1/H.264) + 오디오 패스스루를 내부에 은폐한다.
+- **`crates/media`**: 프레임 타임코드, 색공간, 오디오 동기화, 무손실 **Checkpoint**(FFV1), **Preview Sample**(1–5초), 최종 NVENC(H.265/AV1/H.264) + 오디오 패스스루를 내부에 은폐한다.
 - **`apps/desktop`**: Astryx 디자인 시스템(`ide` 워크벤치 + `settings-sidebar` 설정)으로 UI를 구성한다. 큐·재시도 정책을 소유하지 않고 Rust 제어 평면에 명령을 전달하고 이벤트만 렌더링한다.
 
 ## 3. Rust ↔ Python IPC Contract (P0 Invariants)
@@ -55,13 +55,13 @@ Hinomo/
   - **VRAM 회복**: 관리 대상 프로세스 트리 종료와 다음 작업에 필요한 가용 VRAM 확보를 제한 시간 내에 확인하며, NVML 조회 실패나 외부 앱 점유 때문에 무한 대기하지 않는다.
 - **Job 완료 배리어**: 하나의 **Job**은 영상 파이프라인과 자막/로컬 폴백을 포함해 활성화된 모든 분기가 종료된 뒤에만 완료·임시 **Checkpoint** 정리·완료 후 절전/종료를 수행한다.
 
-## 4. Implementation Milestones (M0 ~ M6)
+## 4. Implementation Milestones (M0 – M6)
 
 | 단계 | 구현 범위 | 통과 기준 (DoD) |
 |---|---|---|
 | **M0 위험 조사** | 전 모델 의존성·라이선스·Windows 11 Blackwell(`sm_120`) CUDA 호환성 조사, 고위험 모델(`DiffuEraser`·`LTX-2.5`·`SeedVR2`·`BasicVSR++`) 최소 추론 검증 | 전 **Engine**의 설치 가능성·차단 요인·실측 VRAM/속도 매트릭스 문서화 |
 | **M1 실행 기반** | Rust 4크레이트, IPC v1 계약, 모의 엔진, 프로세스 감독, GPU·원격 분할 스케줄러, Job 완료 배리어, SQLite/Keyring/**Private Mode** | 취소·충돌·OOM 1회 완화·`stderr` 폭주·**Private Mode**·병렬 분기 자동화 테스트 통과 |
-| **M2 최초 수직 통합** | Astryx `ide`/`settings-sidebar` 최소 UI, `uv` 원클릭 설치, `LaMa`, 수동 ROI, **Clip Range**, 1~5초 **Preview Sample**, FFV1, NVENC+오디오 패스스루 | 실제 영상 1편을 엔진 설치부터 워터마크 제거·스플릿 미리보기·최종 출력까지 완주 |
+| **M2 최초 수직 통합** | Astryx `ide`/`settings-sidebar` 최소 UI, `uv` 원클릭 설치, `LaMa`, 수동 ROI, **Clip Range**, 1–5초 **Preview Sample**, FFV1, NVENC+오디오 패스스루 | 실제 영상 1편을 엔진 설치부터 워터마크 제거·스플릿 미리보기·최종 출력까지 완주 |
 | **M3a 다단계 복원** | `BasicVSR++`, `TSPAN`, **Stage Order** 재정렬, 무손실 **Checkpoint** 저장·재개, **Hardware Tier** VRAM 프리셋 | 기본 3단계 및 커스텀 순서 처리, 중단 후 완료 단계 건너뛰기 재개 검증 |
 | **M3b 자막·듀얼 번역** | `Kotoba-Whisper`, `WhisperX`, DeepSeek/Basalt 듀얼 번역, 검열·오류 청크 로컬 폴백, **Term Dictionary**, `.srt`/소프트 먹싱/이중 자막 | GPU 영상 처리 중 원격 병렬 번역, 실패 청크 유휴 시 로컬 폴백, 이중 실패 원문 유지, **Private Mode** 원격 차단 검증 |
 | **M4 고위험 디퓨전** | `DiffuEraser`, `LTX-2.5`, `SeedVR2`(3B/7B FP8·BlockSwap·VAE Tiling) | 대형 모델 VRAM 회복·OOM 1회 완화·장시간 안정성 실측 검증 |

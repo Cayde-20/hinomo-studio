@@ -49,7 +49,7 @@ _Avoid_: ROI, bounding box, overlay box
 _Avoid_: Template, watermark profile, saved ROI
 
 **Preview Sample**:
-전체 **Job**을 실행하기 전에 전후 복원 품질을 스플릿 와이프로 검증하기 위해 즉석 처리하는 짧은 구간(1~5초) 산출물.
+전체 **Job**을 실행하기 전에 전후 복원 품질을 스플릿 와이프로 검증하기 위해 즉석 처리하는 짧은 구간(1–5초) 산출물.
 _Avoid_: Test render, quick clip, dry run
 
 ### Subtitles & Translation

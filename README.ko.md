@@ -4,7 +4,7 @@
 
 <h1 align="center">Hinomo Studio</h1>
 
-<p align="center">로컬 GPU에서 영상을 복원하고 확대하며 자막을 만든다.</p>
+<p align="center">로컬 GPU로 영상을 복원하고 확대하며 자막을 만들 수 있습니다.</p>
 
 <p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a></p>
 
@@ -16,11 +16,11 @@
   <img alt="UI" src="https://img.shields.io/badge/UI-EN%20%7C%20KO%20%7C%20ZH-7654c4">
 </p>
 
-무설치 ZIP에는 영문·한국어 안내와 라이선스 문서가 들어 있다. 스크린샷과 소스 링크는 GitHub 저장소에서 볼 수 있다.
+무설치 ZIP에는 영문·한국어 안내서와 라이선스 문서가 포함되어 있습니다. 스크린샷과 소스 코드 링크는 GitHub 저장소에서 확인하실 수 있습니다.
 
 ## 스크린샷
 
-실제 프론트엔드에 모의 데스크톱 응답과 직접 만든 합성 장면을 사용했다. 비교 화면에는 합성한 두 프레임을 표시했다.
+실제 프론트엔드에 모의 데스크톱 응답을 연결하고 직접 만든 합성 장면을 사용했습니다. 비교 화면에는 합성 프레임 두 장을 표시했습니다.
 
 ![작업대](docs/assets/screenshot-workbench.png)
 
@@ -28,30 +28,30 @@
 
 ![분할 비교](docs/assets/screenshot-split-compare.png)
 
-**분할 비교** · 왼쪽에는 표식 없는 합성 프레임, 오른쪽에는 같은 프레임에 테스트 표식을 넣은 모습을 표시한다.
+**분할 비교** · 왼쪽에는 표식이 없는 합성 프레임을, 오른쪽에는 같은 프레임에 테스트 표식을 추가한 모습을 보여 줍니다.
 
 ![엔진 설정](docs/assets/screenshot-engines.png)
 
-**엔진 설정** · 카탈로그에서 최소 VRAM, 라이선스와 ProPainterX의 비상업 제한을 확인할 수 있다.
+**엔진 설정** · 카탈로그에서 최소 VRAM, 라이선스, ProPainterX의 비상업용 사용 제한을 확인할 수 있습니다.
 
 ## 주요 기능
 
 | 기능 | 사용 방법 |
 |---|---|
-| 모자이크 복원 | kukkiri 모델을 선택하고 감도를 조절한다. |
-| 워터마크 제거 | 마스크를 그리거나 ProPainterX의 자동 탐지와 보호 영역을 사용한다. |
-| 업스케일링 | 엔진을 선택하고 타일 크기나 배치 설정을 조절한다. |
-| 자막 생성·번역 | 음성을 자막으로 변환하고 자막 트랙을 번역하며 용어 사전을 적용한다. 원격 번역에 실패한 구간은 설정한 로컬 프로필로 재시도할 수 있다. |
-| 영상 처리 | 단계 순서와 구간을 정하고 1~5초 샘플을 비교한다. 무손실 FFV1 체크포인트에서 재개하고 NVENC로 인코딩하며 원본 오디오는 그대로 복사한다. |
-| 프라이빗 모드 | 영속 이력에 원본 경로를 남기지 않고 원격 번역은 작업마다 승인한다. 비정상 종료 후 유효한 세션을 익명으로 복구할 수 있다. |
-| 완료 후 전원 제어 | 큐 완료 후 절전이나 종료를 예약할 수 있다. 기본 60초 카운트다운 중 취소할 수 있다. |
-| UI와 프리셋 | 영어·한국어·중국어를 전환하고 도움말, 툴팁과 VRAM·시스템 RAM 기반 프리셋을 사용한다. |
+| 모자이크 복원 | kukkiri 모델을 선택한 뒤 감도를 조절해 주세요. |
+| 워터마크 제거 | 직접 마스크를 그리거나 ProPainterX의 자동 탐지 기능과 보호 영역을 활용할 수 있습니다. |
+| 업스케일링 | 엔진을 선택한 뒤 타일 크기나 배치 설정을 조절해 주세요. |
+| 자막 생성·번역 | 음성을 자막으로 변환하고 자막 트랙을 번역할 수 있습니다. 용어 사전도 적용할 수 있으며, 원격 번역에 실패한 구간은 설정해 둔 로컬 프로필로 다시 시도할 수 있습니다. |
+| 영상 처리 | 처리 단계의 순서와 구간을 정하고 1–5초 샘플을 비교해 보세요. 무손실 FFV1 체크포인트에서 작업을 재개할 수 있습니다. 영상은 NVENC로 인코딩하고 원본 오디오는 그대로 복사합니다. |
+| 프라이빗 모드 | 작업 이력에 원본 경로를 저장하지 않으며, 원격 번역은 작업마다 승인을 받습니다. 비정상 종료 후에도 유효한 세션을 익명으로 복구할 수 있습니다. |
+| 완료 후 전원 제어 | 대기열의 모든 작업이 끝나면 절전 모드로 전환하거나 시스템을 종료하도록 예약할 수 있습니다. 카운트다운은 기본 60초이며 그동안 예약을 취소할 수 있습니다. |
+| UI와 프리셋 | 영어·한국어·중국어로 화면 언어를 바꿀 수 있습니다. 도움말과 툴팁을 참고하고 VRAM과 시스템 RAM에 맞는 프리셋을 선택해 주세요. |
 
 ## 무설치 ZIP 실행
 
-Windows 11 x64, NVIDIA CUDA GPU와 드라이버, Microsoft Edge WebView2 Runtime을 준비하고 `ffmpeg`와 `ffprobe`를 PATH에 추가한다. 영상 출력에는 GPU와 FFmpeg의 NVENC 지원이 필요하다. GPU 감지에는 `nvidia-smi`를 사용한다.
+Windows 11 x64, NVIDIA CUDA GPU와 드라이버, Microsoft Edge WebView2 Runtime을 준비해 주세요. `ffmpeg`와 `ffprobe`를 PATH에 추가해 주세요. 영상을 출력하려면 GPU와 FFmpeg 모두 NVENC를 지원해야 합니다. 앱은 `nvidia-smi`로 GPU를 감지합니다.
 
-1. ZIP과 `.sha256` 파일을 같은 폴더에 내려받는다. 해당 폴더에서 다음 명령을 실행해 `True`를 확인한다.
+1. ZIP과 `.sha256` 파일을 같은 폴더에 내려받아 주세요. 해당 폴더에서 다음 명령을 실행하고 결과가 `True`인지 확인해 주세요.
 
 ```powershell
 $zip = 'HinomoStudio-v1.0.0-windows-x64-portable.zip'
@@ -59,12 +59,12 @@ $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant
 (Get-Content -LiteralPath "$zip.sha256" -Raw).TrimEnd() -ceq "$hash  $zip"
 ```
 
-2. 쓰기 가능한 폴더에 ZIP 전체를 풀고 `engines/`를 `hinomo-desktop.exe` 옆에 둔다. 휴대용 저장을 사용하려면 실행 전에 같은 폴더에 빈 일반 파일 `portable.txt`를 만든다.
-3. `hinomo-desktop.exe`를 실행하고 엔진 설정에서 필요한 엔진의 이용 조건을 확인한 뒤 설치에 동의한다. 설치기는 PATH의 `uv`를 사용하거나 자동으로 내려받아 체크섬을 확인한다. 설치에는 인터넷 연결과 여유 공간이 필요하다.
+2. 쓰기 가능한 폴더에 ZIP 전체를 풀고 `engines/` 폴더를 `hinomo-desktop.exe` 옆에 두세요. 휴대용 모드를 사용하려면 앱을 실행하기 전에 같은 폴더에 `portable.txt`라는 빈 일반 파일을 만들어 주세요.
+3. `hinomo-desktop.exe`를 실행한 뒤 엔진 설정에서 필요한 엔진의 이용 조건을 확인하고 설치에 동의해 주세요. 설치 프로그램은 PATH에 있는 `uv`를 사용합니다. 없으면 자동으로 내려받고 체크섬을 확인합니다. 설치에는 인터넷 연결과 충분한 여유 공간이 필요합니다.
 
 ### 데이터 저장 위치
 
-앱은 시작 시 아래에서 처음 일치하는 조건을 적용한다. 저장 위치를 바꿔도 기존 데이터는 자동으로 이동하지 않는다.
+앱을 실행하면 아래 표에서 위쪽부터 첫 번째로 일치하는 조건에 따라 저장 위치가 정해집니다. 저장 위치를 바꿔도 기존 데이터는 자동으로 옮겨지지 않습니다.
 
 | 순위 | 조건 | 위치 |
 |---|---|---|
@@ -72,13 +72,13 @@ $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant
 | 2 | 실행 파일 옆에 `portable.txt` 일반 파일 존재 | 실행 파일 옆 `data/` |
 | 3 | Windows 기본값 | `%LOCALAPPDATA%\HinomoStudio` |
 
-이 폴더에 SQLite 데이터, 엔진 환경, 작업 파일과 프라이빗 세션이 저장된다. 일반 작업은 사용자가 출력 폴더 또는 원본 위치를 지정한다. 프라이빗 세션 복구 시 출력 위치가 없으면 `<data_dir>/outputs`를 기본 대체 경로로 사용한다.
+선택한 폴더에는 SQLite 데이터, 엔진 환경, 작업 파일과 프라이빗 세션이 저장됩니다. 일반 작업에서는 출력 폴더나 원본 파일이 있는 위치를 지정할 수 있습니다. 프라이빗 세션을 복구할 때 출력 위치가 없으면 `<data_dir>/outputs`를 기본 대체 경로로 사용합니다.
 
-앱은 데이터 디렉터리의 절대 경로를 `HINOMO_DATA_DIR`로 엔진 프로세스에 전달하며, Hugging Face와 Torch 등 외부 Python 라이브러리는 자체 기본 캐시 디렉터리를 별도로 사용할 수 있다.
+앱은 `HINOMO_DATA_DIR`를 통해 엔진 프로세스에 데이터 디렉토리의 절대 경로를 전달합니다. Hugging Face와 Torch 같은 외부 Python 라이브러리는 자체 기본 캐시 디렉토리를 별도로 사용할 수 있습니다.
 
 ## 아키텍처
 
-프론트엔드는 Tauri 비동기 명령으로 작업을 제출한다. 스케줄러는 GPU 사용을 제어하고 격리된 엔진 프로세스를 감독한다. 미디어 계층은 디코딩과 출력을 처리한다.
+프론트엔드는 Tauri의 비동기 명령으로 작업을 제출합니다. 스케줄러는 GPU 사용을 조절하고 격리된 엔진 프로세스를 감독합니다. 미디어 계층에서는 디코딩과 출력을 처리합니다.
 
 ```mermaid
 flowchart LR
@@ -101,7 +101,7 @@ flowchart LR
 
 ## 디렉토리 구조
 
-저장소 구조에서 반복되는 엔진 파일과 테스트는 디렉토리 단위로 묶었다.
+아래 구조도에서는 반복되는 엔진 파일과 테스트를 디렉토리 단위로 묶어 표시했습니다.
 
 ```text
 Hinomo Studio/
@@ -195,23 +195,23 @@ Hinomo Studio/
 
 | 디렉토리 | 역할과 설계 경계 |
 |---|---|
-| `apps/desktop/` | React·Astryx 화면, 번역, 환경설정과 프리셋 선택을 담당한다. TypeScript 브리지가 명령을 보내고 이벤트를 구독한다. |
-| `apps/desktop/src-tauri/` | Tauri 진입점과 비동기 명령을 제공한다. AppRuntime이 경로를 결정하고 공유 상태를 초기화해 프론트엔드와 Rust 크레이트를 연결한다. |
-| `crates/core/` | 작업, 시간 구간, 단계 순서, 하드웨어 등급, IPC 메시지와 번역 폴백 규칙을 정의한다. Tauri, DB, GPU 드라이버에 의존하지 않는다. |
-| `crates/media/` | FFprobe 메타데이터, 프레임 시간, FFV1 중간 파일, NVENC 인코딩과 오디오 스트림 복사를 담당한다. |
-| `crates/runtime/` | 큐와 GPU 사용 제어, 자식 프로세스 감독, 격리 설치, SQLite 저장, 키링, 프라이빗 세션과 전원 제어를 담당한다. |
-| `engines/` | 어댑터 11개는 각각 entrypoint.py와 pyproject.toml을 갖는다. LaMa에는 uv.lock도 있다. 설치기는 엔진별로 독립 환경을 만든다. |
-| `engines/sdk/` | Python 공용 메시지 처리, 워터마크 탐지, SeedVR2 실행기와 가중치 체크섬 목록을 제공한다. |
-| `catalog/` | 엔진 ID, 최소 VRAM, 라이선스, 진입점, 패키지 인덱스와 기본값을 정의한다. 런타임에 카탈로그가 내장된다. |
-| `contracts/` | Rust와 엔진 자식 프로세스가 주고받는 메시지의 버전별 JSON 스키마다. |
-| `docs/` | 아키텍처, IPC, 플랫폼 안내, 릴리스 검사와 스크린샷을 모아 둔다. |
-| `docs/adr/` | 주요 설계 결정과 선택 근거를 기록한다. |
-| `scripts/` | Windows 패키징, 경로·계정명 검사, 파일 허용 목록 및 압축 해제 검증을 담당한다. |
-| `tests/` | 공용 합성 시험 자료와 모의 엔진이 있다. 크레이트별 통합 테스트는 각 크레이트의 tests 폴더에 둔다. |
+| `apps/desktop/` | React·Astryx 화면, 번역, 환경설정과 프리셋 선택을 담당합니다. TypeScript 브리지가 명령을 보내고 이벤트를 구독합니다. |
+| `apps/desktop/src-tauri/` | Tauri 진입점과 비동기 명령을 제공합니다. AppRuntime이 경로를 결정하고 공유 상태를 초기화해 프론트엔드와 Rust 크레이트를 연결합니다. |
+| `crates/core/` | 작업, 시간 구간, 단계 순서, 하드웨어 등급, IPC 메시지와 번역 대체 규칙을 정의합니다. Tauri, DB, GPU 드라이버에 의존하지 않습니다. |
+| `crates/media/` | FFprobe 메타데이터, 프레임 시간, FFV1 중간 파일, NVENC 인코딩과 오디오 스트림 복사를 담당합니다. |
+| `crates/runtime/` | 대기열과 GPU 사용 제어, 자식 프로세스 감독, 격리 설치, SQLite 저장, 키링, 프라이빗 세션과 전원 제어를 담당합니다. |
+| `engines/` | 어댑터 11개에는 각각 entrypoint.py와 pyproject.toml이 있습니다. LaMa에는 uv.lock도 있습니다. 설치 프로그램은 엔진별로 독립된 환경을 만듭니다. |
+| `engines/sdk/` | Python 공용 메시지 처리, 워터마크 탐지, SeedVR2 실행기와 가중치 체크섬 목록을 제공합니다. |
+| `catalog/` | 엔진 ID, 최소 VRAM, 라이선스, 진입점, 패키지 인덱스와 기본값을 정의합니다. 카탈로그는 런타임에 내장됩니다. |
+| `contracts/` | Rust와 엔진 자식 프로세스가 주고받는 메시지의 버전별 JSON 스키마를 제공합니다. |
+| `docs/` | 아키텍처, IPC, 플랫폼 안내, 릴리스 검사와 스크린샷을 모아 두었습니다. |
+| `docs/adr/` | 주요 설계 결정과 선택 근거를 기록합니다. |
+| `scripts/` | Windows 패키징, 경로·계정명 검사, 파일 허용 목록 및 압축 해제 검증을 담당합니다. |
+| `tests/` | 공용 합성 시험 자료와 모의 엔진이 있습니다. 크레이트별 통합 테스트는 각 크레이트의 tests 폴더에 있습니다. |
 
 ## 지원 엔진 및 하드웨어 프리셋
 
-[카탈로그](catalog/engines.toml)는 실행 어댑터 11개, 사용자가 직접 준비하는 NVIDIA RTX Video SDK(BYOB)와 계획 항목 1개를 포함한다. 엔진 설정은 기본적으로 계획 항목을 숨긴다.
+[카탈로그](catalog/engines.toml)에는 실행 어댑터 11개, 사용자가 직접 준비하는 NVIDIA RTX Video SDK(BYOB), 계획 항목 1개가 포함되어 있습니다. 엔진 설정에서는 기본적으로 계획 항목을 숨깁니다.
 
 | 작업 | 엔진 | 최소 VRAM(MiB) | 제공 방식 |
 |---|---|---:|---|
@@ -231,15 +231,15 @@ Hinomo Studio/
 
 ### 엔진별 추가 준비
 
-- **ProPainterX** — `inference_propainter.py`가 있는 외부 ProPainterX 체크아웃 경로를 `HINOMO_PROPAINTERX_DIR`에 지정한다.
-- **SeedVR2 3B·7B** — Python에서 NumZ의 `inference_cli`를 불러올 수 있도록 `HINOMO_SEEDVR2_DIR`에 NumZ 체크아웃 경로를 지정한다.
-- **DiffuEraser** — 단계 설정에서 모델 가중치 디렉터리를 지정하거나 `<data_dir>/models/watermark-diffueraser/`에 배치한다. 해당 디렉터리에는 Diffusers 모델 파일과 `model_index.json`이 필요하다.
+- **ProPainterX** — `inference_propainter.py`가 있는 외부 ProPainterX 체크아웃 경로를 `HINOMO_PROPAINTERX_DIR`에 지정해 주세요.
+- **SeedVR2 3B·7B** — Python에서 NumZ의 `inference_cli`를 불러올 수 있도록 `HINOMO_SEEDVR2_DIR`에 NumZ 체크아웃 경로를 지정해 주세요.
+- **DiffuEraser** — 단계 설정에서 모델 가중치 디렉터리를 지정하거나 `<data_dir>/models/watermark-diffueraser/`에 가중치를 넣어 주세요. 해당 디렉터리에는 Diffusers 모델 파일과 `model_index.json`이 필요합니다.
 
 ### 하드웨어 등급과 추천 설정
 
-[하드웨어 등급](crates/core/src/domain.rs)은 총 VRAM(MiB) 기준으로 8,000 미만, 8,000~11,999, 12,000~15,999, 16,000~23,999, 24,000 이상의 다섯 구간이다. 실행할 때는 가용 VRAM도 검사한다.
+[하드웨어 등급](crates/core/src/domain.rs)은 총 VRAM(MiB)에 따라 8,000 미만, 8,000–11,999, 12,000–15,999, 16,000–23,999, 24,000 이상의 다섯 구간으로 나뉩니다. 실행할 때는 사용 가능한 VRAM도 확인합니다.
 
-[프리셋 표](apps/desktop/src/lib/hardwarePresets.ts)는 총 VRAM과 시스템 RAM을 함께 사용한다. 감지에 성공하면 위에서부터 처음 일치하는 행을 적용한다.
+[프리셋 표](apps/desktop/src/lib/hardwarePresets.ts)는 총 VRAM과 시스템 RAM을 함께 고려합니다. 하드웨어 감지에 성공하면 위에서부터 처음으로 조건이 맞는 행을 적용합니다.
 
 | 조건 | 빠름 | 균형 | 최고 품질 |
 |---|---|---|---|
@@ -250,13 +250,13 @@ Hinomo Studio/
 | 나머지 | FlashVSR+ | SeedVR2 3B | SeedVR2 3B + DiffuEraser + LTX |
 | 감지 실패 | TSPAN 256 | TSPAN 512 | FlashVSR+ |
 
-각 프리셋의 기본 조합은 kukkiri kiyo-v4와 LaMa다. 표에서 LTX는 kiyo-v4를, DiffuEraser는 LaMa를 대체한다. 모자이크 감도는 빠름·균형·최고 품질 순으로 낮음·중간·높음이다.
+모든 프리셋의 기본 조합은 kukkiri kiyo-v4와 LaMa입니다. 표에서 LTX는 kiyo-v4를, DiffuEraser는 LaMa를 대체합니다. 모자이크 감도는 빠름·균형·최고 품질 순서로 낮음·중간·높음에 해당합니다.
 
-TSPAN의 숫자는 타일 크기다. FlashVSR+의 기본 타일 크기는 Below8Gb·Gb8에서 256, Gb12에서 384, Gb16 이상에서 512다. SeedVR2 추천 프리셋은 512를 사용한다. SeedVR2 추천 배치는 표의 배치 1 예외를 제외하고 5다. 블록 교체는 3B에서 16개, 7B에서 8개다. 추천값은 엔진 기본값과 다를 수 있다.
+TSPAN 옆의 숫자는 타일 크기를 뜻합니다. FlashVSR+의 기본 타일 크기는 Below8Gb·Gb8에서 256, Gb12에서 384, Gb16 이상에서 512입니다. SeedVR2 추천 프리셋은 타일 크기 512를 사용합니다. SeedVR2의 추천 배치 크기는 표에 표시된 배치 1을 제외하면 5입니다. 교체하는 블록 수는 3B에서 16개, 7B에서 8개입니다. 추천값은 엔진 기본값과 다를 수 있습니다.
 
 ## 빌드·검증·패키징
 
-Windows에서 Git, Rust/Cargo MSVC 도구 체인, Node.js와 npm을 준비한다. 테스트는 Python 3.12 환경에 av, cv2, numpy를 설치하고 해당 환경을 활성화한 뒤 실행한다. `apps/desktop/astryx-themes.ts`는 LF 줄바꿈을 유지한다.
+Windows에서 Git, Rust/Cargo MSVC 도구 체인, Node.js와 npm을 준비해 주세요. 테스트를 실행하기 전에 Python 3.12 환경에 av, cv2, numpy를 설치하고 해당 환경을 활성화해 주세요. `apps/desktop/astryx-themes.ts`는 LF 줄바꿈을 유지해 주세요.
 
 ```powershell
 Push-Location apps/desktop
@@ -273,24 +273,24 @@ cargo test --workspace --locked
 cargo build -p hinomo-desktop --release --locked --features custom-protocol
 ```
 
-배포용 ZIP은 저장소 루트에서 [패키징 스크립트](scripts/package-portable-zip.ps1)로 만든다. 버전은 `Cargo.toml`에서 읽으며 기본 출력은 `dist/release/`다. `-Version`과 `-OutputDir`로 변경할 수 있다. 기존 `apps/desktop/dist/`를 사용하려면 `-SkipFrontendBuild`를 지정한다. 이 경우에도 Astryx doctor 검사는 실행한다.
+배포용 ZIP을 만들려면 저장소 루트에서 [패키징 스크립트](scripts/package-portable-zip.ps1)를 실행해 주세요. 스크립트는 `Cargo.toml`에서 버전을 읽고 기본적으로 `dist/release/`에 결과를 저장합니다. `-Version`과 `-OutputDir`로 버전과 출력 위치를 바꿀 수 있습니다. 기존 `apps/desktop/dist/`를 사용하려면 `-SkipFrontendBuild`를 지정해 주세요. 이 경우에도 Astryx doctor 검사는 실행됩니다.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 ```
 
-스크립트는 빌드 경로를 치환하고 실행 파일과 압축 해제본에서 로컬 계정명과 절대 경로를 검사한다. 허용된 33개 파일과 SHA-256도 확인한다.
+스크립트는 빌드 경로를 치환하고 실행 파일과 압축 해제본에서 로컬 계정명과 절대 경로를 검사합니다. 허용 목록에 있는 33개 파일과 SHA-256도 확인합니다.
 
 ## 검증 범위 및 플랫폼 지원
 
-Windows 11과 NVIDIA RTX 5070 Ti(16 GB) 환경에서 콘솔 창 없는 단독 기동, 언어 전환, 도움말과 툴팁, GPU 감지와 프리셋, 엔진 표시와 라이선스 동의 안내, 영상 로드와 분할 비교, 짧은 영상 출력과 오디오 재생을 직접 확인했다.
+Windows 11과 NVIDIA RTX 5070 Ti(16 GB) 환경에서 콘솔 창 없이 앱을 단독으로 실행해 보았습니다. 언어 전환, 도움말과 툴팁, GPU 감지와 프리셋, 엔진 표시와 라이선스 동의 안내를 직접 확인했습니다. 영상을 불러와 분할 비교를 진행하고, 짧은 영상을 출력해 오디오 재생까지 확인했습니다.
 
-실행 중 GUI 취소, 프라이빗 모드 전체 흐름, 전원 제어 카운트다운과 취소는 자동화 검사만 수행했다. 제외된 `m2_e2e_real_lama` 검사와 Linux CUDA 실행은 미실측이다. Linux는 구조적 호환을 유지한다.
+실행 중 GUI에서 작업 취소, 프라이빗 모드의 전체 흐름, 전원 제어 카운트다운과 취소는 자동화 검사만 진행했습니다. 검사에서 제외한 `m2_e2e_real_lama`와 Linux CUDA 실행은 실제 환경에서 아직 확인하지 못했습니다. Linux와의 구조적 호환성은 유지하고 있습니다.
 
 [릴리스 노트](docs/RELEASE-NOTES-v1.0.0.md) · [검증 체크리스트](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA 가이드](docs/LINUX-CUDA-COMPAT.md)
 
 ## 라이선스 및 제3자 고지
 
-Hinomo 코어와 자체 어댑터는 Apache-2.0을 사용한다. 선택형 엔진은 별도 Python 환경에서 실행하며 코드와 모델의 이용 조건을 각각 따른다. NVIDIA RTX Video SDK는 사용자가 직접 준비한다. MPL-2.0 의존성, 글꼴과 Windows 네이티브 구성요소는 제3자 고지에 설명한다.
+Hinomo 코어와 자체 어댑터는 Apache-2.0을 따릅니다. 선택형 엔진은 별도의 Python 환경에서 실행되며, 코드와 모델에는 각각의 이용 조건이 적용됩니다. NVIDIA RTX Video SDK는 직접 준비해 주세요. MPL-2.0 의존성, 글꼴과 Windows 네이티브 구성요소에 관한 자세한 내용은 제3자 고지에서 확인할 수 있습니다.
 
 [LICENSE](LICENSE) · [NOTICE](NOTICE) · [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)
