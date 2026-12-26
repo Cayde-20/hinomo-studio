@@ -8,10 +8,11 @@ import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every n
 
 import collections  # noqa: E402
 import importlib.util  # noqa: E402
+import json  # noqa: E402
 import math  # noqa: E402
 import re  # noqa: E402
 import subprocess  # noqa: E402
-import tempfile  # noqa: E402
+import shutil  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 from fractions import Fraction  # noqa: E402
@@ -70,6 +71,15 @@ def parse_request(spec):
     if output.exists():
         _invalid("output path already exists")
 
+    resume_job_dir = params.get("resume_job_dir")
+    if "resume_job_dir" in params:
+        if not isinstance(resume_job_dir, str) or not resume_job_dir.strip():
+            _invalid("params.resume_job_dir must be a non-empty string")
+        resume_job_dir = Path(resume_job_dir)
+        if (not resume_job_dir.is_absolute() or not resume_job_dir.name.endswith(".kukkiri-job")
+                or not (resume_job_dir / "job.json").is_file()):
+            _invalid("invalid kukkiri checkpoint directory")
+
     model = params.get("model", DEFAULT_MODEL)
     if type(model) is not str or model not in MODELS:
         _invalid("params.model must be 'kiyo-ltx-v1.2'")
@@ -104,6 +114,7 @@ def parse_request(spec):
 
     return {
         "source": source,
+        "private": spec.get("private_mode", False),
         "output": output,
         "model": model,
         "sensitivity": sensitivity,
@@ -113,6 +124,7 @@ def parse_request(spec):
         "device": device,
         "dry_run": dry_run,
         "skip_check": skip_check,
+        "resume_job_dir": resume_job_dir,
         "clip_range": spec.get("clip_range"),
     }
 
@@ -144,6 +156,7 @@ def detect_total_vram_mb():
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             text=True,
@@ -404,6 +417,7 @@ def _kill_process_tree(proc):
     if sys.platform == "win32":
         subprocess.run(
             ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -461,16 +475,36 @@ def run_kukkiri_ltx_cli(session, request, modules):
     output.parent.mkdir(parents=True, exist_ok=True)
     session.progress(0, 100, f"preparing kiyo-ltx-v1.2 (mode={request['staged_mode']})")
 
-    with tempfile.TemporaryDirectory(prefix=".kukkiri-ltx-", dir=str(output.parent)) as tmp_name:
-        tmp_dir = Path(tmp_name)
+    job_dir = request.get("resume_job_dir")
+    if job_dir is None:
+        tmp_dir = output.parent / ".kukkiri-ltx-job"
+        tmp_dir.mkdir()
+        tmp_out = tmp_dir / "restored.mp4"
+    else:
+        tmp_dir = job_dir.parent
+        if job_dir.name != "restored.mp4.kukkiri-job":
+            _invalid("invalid checkpoint output name")
+        tmp_out = tmp_dir / "restored.mp4"
+
+    completed = False
+    try:
         cli_input = request["source"]
-        if request["clip_range"] is not None or needs_nvdec_transcode(request["source"], av):
+        if job_dir is not None:
+            identity = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))["identity"]
+            cli_input = Path(identity["source"])
+            if not cli_input.is_absolute() or not cli_input.is_file():
+                _invalid("missing checkpoint input")
+            if tmp_out.exists():
+                if (not request["private"] or not tmp_out.is_file() or tmp_out.is_symlink()
+                        or tmp_out.samefile(cli_input) or tmp_out.samefile(request["source"])):
+                    _invalid("unsafe checkpoint output")
+                tmp_out.unlink()
+        if job_dir is None and (request["clip_range"] is not None or needs_nvdec_transcode(cli_input, av)):
             prepared = tmp_dir / "nvdec_input.mp4"
             if not _prepare_nvdec_input(session, request["source"], prepared, request["clip_range"], av):
                 return False
             cli_input = prepared
 
-        tmp_out = tmp_dir / "restored.mp4"
         command = [
             sys.executable,
             "-u",
@@ -483,7 +517,7 @@ def run_kukkiri_ltx_cli(session, request, modules):
             "--model",
             request["model"],
             "--sensitivity",
-            request["sensitivity"],
+            "normal" if request["sensitivity"] == "medium" else request["sensitivity"],
         ]
         if request["skip_check"]:
             command.append("--skip-check")
@@ -495,6 +529,7 @@ def run_kukkiri_ltx_cli(session, request, modules):
         tail = collections.deque(maxlen=64)
         proc = subprocess.Popen(
             command,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -508,8 +543,6 @@ def run_kukkiri_ltx_cli(session, request, modules):
             previous = (0, "restoring")
             for line in proc.stdout:
                 tail.append(line.strip())
-                sys.stderr.write(line)
-                sys.stderr.flush()
                 current = _cli_progress(line, frames, previous)
                 if current != previous and not session.cancelled.is_set():
                     session.progress(current[0], 100, f"kukkiri {current[1]}")
@@ -555,7 +588,13 @@ def run_kukkiri_ltx_cli(session, request, modules):
                 )
             raise EngineFailure("ENGINE_CRASH", "kukkiri CLI produced no output video")
 
-        return _transcode_result(session, tmp_out, output, av)
+        completed = _transcode_result(session, tmp_out, output, av)
+        return completed
+    finally:
+        if job_dir is None:
+            checkpoint = tmp_dir / "restored.mp4.kukkiri-job"
+            if (completed and not request["private"]) or (not checkpoint.exists() and not tmp_out.exists()):
+                shutil.rmtree(tmp_dir, ignore_errors=not completed)
 
 
 def run(session, request):

@@ -7,9 +7,9 @@ pub use hinomo_runtime as runtime_core;
 use crate::runtime::{
     AppRuntime, EngineCatalogItem, EngineInstallProgressEvent, FrameResponse, HardwareTierResponse,
     JobSummary, PowerActionStatusResponse, PreviewSampleInput, PreviewSampleResponse,
-    ProbeMediaResponse, SaveTermDictionaryInput, SaveTranslationProfileInput,
-    SchedulePowerActionInput, SubmitJobInput, SystemResourcesResponse, TermDictionaryView,
-    TranslationProfileView,
+    ProbeMediaResponse, RecoverablePrivateSession, SaveTermDictionaryInput,
+    SaveTranslationProfileInput, SchedulePowerActionInput, SubmitJobInput, SystemResourcesResponse,
+    TermDictionaryView, TranslationProfileView,
 };
 use hinomo_runtime::installer::EngineInstallStatus;
 use std::{path::PathBuf, sync::Arc};
@@ -137,6 +137,50 @@ async fn submit_job(
 }
 
 #[tauri::command]
+async fn list_recoverable_private_sessions(
+    state: State<'_, Arc<AppRuntime>>,
+) -> Result<Vec<RecoverablePrivateSession>, String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.list_recoverable_private_sessions())
+        .await
+        .map_err(|_| "Private session scan failed".to_string())?
+}
+
+#[tauri::command]
+async fn resume_private_recovery_session(
+    app: AppHandle,
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+    output_directory: Option<String>,
+    same_as_source: Option<bool>,
+) -> Result<JobSummary, String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        runtime.resume_private_recovery_session(
+            &session_id,
+            output_directory,
+            same_as_source,
+            move |event| {
+                let _ = app.emit("job-progress", event);
+            },
+        )
+    })
+    .await
+    .map_err(|_| "Private session resume failed".to_string())?
+}
+
+#[tauri::command]
+async fn discard_private_recovery_session(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+) -> Result<bool, String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.discard_private_recovery_session(&session_id))
+        .await
+        .map_err(|_| "Private session cleanup failed".to_string())?
+}
+
+#[tauri::command]
 async fn resume_job(
     app: AppHandle,
     state: State<'_, Arc<AppRuntime>>,
@@ -251,6 +295,9 @@ pub fn run() {
             run_preview_sample,
             submit_job,
             resume_job,
+            list_recoverable_private_sessions,
+            resume_private_recovery_session,
+            discard_private_recovery_session,
             cancel_job,
             list_jobs,
             list_translation_profiles,
@@ -308,6 +355,11 @@ mod tests {
         let _ = detect_hardware_tier(make_state()).await;
         let _ = run_preview_sample(make_state(), preview).await;
         let _ = submit_job(app.clone(), make_state(), submit).await;
+        let _ = list_recoverable_private_sessions(make_state()).await;
+        let _ =
+            resume_private_recovery_session(app.clone(), make_state(), String::new(), None, None)
+                .await;
+        let _ = discard_private_recovery_session(make_state(), String::new()).await;
         let _ = resume_job(app, make_state(), String::new()).await;
         let _ = cancel_job(make_state(), String::new()).await;
         let _ = list_jobs(make_state()).await;

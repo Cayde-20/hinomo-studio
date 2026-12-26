@@ -21,7 +21,7 @@ git log --all --format=%H -G '([a-zA-Z]:[/\\]Users[/\\]|/home/|[[:alnum:]._%+-]+
 ```
 
 - [ ] 실제 비밀이 발견되면 공개를 중단하고 해당 자격 증명을 폐기·교체한 뒤 공개 대상 전체를 다시 검사한다. 코드의 변수명 등 정상적인 일치는 검토 결과를 기록한다.
-- [ ] [Private Mode](adr/0008-privacy-keyring-and-ephemeral-previews.md)에서 완료·취소·비정상 종료 후 재시작을 시험한다. 영속 DB, 이력, 로그와 썸네일에 원본 경로와 파일명이 남지 않는지, 임시 파일이 정리되는지 확인한다. 원격 전송은 작업별 승인 전 차단하고 로컬 실패 시 자동 전환하지 않는다.
+- [ ] [Private Mode](adr/0008-privacy-keyring-and-ephemeral-previews.md)에서 완료·취소·비정상 종료 후 재시작을 시험한다. 영속 DB, 이력, 로그와 썸네일에 원본 경로와 파일명이 남지 않는지, 정상 완료·취소 시 임시 파일이 정리되는지 확인한다. 원격 전송은 작업별 승인 전 차단하고 로컬 실패 시 자동 전환하지 않는다.
 
 ## 빌드와 자동화 검사
 
@@ -37,10 +37,12 @@ cd ../..
 python -m unittest discover -s engines/sdk -p "test_watermark_detect.py" -v
 cargo fmt --all -- --check
 cargo build --workspace --release --locked
+cargo build -p hinomo-desktop --release --locked --features custom-protocol
 cargo test --workspace --locked -- --nocapture
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
+- [ ] 프론트엔드 빌드 후 위 `custom-protocol` 명령으로 만든 `target/release/hinomo-desktop.exe`를 개발 서버 없이 실행해 화면이 열리는지 확인한다.
 - [ ] [Tauri 설정](../apps/desktop/src-tauri/tauri.conf.json)의 `bundle.active`는 `false`다. 설치 패키지를 공개할 경우 실제 패키지 생성과 설치·제거를 별도로 검증한다.
 - [ ] `SKIP`과 `ignored`를 확인한다. FFmpeg·FFprobe를 PATH에 두고 `HINOMO_PYTHON`에 av, cv2, numpy가 설치된 Python 실행 파일을 지정해 [M2 통합 검사](../crates/runtime/tests/m2_pipeline_integration.rs)를 다시 실행한다. 실제 RTX GPU와 다운로드가 가능한 시험 환경에서 [LaMa 종단간 검사](../apps/desktop/src-tauri/tests/m2_e2e_real_lama.rs)를 별도로 실행한다.
 
@@ -60,7 +62,7 @@ cargo test -p hinomo-desktop --test m2_e2e_real_lama -- --ignored --nocapture
 
 - [ ] Windows 11에서 지원 등급별로 여러 작업을 야간에 연속 실행한다. 시작·종료 시간, 작업별 결과, VRAM 회복과 자식 프로세스 종료를 기록한다. 원본 해시, 출력 재생, 오디오와 자막을 확인한다.
 - [ ] [스케줄러](../crates/runtime/src/scheduler.rs)에서 취소, 엔진 충돌, 메모리 부족, 원격 번역 지연을 시험한다. [OOM 완화 정책](adr/0007-lossless-checkpoints-and-vram-tier-oom-backoff.md)에 따라 완화 가능한 경우 한 번만 재시도하고, 실패해도 다음 작업이 진행되는지 확인한다.
-- [ ] 일반 모드는 중단 후 검증된 Checkpoint에서 재개하고 최종 성공 시 임시 파일을 정리한다. Private Mode는 같은 세션에서만 재시도하고 앱 재시작 후 복원되지 않는지 확인한다.
+- [ ] 일반 모드는 중단 후 검증된 Checkpoint에서 재개하고 최종 성공 시 임시 파일을 정리한다. Private Mode는 재시작 시 무효 세션을 삭제하고 유효한 파트 또는 최종 영상이 있는 세션만 익명으로 표시한다. FFprobe 실행 불가 또는 복합 작업 미완료 시 세션이 보존되고 복구가 차단되는지 확인한다. 병합 후 재시도 시 추론을 건너뛰고 원본 오디오가 보존되는지 확인한다. 사용자가 재개를 선택하면 kukkiri LTX가 완료된 파트를 건너뛰는지 확인한다. 재개 성공 또는 폐기 후 해당 세션이 삭제되고 원본은 유지되어야 한다.
 - [ ] 전원 제어는 기본 비활성이다. 예약과 실행 직전에 전체 대기·실행 작업 및 미리보기·설치·제거 등 보호 작업이 없는지 확인한다. 유예 중 새 작업이 시작되면 예약이 취소되어야 한다. OS 권한 거부는 실패로 보고한다.
 - [ ] 제출·재개한 현재 큐의 `tracked_job_ids`만 성공 판정에 사용한다. `only_if_all_succeeded=true`(기본값)이면 모두 `completed`여야 한다. 실패·취소·중단이 있으면 실행하지 않는다. 옵션을 끄면 실패·취소·중단 후에도 전체 활성 작업이 끝나면 예약할 수 있다. 이전 큐의 실패 이력은 새 큐를 차단하지 않는다.
 - [ ] [IPC 완료 정책](IPC.md)에 따라 영상·자막·로컬 폴백과 출력 검증이 끝난 뒤 완료를 판정한다. 일반 작업의 완료 또는 취소 상태는 `cleanup_pending`과 함께 저장한다. 폴더 삭제 실패만으로 완료 상태나 완료 후 동작을 취소하지 않는다. 다음 시작에서 소유 경로 확인 후 삭제를 재시도한다.

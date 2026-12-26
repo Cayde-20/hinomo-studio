@@ -4,7 +4,7 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 use thiserror::Error;
 
@@ -53,6 +53,17 @@ pub struct MediaInfo {
     pub audio_codecs: Vec<String>,
     #[serde(default)]
     pub subtitle_codecs: Vec<String>,
+}
+
+impl MediaInfo {
+    pub fn require_audio(&self, required: bool) -> Result<(), MediaError> {
+        if required && self.audio_codecs.is_empty() {
+            return Err(MediaError::InvalidArtifact(
+                "expected original audio stream",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -154,7 +165,9 @@ pub struct MediaCommand {
 
 impl MediaCommand {
     pub fn output(&self) -> Result<Output, MediaError> {
-        let output = Command::new(&self.program).args(&self.args).output()?;
+        let output = hinomo_core::background_command(&self.program)
+            .args(&self.args)
+            .output()?;
         if !output.status.success() {
             return Err(MediaError::ToolFailed(output.status.code()));
         }

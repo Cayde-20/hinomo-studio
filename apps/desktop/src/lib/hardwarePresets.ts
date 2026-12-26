@@ -1,4 +1,4 @@
-import type { HardwareTierInfo, SystemResourcesInfo, UpscaleEngineId, WatermarkEngineId } from "./types.ts";
+import type { HardwareTierInfo, MosaicEngineId, MosaicSensitivity, SystemResourcesInfo, UpscaleEngineId, WatermarkEngineId } from "./types.ts";
 
 export function painterPreset(info: Pick<HardwareTierInfo, "tier" | "recommended_params"> | null) {
   const preset = info?.recommended_params["watermark-propainterx"];
@@ -14,6 +14,8 @@ export function painterPreset(info: Pick<HardwareTierInfo, "tier" | "recommended
 export type PresetGoal = "fast" | "balanced" | "max_quality";
 
 interface Preset {
+  mosaic: MosaicEngineId;
+  mosaicSensitivity: MosaicSensitivity;
   watermark: WatermarkEngineId;
   upscale: UpscaleEngineId;
   tile: number;
@@ -21,24 +23,28 @@ interface Preset {
   blocks: number;
 }
 
-const compact: Preset = {
+type EnginePreset = Omit<Preset, "mosaicSensitivity">;
+
+const compact: EnginePreset = {
+  mosaic: "mosaic-kukkiri-kiyo-v4",
   watermark: "watermark-lama",
   upscale: "upscale-tspan",
   tile: 256,
   batch: 1,
   blocks: 0,
 };
-const fast: Preset = { ...compact, tile: 512 };
-const balanced: Preset = { ...fast, upscale: "upscale-flashvsr-plus" };
-const quality: Preset = { ...balanced, upscale: "upscale-seedvr2-3b", batch: 5, blocks: 16 };
-const maximum: Preset = {
+const fast: EnginePreset = { ...compact, tile: 512 };
+const balanced: EnginePreset = { ...fast, upscale: "upscale-flashvsr-plus" };
+const quality: EnginePreset = { ...balanced, upscale: "upscale-seedvr2-3b", batch: 5, blocks: 16 };
+const maximum: EnginePreset = {
   ...quality,
+  mosaic: "mosaic-kukkiri-kiyo-ltx-v12",
   watermark: "watermark-diffueraser",
-  upscale: "upscale-seedvr2-7b",
-  blocks: 8,
 };
 
-const matrix: Record<PresetGoal, Preset>[] = [
+const fallback = { fast: compact, balanced: fast, max_quality: balanced };
+
+const matrix: Record<PresetGoal, EnginePreset>[] = [
   { fast: compact, balanced: compact, max_quality: compact },
   { fast, balanced, max_quality: { ...quality, batch: 1 } },
   {
@@ -47,18 +53,21 @@ const matrix: Record<PresetGoal, Preset>[] = [
     max_quality: { ...quality, watermark: "watermark-diffueraser" },
   },
   { fast: balanced, balanced: quality, max_quality: maximum },
+  { fast: balanced, balanced: quality, max_quality: { ...maximum, upscale: "upscale-seedvr2-7b", blocks: 8 } },
 ];
 
 export function recommendPreset(resources: SystemResourcesInfo, goal: PresetGoal): Preset {
-  const vram = Math.min(resources.total_vram_mb, resources.available_vram_mb);
+  const vram = resources.total_vram_mb;
   const ram = resources.total_ram_gb;
   const row =
-    !resources.detected || vram < 8192 || ram < 16
+    vram < 8192 || ram < 16
       ? 0
       : vram < 12288 || ram < 24
         ? 1
-        : vram < 16384 || ram < 32
+        : vram < 15360
           ? 2
-          : 3;
-  return matrix[row][goal];
+          : vram >= 20480 && ram >= 30 ? 4 : 3;
+  const preset = resources.detected ? matrix[row][goal] : fallback[goal];
+  const mosaicSensitivity = goal === "fast" ? "low" : goal === "balanced" ? "medium" : "high";
+  return { ...preset, mosaicSensitivity };
 }

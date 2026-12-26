@@ -1,5 +1,5 @@
 declare module "node:test" {
-  export function test(name: string, callback: () => void): void;
+  export function test(name: string, callback: () => void | Promise<void>): void;
 }
 
 declare module "node:assert/strict" {
@@ -10,4 +10,8 @@ declare module "node:assert/strict" {
     throws(callback: () => unknown): void;
   };
   export default assert;
+}
+
+declare module "node:fs" {
+  export function readFileSync(path: URL, encoding: "utf8"): string;
 }

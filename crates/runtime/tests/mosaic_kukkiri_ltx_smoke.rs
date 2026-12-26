@@ -450,6 +450,7 @@ captured = []
 class FakeProc:
     returncode = 0
     def __init__(self, cmd, **_kw):
+        assert _kw["creationflags"] == getattr(mod.subprocess, "CREATE_NO_WINDOW", 0)
         captured.append(list(cmd))
         self.stdout = io.StringIO("skipped: already uncensored or restored. Use --skip-check to restore anyway.\n")
     def poll(self):
@@ -485,6 +486,30 @@ try:
     except mod.EngineFailure as exc:
         assert exc.code == "INVALID_INPUT", exc.code
     assert "--skip-check" not in captured[1], captured[1]
+    from pathlib import Path
+    assert Path(captured[1][captured[1].index("-o")+1]) == Path(out_path).parent / ".kukkiri-ltx-job/restored.mp4"
+    for bad in [None, False, "", "relative", src_path]:
+        try:
+            mod.parse_request({**base, "params": {"resume_job_dir": bad}})
+            raise AssertionError("invalid resume directory accepted")
+        except mod.EngineFailure as exc:
+            assert exc.code == "INVALID_INPUT"
+    job = Path(out_path).parent / ".kukkiri-ltx-legacy/restored.mp4.kukkiri-job"
+    job.mkdir(parents=True)
+    import json
+    (job / "job.json").write_text(json.dumps({"identity": {"source": src_path}}))
+    (job.parent / "restored.mp4").write_bytes(b"partial")
+    (job / "part000.json").write_text("{}")
+    req = mod.parse_request({**base, "private_mode": True, "params": {"resume_job_dir": str(job)}})
+    mod.needs_nvdec_transcode = lambda *_: (_ for _ in ()).throw(AssertionError("source changed"))
+    try:
+        mod.run_kukkiri_ltx_cli(DummySession(), req, (av, None, None))
+        raise AssertionError("expected simulated skip")
+    except mod.EngineFailure as exc:
+        assert exc.code == "INVALID_INPUT"
+    assert Path(captured[2][captured[2].index("-o")+1]) == job.parent / "restored.mp4"
+    assert not (job.parent / "restored.mp4").exists()
+    assert (job / "part000.json").read_text() == "{}"
 finally:
     mod.importlib.util.find_spec = orig_find
     mod.subprocess.Popen = orig_popen

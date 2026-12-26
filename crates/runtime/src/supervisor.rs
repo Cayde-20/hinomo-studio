@@ -19,7 +19,7 @@ use std::{
 use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::{ChildStdin, Command},
+    process::ChildStdin,
     sync::{broadcast, watch},
     time::{self, Instant},
 };
@@ -83,7 +83,7 @@ impl Default for NvidiaSmi {
 
 impl NvidiaSmi {
     async fn query_metric_mb(&self, field: &str) -> Result<u64, RecoveryError> {
-        let output = Command::new(&self.executable)
+        let output = crate::background_command(&self.executable)
             .arg(format!("--id={}", self.gpu_index))
             .args([
                 format!("--query-gpu={field}"),
@@ -217,7 +217,7 @@ impl ValidatedArtifact {
             let probe = MediaTools::default().probe_command(&self.path);
             let output = time::timeout(
                 timeout,
-                Command::new(probe.program)
+                crate::background_command(probe.program)
                     .args(probe.args)
                     .kill_on_drop(true)
                     .output(),
@@ -353,7 +353,7 @@ impl Supervisor {
             attempt_id: attempt_id.clone(),
             sequence: NonZeroU64::MIN,
         };
-        let mut command = Command::new(&request.command.program);
+        let mut command = crate::background_command(&request.command.program);
         command
             .args(&request.command.args)
             .current_dir(&work)
@@ -782,7 +782,7 @@ impl ProcessTree {
     async fn force(&self, pid: u32, timeout: Duration) {
         let _ = time::timeout(
             timeout,
-            Command::new("taskkill")
+            crate::background_command("taskkill")
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
                 .kill_on_drop(true)
                 .output(),

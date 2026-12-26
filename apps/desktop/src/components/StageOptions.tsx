@@ -50,7 +50,7 @@ export function PainterOptions({ value, onChange }: SettingsProps<typeof painter
         />
       ))}
       <Switch
-        label={t("fp16")}
+        label={t("fp16")} labelTooltip={t("precisionHint")}
         value={value.fp16}
         onChange={(fp16) => onChange({ ...value, fp16 })}
       />
@@ -83,7 +83,7 @@ export function FlashOptions({ value, onChange }: SettingsProps<typeof flashDefa
         onChange={(local_range) => onChange({ ...value, local_range })}
       />
       <Switch
-        label={t("color")}
+        label={t("color")} labelTooltip={t("colorHint")}
         value={value.color_fix}
         onChange={(color_fix) => onChange({ ...value, color_fix })}
       />
@@ -91,25 +91,25 @@ export function FlashOptions({ value, onChange }: SettingsProps<typeof flashDefa
   );
 }
 
-export function DetectionOptions({ value, onChange, missingTargets }: SettingsProps<typeof detectionDefaults> & { missingTargets: boolean }) {
+export function DetectionOptions({ value, onChange, missingTargets, showDeveloperOptions }: SettingsProps<typeof detectionDefaults> & { missingTargets: boolean; showDeveloperOptions: boolean }) {
   const t = useTranslation();
   return (
     <>
       <Switch
-        label={t("detect")}
+        label={t("detect")} labelTooltip={t("detectHint")}
         value={value.enabled}
         onChange={(enabled) => onChange({ ...value, enabled })}
       />
       {value.enabled && (
         <>
           <Selector
-            label={t("backend")}
+            label={t("backend")} labelTooltip={t("detectHint")}
             value={value.backend}
             options={[
               { value: "auto", label: t("auto") },
               { value: "florence2", label: "Florence-2" },
               { value: "ocr", label: "OCR" },
-              { value: "dry_run", label: t("dry") },
+              ...(showDeveloperOptions ? [{ value: "dry_run", label: t("dry") }] : []),
             ]}
             onChange={(backend) => onChange({ ...value, backend: backend as typeof value.backend })}
           />
@@ -119,7 +119,7 @@ export function DetectionOptions({ value, onChange, missingTargets }: SettingsPr
             onChange={(target_texts) => onChange({ ...value, target_texts })}
           />
           <TextInput
-            label={t("preserve")}
+            label={t("preserve")} labelTooltip={t("keepHint")}
             value={value.preserve_texts}
             onChange={(preserve_texts) => onChange({ ...value, preserve_texts })}
           />

@@ -1,3 +1,4 @@
+import { PrivateRecoveryBanner } from "../components/PrivateRecoveryBanner";
 import { stageNames, useTranslation } from "../lib/language";
 import { clampTimecode, clipTime, parseTimecode, formatTimecode } from "../lib/timecode";
 import { painterPreset, recommendPreset, type PresetGoal } from "../lib/hardwarePresets";
@@ -299,6 +300,7 @@ export default function WorkbenchPage({
   const toastRef = useRef(showToast);
   toastRef.current = showToast;
   const t = useTranslation();
+  const [activePresetGoal, setActivePresetGoal] = useState<PresetGoal | null>(null);
   const [preferences, setPreferences] = useState(readPreferences);
   const [privateOutputDirectory, setPrivateOutputDirectory] = useState("");
   const pickerGeneration = useRef(0);
@@ -320,6 +322,7 @@ export default function WorkbenchPage({
   const [frameRequest, setFrameRequest] = useState(0);
   const [powerError, setPowerError] = useState(false);
   const persist = (changes: Partial<typeof preferences>) => {
+    setActivePresetGoal(null);
     try {
       setPreferences(updatePreferences(changes));
     } catch {
@@ -344,6 +347,7 @@ export default function WorkbenchPage({
     }
   };
   const changeMode = (keep: boolean) => {
+    markManualEdit();
     setKeepMode(keep);
     setSelectedRegionIndex(null);
     setCenterMode("mask");
@@ -458,7 +462,31 @@ export default function WorkbenchPage({
   const [activeInspectorTab, setActiveInspectorTab] = useState("export");
   const [activeDrawerTab, setActiveDrawerTab] = useState("queue");
 
+  const [showDeveloperOptions, setShowDeveloperOptions] = useState(false);
   const hasManualPresetEditsRef = useRef(false);
+
+  const markManualEdit = () => {
+    hasManualPresetEditsRef.current = true;
+    setActivePresetGoal(null);
+  };
+
+  const manualChange = <T,>(update: (value: T) => void) => (value: T) => {
+    markManualEdit();
+    update(value);
+  };
+
+  const toggleDeveloperOptions = (enabled: boolean) => {
+    setShowDeveloperOptions(enabled);
+    if (enabled) return;
+    if (dryRunInpaint || dryRunRestore || dryRunUpscale || dryRunStt || detection.backend === "dry_run") {
+      markManualEdit();
+    }
+    setDryRunInpaint(false);
+    setDryRunRestore(false);
+    setDryRunUpscale(false);
+    setDryRunStt(false);
+    setDetection(prev => prev.backend === "dry_run" ? { ...prev, backend: "auto" } : prev);
+  };
 
   const applySeedVr2Preset = useCallback(
     (
@@ -754,22 +782,24 @@ export default function WorkbenchPage({
 
   const handleApplyTierPresets = () => {
     if (!hardwareTierInfo) return;
+    setActivePresetGoal(null);
     applyTierPresetsFromInfo(hardwareTierInfo);
     hasManualPresetEditsRef.current = false;
-    onAppendActivity(
-      `Applied Hardware Tier (${hardwareTierInfo.tier_label}) recommended VRAM presets`
-    );
+    const summary = `${hardwareTierInfo.tier_label} · ${t("tierApplied")}`;
+    onAppendActivity(summary);
     showToast({
-      body: `Applied ${hardwareTierInfo.tier_label} tier presets across all 7 video Engines.`,
+      body: summary,
       uniqueID: "tier-presets-applied",
     });
   };
 
   const handleToggleStage = (stage: VideoStage, enabled: boolean) => {
+    markManualEdit();
     setEnabledStages((prev) => ({ ...prev, [stage]: enabled }));
   };
 
   const handleMoveStage = (index: number, delta: -1 | 1) => {
+    markManualEdit();
     const target = index + delta;
     if (target < 0 || target >= stageOrder.length) return;
     setStageOrder((prev) => {
@@ -781,6 +811,7 @@ export default function WorkbenchPage({
   };
 
   const handleRestoreDefaultOrder = () => {
+    markManualEdit();
     setStageOrder(DEFAULT_STAGE_ORDER);
     onAppendActivity(
       "Restored default Stage Order (Watermark Removal -> Mosaic Restoration -> Upscaling)"
@@ -969,6 +1000,7 @@ export default function WorkbenchPage({
 
   const applyPreset = (goal: PresetGoal) => {
     hasManualPresetEditsRef.current = true;
+    setActivePresetGoal(goal);
     const preset = recommendPreset(resources ?? {
       detected: false, tier: "below8_gb", total_vram_mb: 0, available_vram_mb: 0, total_ram_gb: 0,
     }, goal);
@@ -983,8 +1015,20 @@ export default function WorkbenchPage({
     setSeedBlocksToSwap(preset.blocks);
     setTspanScale(2);
     setFlash({ ...flashDefaults, mode: goal === "fast" ? "tiny" : "tiny-long" });
-    setMosaicEngineId("mosaic-kukkiri-kiyo-v4");
-    setMosaicSensitivity(goal === "fast" ? "low" : goal === "balanced" ? "medium" : "high");
+    setMosaicEngineId(preset.mosaic);
+    setMosaicSensitivity(preset.mosaicSensitivity);
+
+    const ids = [preset.watermark, preset.mosaic, preset.upscale];
+    const names = ids.map(id => ENGINE_LABELS[id]).join(" · ");
+    const upscaleSettings = preset.upscale === "upscale-flashvsr-plus"
+      ? (goal === "fast" ? "tiny" : "tiny-long")
+      : preset.upscale === "upscale-tspan"
+        ? `2× · ${t("tile")} ${preset.tile}`
+        : `${t("tile")} ${preset.tile} · ${t("batchSize")} ${preset.batch} · ${t("blocks")} ${preset.blocks}`;
+    const sensitivity = `${t("sensitivity")} ${t(preset.mosaicSensitivity)}`;
+    const summary = [t(goal), names, sensitivity, upscaleSettings].join(" · ");
+    onAppendActivity(summary);
+    showToast({ body: summary, uniqueID: "goal-preset-applied" });
   };
 
   const handleAddMaskRegion = (region: NormalizedMaskRegion) => {
@@ -1337,14 +1381,18 @@ export default function WorkbenchPage({
     setIsSubmittingJob(false);
   };
 
+  const registerResumedJob = (job: JobSummary) => {
+    onJobResumed(job);
+    setPendingQueue(prev => trackQueue(prev, [job.id]));
+    setActiveDrawerTab("queue");
+  };
+
   const handleResumeJob = async (jobId: string) => {
     if (resumingJobId !== null) return;
     setResumingJobId(jobId);
     try {
       const resumed = await resumeJob(jobId);
-      onJobResumed(resumed);
-      setPendingQueue(prev => trackQueue(prev, [resumed.id]));
-      setActiveDrawerTab("queue");
+      registerResumedJob(resumed);
       showToast({
         body: `Resumed Job ${resumed.id} skipping ${resumed.completed_stages.length} completed stage(s).`,
         uniqueID: `job-resume-${resumed.id}`,
@@ -1373,9 +1421,22 @@ export default function WorkbenchPage({
     }
   };
 
+  const lowVram = resources?.detected && activeStageOrder.some(stage => {
+    const minimum = enginesById.get(selectedEngineIdForStage(stage))?.min_vram_mb ?? 0;
+    return minimum > resources.available_vram_mb;
+  });
+
   return (
     <Layout
       height="fill"
+      header={
+        <PrivateRecoveryBanner
+          outputDirectory={sameAsSource ? "" : privateOutputDirectory}
+          sameAsSource={sameAsSource}
+          onJobResumed={registerResumedJob}
+          onRefreshJobs={onRefreshJobs}
+        />
+      }
       content={
         <LayoutContent role="main" padding={0}>
           <VisuallyHidden as="h1">Hinomo Studio Workbench</VisuallyHidden>
@@ -1507,18 +1568,18 @@ export default function WorkbenchPage({
                             </Heading>
                             <Badge label={String(regions.length)} />
                           </HStack>
-                          {isPainter && <Switch label={t("keep")} value={keepMode} onChange={changeMode} />}
+                          {isPainter && <Switch label={t("keep")} labelTooltip={t("keepHint")} value={keepMode} onChange={changeMode} />}
                           {!keepMode && <NumberInput
                             label={t("crop")}
                             value={cropPadding}
                             onChange={(val) => {
-                              hasManualPresetEditsRef.current = true;
+                              markManualEdit();
                               setCropPadding(val);
                             }}
                             min={0}
                             max={256}
                             step={8}
-                            units="px"
+                            units={t("pixels")}
                             size="sm"
                             isIntegerOnly
                           />}
@@ -2113,13 +2174,18 @@ export default function WorkbenchPage({
                                         ? (resources.available_vram_mb / 1024).toFixed(1) + " / " + resources.total_ram_gb + " GB"
                                         : t("unknown")}
                                     </Text>
+                                    {lowVram && <Banner status="warning" title={t("lowVram")} />}
                                     <HStack gap={1} wrap="wrap">
                                       {(["fast", "balanced", "max_quality"] as const).map(goal => (
-                                        <Button key={goal} label={t(goal)} size="sm" variant="secondary" onClick={() => applyPreset(goal)} />
+                                        <Button key={goal} label={t(goal)} size="sm"
+                                          tooltip={t(`${goal}Hint`)}
+                                          variant={activePresetGoal === goal ? "primary" : "secondary"}
+                                          onClick={() => applyPreset(goal)} />
                                       ))}
                                     </HStack>
                                     <Button
                                       label={t("apply")}
+                                      tooltip={t("applyHint")}
                                       size="sm"
                                       variant="secondary"
                                       icon={
@@ -2184,7 +2250,7 @@ export default function WorkbenchPage({
                                   <Divider />
 
                                   <Selector
-                                    label={t("codec")}
+                                    label={t("codec")} labelTooltip={t("codecHint")}
                                     value={codec}
                                     onChange={(val) => {
                                       if (
@@ -2192,6 +2258,7 @@ export default function WorkbenchPage({
                                         val === "av1" ||
                                         val === "h264"
                                       ) {
+                                        markManualEdit();
                                         setCodec(val);
                                       }
                                     }}
@@ -2205,7 +2272,7 @@ export default function WorkbenchPage({
                                   </MetadataList>
 
                                   <VStack gap={2}>
-                                    <Selector label={t("checkpoint")} value={checkpointMode}
+                                    <Selector label={t("checkpoint")} labelTooltip={t("checkpointHint")} value={checkpointMode}
                                       options={[
                                         { value: "lossless_ffv1", label: t("lossless") },
                                         { value: "near_lossless_nvenc", label: t("near") },
@@ -2214,7 +2281,7 @@ export default function WorkbenchPage({
                                         checkpointMode: value === "near_lossless_nvenc" ? value : "lossless_ffv1",
                                       })}
                                     />
-                                    <Selector label={t("power")} value={powerEventsReady ? powerAction : "none"}
+                                    <Selector label={t("power")} labelTooltip={t("powerHint")} value={powerEventsReady ? powerAction : "none"}
                                       isDisabled={!powerEventsReady}
                                       disabledMessage={t("unsupported")}
                                       options={ (["none", "sleep", "shutdown"] as const).map(value => ({ value, label: t(value) })) }
@@ -2255,10 +2322,10 @@ export default function WorkbenchPage({
 
                                   <VStack gap={2}>
                                     <Switch
-                                      label={t("private")}
+                                      label={t("private")} labelTooltip={[t("privateHint"), t("privacy"), t("guideRecovery")].join(" ")}
                                       description={t("privacy")}
                                       value={privateMode}
-                                      onChange={onPrivateModeChange}
+                                      onChange={manualChange(onPrivateModeChange)}
                                       labelPosition="start"
                                       labelSpacing="spread"
                                     />
@@ -2320,6 +2387,13 @@ export default function WorkbenchPage({
                                     />
                                   </HStack>
 
+                                  <Switch
+                                    label={t("developerOptions")}
+                                    labelTooltip={t("dryHint")}
+                                    value={showDeveloperOptions}
+                                    onChange={toggleDeveloperOptions}
+                                  />
+
                                   {hardwareTierInfo && (
                                     <HStack hAlign="between" vAlign="center">
                                       <Text type="supporting" color="secondary">
@@ -2330,6 +2404,7 @@ export default function WorkbenchPage({
                                       </Text>
                                       <Button
                                         label={t("apply")}
+                                        tooltip={t("applyHint")}
                                         size="sm"
                                         variant="secondary"
                                         onClick={handleApplyTierPresets}
@@ -2359,6 +2434,7 @@ export default function WorkbenchPage({
                                           <StackItem size="fill">
                                             <Switch
                                               label={`${index + 1}. ${title}`}
+                                              labelTooltip={t(`${stageNames[stage]}Hint`)}
                                               description={`${activeEngineName} (${activeEngineId})`}
                                               value={isEnabled}
                                               onChange={(checked) =>
@@ -2437,7 +2513,7 @@ export default function WorkbenchPage({
                                             {stage === "watermark_removal" && (
                                               <VStack gap={2}>
                                                 <Selector
-                                                  label={t("watermarkEngine")}
+                                                  label={t("watermarkEngine")} labelTooltip={t("watermarkHint")}
                                                   value={watermarkEngineId}
                                                   onChange={(val) => {
                                                     if (
@@ -2447,6 +2523,7 @@ export default function WorkbenchPage({
                                                       val ===
                                                         "watermark-diffueraser"
                                                     ) {
+                                                      markManualEdit();
                                                       setWatermarkEngineId(val);
                                                     }
                                                   }}
@@ -2458,25 +2535,27 @@ export default function WorkbenchPage({
                                                 <Text>{t("mask")} · {maskRegions.length}</Text>
                                                 {isPainter && (
                                                   <>
-                                                    <Switch label={t("keep")} value={keepMode} onChange={changeMode} />
-                                                    <DetectionOptions value={detection} onChange={setDetection} missingTargets={!autoDetect} />
-                                                    <PainterOptions value={painter} onChange={value => {
-                                                      hasManualPresetEditsRef.current = true;
-                                                      setPainterEdits(value);
-                                                    }} />
+                                                    <Switch label={t("keep")} labelTooltip={t("keepHint")} value={keepMode} onChange={changeMode} />
+                                                    <DetectionOptions
+                                                      showDeveloperOptions={showDeveloperOptions}
+                                                      value={detection}
+                                                      onChange={manualChange(setDetection)}
+                                                      missingTargets={!autoDetect}
+                                                    />
+                                                    <PainterOptions value={painter} onChange={manualChange(setPainterEdits)} />
                                                   </>
                                                 )}
                                                 <NumberInput
                                                   label={t("crop")}
                                                   value={cropPadding}
                                                   onChange={(val) => {
-                                                    hasManualPresetEditsRef.current = true;
+                                                    markManualEdit();
                                                     setCropPadding(val);
                                                   }}
                                                   min={0}
                                                   max={256}
                                                   step={8}
-                                                  units="px"
+                                                  units={t("pixels")}
                                                   size="sm"
                                                   isIntegerOnly
                                                 />
@@ -2487,7 +2566,7 @@ export default function WorkbenchPage({
                                                       label="Chunk frames"
                                                       value={diffuChunkFrames}
                                                       onChange={(val) => {
-                                                        hasManualPresetEditsRef.current = true;
+                                                        markManualEdit();
                                                         setDiffuChunkFrames(
                                                           val
                                                         );
@@ -2502,13 +2581,13 @@ export default function WorkbenchPage({
                                                       label="Max image size"
                                                       value={diffuMaxImgSize}
                                                       onChange={(val) => {
-                                                        hasManualPresetEditsRef.current = true;
+                                                        markManualEdit();
                                                         setDiffuMaxImgSize(val);
                                                       }}
                                                       min={256}
                                                       max={4096}
                                                       step={64}
-                                                      units="px"
+                                                      units={t("pixels")}
                                                       size="sm"
                                                       isIntegerOnly
                                                     />
@@ -2518,7 +2597,7 @@ export default function WorkbenchPage({
                                                         diffuInferenceSteps
                                                       }
                                                       onChange={(val) => {
-                                                        hasManualPresetEditsRef.current = true;
+                                                        markManualEdit();
                                                         setDiffuInferenceSteps(
                                                           val
                                                         );
@@ -2532,29 +2611,30 @@ export default function WorkbenchPage({
                                                     <TextInput
                                                       label="Model weights path (optional)"
                                                       value={diffuModelPath}
-                                                      onChange={
-                                                        setDiffuModelPath
-                                                      }
+                                                      onChange={manualChange(setDiffuModelPath)}
                                                       placeholder="Default app data cache"
                                                       size="sm"
                                                     />
                                                   </VStack>
                                                 )}
-                                                <Switch
-                                                  label={t("dryWatermark")}
-                                                  value={dryRunInpaint}
-                                                  onChange={setDryRunInpaint}
-                                                  labelPosition="start"
-                                                  labelSpacing="spread"
-                                                  size="sm"
-                                                />
+                                                {showDeveloperOptions && (
+                                                  <Switch
+                                                    label={t("dryWatermark")}
+                                                    labelTooltip={t("dryHint")}
+                                                    value={dryRunInpaint}
+                                                    onChange={manualChange(setDryRunInpaint)}
+                                                    labelPosition="start"
+                                                    labelSpacing="spread"
+                                                    size="sm"
+                                                  />
+                                                )}
                                               </VStack>
                                             )}
 
                                             {stage === "mosaic_restoration" && (
                                               <VStack gap={2}>
                                                 <Selector
-                                                  label={t("mosaicEngine")}
+                                                  label={t("mosaicEngine")} labelTooltip={t("mosaicHint")}
                                                   value={mosaicEngineId}
                                                   onChange={(val) => {
                                                     if (
@@ -2563,6 +2643,7 @@ export default function WorkbenchPage({
                                                       val ===
                                                         "mosaic-kukkiri-kiyo-ltx-v12"
                                                     ) {
+                                                      markManualEdit();
                                                       setMosaicEngineId(val);
                                                     }
                                                   }}
@@ -2570,7 +2651,7 @@ export default function WorkbenchPage({
                                                   size="sm"
                                                 />
                                                 <Selector
-                                                  label="Sensitivity"
+                                                  label={t("sensitivity")}
                                                   value={mosaicSensitivity}
                                                   onChange={(val) => {
                                                     if (
@@ -2578,7 +2659,7 @@ export default function WorkbenchPage({
                                                       val === "medium" ||
                                                       val === "high"
                                                     ) {
-                                                      hasManualPresetEditsRef.current = true;
+                                                      markManualEdit();
                                                       setMosaicSensitivity(val);
                                                     }
                                                   }}
@@ -2602,7 +2683,7 @@ export default function WorkbenchPage({
                                                           val === "single" ||
                                                           val === "staged"
                                                         ) {
-                                                          hasManualPresetEditsRef.current = true;
+                                                          markManualEdit();
                                                           setLtxStagedMode(val);
                                                         }
                                                       }}
@@ -2615,7 +2696,7 @@ export default function WorkbenchPage({
                                                       label="Staged passes"
                                                       value={ltxStagedPasses}
                                                       onChange={(val) => {
-                                                        hasManualPresetEditsRef.current = true;
+                                                        markManualEdit();
                                                         setLtxStagedPasses(val);
                                                       }}
                                                       min={1}
@@ -2630,26 +2711,29 @@ export default function WorkbenchPage({
                                                   label={t("skipCheck")}
                                                   description={t("skipNote")}
                                                   value={mosaicSkipCheck}
-                                                  onChange={setMosaicSkipCheck}
+                                                  onChange={manualChange(setMosaicSkipCheck)}
                                                   labelPosition="start"
                                                   labelSpacing="spread"
                                                   size="sm"
                                                 />
-                                                <Switch
-                                                  label={t("dryMosaic")}
-                                                  value={dryRunRestore}
-                                                  onChange={setDryRunRestore}
-                                                  labelPosition="start"
-                                                  labelSpacing="spread"
-                                                  size="sm"
-                                                />
+                                                {showDeveloperOptions && (
+                                                  <Switch
+                                                    label={t("dryMosaic")}
+                                                    labelTooltip={t("dryHint")}
+                                                    value={dryRunRestore}
+                                                    onChange={manualChange(setDryRunRestore)}
+                                                    labelPosition="start"
+                                                    labelSpacing="spread"
+                                                    size="sm"
+                                                  />
+                                                )}
                                               </VStack>
                                             )}
 
                                             {stage === "upscaling" && (
                                               <VStack gap={2}>
                                                 <Selector
-                                                  label={t("upscaleEngine")}
+                                                  label={t("upscaleEngine")} labelTooltip={t("upscaleHint")}
                                                   value={upscaleEngineId}
                                                   onChange={(val) => {
                                                     if (
@@ -2660,6 +2744,7 @@ export default function WorkbenchPage({
                                                       val ===
                                                         "upscale-seedvr2-7b"
                                                     ) {
+                                                      markManualEdit();
                                                       setUpscaleEngineId(val);
                                                       if (
                                                         hardwareTierInfo &&
@@ -2689,7 +2774,7 @@ export default function WorkbenchPage({
                                                       val === "2" ||
                                                       val === "4"
                                                     ) {
-                                                      hasManualPresetEditsRef.current = true;
+                                                      markManualEdit();
                                                       setTspanScale(
                                                         Number(
                                                           val
@@ -2701,28 +2786,30 @@ export default function WorkbenchPage({
                                                   size="sm"
                                                 />}
                                                 {upscaleEngineId === "upscale-flashvsr-plus" ? (
-                                                  <FlashOptions value={flash} onChange={setFlash} />
+                                                  <FlashOptions value={flash} onChange={manualChange(setFlash)} />
                                                 ) : upscaleEngineId === "upscale-tspan" ? (
                                                   <VStack gap={2}>
                                                     <NumberInput
                                                       label="Tile size"
+                                                      labelTooltip={t("tileHint")}
                                                       value={tspanTileSize}
                                                       onChange={(val) => {
-                                                        hasManualPresetEditsRef.current = true;
+                                                        markManualEdit();
                                                         setTspanTileSize(val);
                                                       }}
                                                       min={64}
                                                       max={2048}
                                                       step={64}
-                                                      units="px"
+                                                      units={t("pixels")}
                                                       size="sm"
                                                       isIntegerOnly
                                                     />
                                                     <NumberInput
                                                       label="Tile overlap"
+                                                      labelTooltip={t("overlapHint")}
                                                       value={tspanTileOverlap}
                                                       onChange={(val) => {
-                                                        hasManualPresetEditsRef.current = true;
+                                                        markManualEdit();
                                                         setTspanTileOverlap(
                                                           val
                                                         );
@@ -2730,16 +2817,14 @@ export default function WorkbenchPage({
                                                       min={0}
                                                       max={1023}
                                                       step={8}
-                                                      units="px"
+                                                      units={t("pixels")}
                                                       size="sm"
                                                       isIntegerOnly
                                                     />
                                                     <TextInput
                                                       label="Model weights path (optional)"
                                                       value={tspanModelPath}
-                                                      onChange={
-                                                        setTspanModelPath
-                                                      }
+                                                      onChange={manualChange(setTspanModelPath)}
                                                       placeholder="Default app data cache"
                                                       size="sm"
                                                     />
@@ -2753,6 +2838,7 @@ export default function WorkbenchPage({
                                                     />
                                                     <Selector
                                                       label="Precision"
+                                                      labelTooltip={t("precisionHint")}
                                                       value={seedPrecision}
                                                       onChange={(val) => {
                                                         if (
@@ -2760,7 +2846,7 @@ export default function WorkbenchPage({
                                                           val === "bf16" ||
                                                           val === "fp16"
                                                         ) {
-                                                          hasManualPresetEditsRef.current = true;
+                                                          markManualEdit();
                                                           setSeedPrecision(val);
                                                         }
                                                       }}
@@ -2771,6 +2857,7 @@ export default function WorkbenchPage({
                                                     />
                                                     <Selector
                                                       label="Color correction"
+                                                      labelTooltip={t("colorHint")}
                                                       value={
                                                         seedColorCorrection
                                                       }
@@ -2779,7 +2866,7 @@ export default function WorkbenchPage({
                                                           val === "lab" ||
                                                           val === "none"
                                                         ) {
-                                                          hasManualPresetEditsRef.current = true;
+                                                          markManualEdit();
                                                           setSeedColorCorrection(
                                                             val
                                                           );
@@ -2792,48 +2879,52 @@ export default function WorkbenchPage({
                                                     />
                                                     <NumberInput
                                                       label="VAE encode tile size"
+                                                      labelTooltip={t("tileHint")}
                                                       value={seedEncodeTile}
                                                       onChange={(val) => {
-                                                        hasManualPresetEditsRef.current = true;
+                                                        markManualEdit();
                                                         setSeedEncodeTile(val);
                                                       }}
                                                       min={128}
                                                       max={2048}
                                                       step={64}
-                                                      units="px"
+                                                      units={t("pixels")}
                                                       size="sm"
                                                       isIntegerOnly
                                                     />
                                                     <NumberInput
                                                       label="VAE decode tile size"
+                                                      labelTooltip={t("tileHint")}
                                                       value={seedDecodeTile}
                                                       onChange={(val) => {
-                                                        hasManualPresetEditsRef.current = true;
+                                                        markManualEdit();
                                                         setSeedDecodeTile(val);
                                                       }}
                                                       min={128}
                                                       max={512}
                                                       step={64}
-                                                      units="px"
+                                                      units={t("pixels")}
                                                       size="sm"
                                                       isIntegerOnly
                                                     />
                                                     <NumberInput
                                                       label="VAE overlap"
+                                                      labelTooltip={t("overlapHint")}
                                                       value={seedVaeOverlap}
                                                       onChange={(val) => {
-                                                        hasManualPresetEditsRef.current = true;
+                                                        markManualEdit();
                                                         setSeedVaeOverlap(val);
                                                       }}
                                                       min={0}
                                                       max={511}
                                                       step={16}
-                                                      units="px"
+                                                      units={t("pixels")}
                                                       size="sm"
                                                       isIntegerOnly
                                                     />
                                                     <Selector
                                                       label="Batch size (4n+1)"
+                                                      labelTooltip={t("batchHint")}
                                                       value={String(
                                                         seedBatchSize
                                                       )}
@@ -2845,7 +2936,7 @@ export default function WorkbenchPage({
                                                             parsed
                                                           )
                                                         ) {
-                                                          hasManualPresetEditsRef.current = true;
+                                                          markManualEdit();
                                                           setSeedBatchSize(
                                                             parsed
                                                           );
@@ -2860,7 +2951,7 @@ export default function WorkbenchPage({
                                                       label="Blocks to swap"
                                                       value={seedBlocksToSwap}
                                                       onChange={(val) => {
-                                                        hasManualPresetEditsRef.current = true;
+                                                        markManualEdit();
                                                         setSeedBlocksToSwap(
                                                           val
                                                         );
@@ -2874,22 +2965,23 @@ export default function WorkbenchPage({
                                                     <TextInput
                                                       label="Model weights path (optional)"
                                                       value={seedModelPath}
-                                                      onChange={
-                                                        setSeedModelPath
-                                                      }
+                                                      onChange={manualChange(setSeedModelPath)}
                                                       placeholder="Default app data cache"
                                                       size="sm"
                                                     />
                                                   </VStack>
                                                 )}
-                                                <Switch
-                                                  label={t("dryUpscale")}
-                                                  value={dryRunUpscale}
-                                                  onChange={setDryRunUpscale}
-                                                  labelPosition="start"
-                                                  labelSpacing="spread"
-                                                  size="sm"
-                                                />
+                                                {showDeveloperOptions && (
+                                                  <Switch
+                                                    label={t("dryUpscale")}
+                                                    labelTooltip={t("dryHint")}
+                                                    value={dryRunUpscale}
+                                                    onChange={manualChange(setDryRunUpscale)}
+                                                    labelPosition="start"
+                                                    labelSpacing="spread"
+                                                    size="sm"
+                                                  />
+                                                )}
                                               </VStack>
                                             )}
                                           </VStack>
@@ -2929,10 +3021,10 @@ export default function WorkbenchPage({
                                     Subtitle & Dual Translation
                                   </Heading>
                                   <Switch
-                                    label={t("enableSubtitles")}
+                                    label={t("enableSubtitles")} labelTooltip={t("speechHint")}
                                     description="Works alongside video Stages or as a standalone subtitle-only Job."
                                     value={subtitleEnabled}
-                                    onChange={setSubtitleEnabled}
+                                    onChange={manualChange(setSubtitleEnabled)}
                                     labelPosition="start"
                                     labelSpacing="spread"
                                     size="sm"
@@ -2941,12 +3033,14 @@ export default function WorkbenchPage({
                                     <VStack gap={3}>
                                       <Selector
                                         label="STT Engine"
+                                        labelTooltip={t("speechHint")}
                                         value={sttEngineId}
                                         onChange={(val) => {
                                           if (
                                             val === "stt-kotoba-whisper" ||
                                             val === "stt-whisperx"
                                           ) {
+                                            markManualEdit();
                                             setSttEngineId(val);
                                           }
                                         }}
@@ -2958,7 +3052,7 @@ export default function WorkbenchPage({
                                           <TextInput
                                             label="Source lang"
                                             value={sourceLanguage}
-                                            onChange={setSourceLanguage}
+                                            onChange={manualChange(setSourceLanguage)}
                                             placeholder="ja"
                                             size="sm"
                                           />
@@ -2967,25 +3061,30 @@ export default function WorkbenchPage({
                                           <TextInput
                                             label="Target lang"
                                             value={targetLanguage}
-                                            onChange={setTargetLanguage}
+                                            onChange={manualChange(setTargetLanguage)}
                                             placeholder="ko"
                                             size="sm"
                                           />
                                         </StackItem>
                                       </HStack>
-                                      <Switch
-                                        label="Dry-run STT (synthetic cues)"
-                                        value={dryRunStt}
-                                        onChange={setDryRunStt}
-                                        labelPosition="start"
-                                        labelSpacing="spread"
-                                        size="sm"
-                                      />
+                                      {showDeveloperOptions && (
+                                        <Switch
+                                          label={t("dryStt")}
+                                          labelTooltip={t("dryHint")}
+                                          value={dryRunStt}
+                                          onChange={manualChange(setDryRunStt)}
+                                          labelPosition="start"
+                                          labelSpacing="spread"
+                                          size="sm"
+                                        />
+                                      )}
                                       <Divider />
                                       <Selector
                                         label="Remote Translation Profile"
+                                        labelTooltip={t("translationHint")}
                                         value={remoteProfileId}
                                         onChange={(val) => {
+                                          markManualEdit();
                                           setRemoteProfileId(val ?? "");
                                           setRemoteApproval(null);
                                         }}
@@ -2994,10 +3093,12 @@ export default function WorkbenchPage({
                                       />
                                       <Selector
                                         label="Local Fallback Profile"
+                                        labelTooltip={t("translationHint")}
                                         value={localProfileId}
-                                        onChange={(val) =>
-                                          setLocalProfileId(val ?? "")
-                                        }
+                                        onChange={(val) => {
+                                          markManualEdit();
+                                          setLocalProfileId(val ?? "");
+                                        }}
                                         options={localProfileOptions}
                                         size="sm"
                                       />
@@ -3006,6 +3107,7 @@ export default function WorkbenchPage({
                                         description="Skip remote APIs and run translation exclusively on loopback."
                                         value={localOnly}
                                         onChange={(checked) => {
+                                          markManualEdit();
                                           setLocalOnly(checked);
                                           setRemoteApproval(null);
                                         }}
@@ -3016,9 +3118,7 @@ export default function WorkbenchPage({
                                       <Selector
                                         label="Term Dictionary"
                                         value={dictionaryName}
-                                        onChange={(val) =>
-                                          setDictionaryName(val ?? "")
-                                        }
+                                        onChange={manualChange(value => setDictionaryName(value ?? ""))}
                                         options={dictionaryOptions}
                                         size="sm"
                                       />
@@ -3055,7 +3155,7 @@ export default function WorkbenchPage({
                                       <Switch
                                         label="Write external .srt"
                                         value={writeSrt}
-                                        onChange={setWriteSrt}
+                                        onChange={manualChange(setWriteSrt)}
                                         labelPosition="start"
                                         labelSpacing="spread"
                                         size="sm"
@@ -3063,7 +3163,7 @@ export default function WorkbenchPage({
                                       <Switch
                                         label="Dual Subtitles (.dual.srt)"
                                         value={dualSubtitles}
-                                        onChange={setDualSubtitles}
+                                        onChange={manualChange(setDualSubtitles)}
                                         labelPosition="start"
                                         labelSpacing="spread"
                                         size="sm"
@@ -3077,7 +3177,7 @@ export default function WorkbenchPage({
                                         }
                                         value={softMux}
                                         isDisabled={activeStageOrder.length === 0}
-                                        onChange={setSoftMux}
+                                        onChange={manualChange(setSoftMux)}
                                         labelPosition="start"
                                         labelSpacing="spread"
                                         size="sm"

@@ -301,6 +301,17 @@ export interface SubmitJobInput {
   subtitle?: SubtitleJobInput | null;
 }
 
+export interface RecoverablePrivateSession {
+  session_id: string;
+  kind: "kukkiri_parts" | "kukkiri_restored" | string;
+  completed_parts: number;
+  total_parts: number;
+  total_bytes: number;
+  updated_epoch_s: number;
+  can_resume: boolean;
+  model_label: string | null;
+}
+
 export interface JobSummary {
   id: string;
   source_media: string;

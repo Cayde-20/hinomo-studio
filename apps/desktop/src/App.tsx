@@ -37,9 +37,10 @@ import type {
   TranslationProfileView,
 } from "./lib/types";
 import EngineSettingsPage from "./pages/EngineSettingsPage";
+import HelpPage from "./pages/HelpPage";
 import WorkbenchPage from "./pages/WorkbenchPage";
 
-type AppRoute = "workbench" | "engines";
+type AppRoute = "workbench" | "engines" | "help";
 
 export default function App() {
   const [language, setLanguage] = useState(() => readPreferences().language);
@@ -214,6 +215,11 @@ export default function App() {
                   isSelected={route === "engines"}
                   onClick={() => setRoute("engines")}
                 />
+                <TopNavItem
+                  label={t("help")}
+                  isSelected={route === "help"}
+                  onClick={() => setRoute("help")}
+                />
               </>
             }
             endContent={
@@ -282,6 +288,7 @@ export default function App() {
               onAppendActivity={appendActivity}
             />
           </VStack>
+          {route === "help" && <HelpPage />}
           {route === "engines" && (
             <EngineSettingsPage
               engines={engines}

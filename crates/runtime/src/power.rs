@@ -101,7 +101,7 @@ impl PowerExecutor for OsPowerExecutor {
         let (program, args) =
             PowerExecutionPlan::build_os_command_for_platform(action, std::env::consts::OS)
                 .ok_or_else(|| io::Error::other("unsupported power action"))?;
-        let status = tokio::process::Command::new(program)
+        let status = crate::background_command(program)
             .args(args)
             .status()
             .await?;

@@ -3,6 +3,7 @@ import type { MaskPreset, Preferences } from "../preferences.ts";
 import type { PresetGoal } from "../hardwarePresets.ts";
 import type { SystemResourcesInfo } from "../types.ts";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { translations, translate } from "../i18n.ts";
 import { clampTimecode, parseTimecode, formatTimecode } from "../timecode.ts";
@@ -95,7 +96,7 @@ test("Same-as-source handles drive roots and nested paths", () => {
   assert.equal(sourceDirectory("relative.mp4"), "");
 });
 
-test("Hardware matrix uses available VRAM, RAM, goal and detection", () => {
+test("Hardware matrix uses total VRAM, RAM, goal and detection", () => {
   const system: SystemResourcesInfo = {
     detected: true,
     tier: "gb16",
@@ -105,14 +106,53 @@ test("Hardware matrix uses available VRAM, RAM, goal and detection", () => {
   };
   const pick = (changes: Partial<SystemResourcesInfo>, goal: PresetGoal = "max_quality") =>
     recommendPreset({ ...system, ...changes }, goal).upscale;
-  assert.equal(pick({}), "upscale-seedvr2-7b");
+  assert.equal(pick({}), "upscale-seedvr2-3b");
   assert.equal(pick({}, "balanced"), "upscale-seedvr2-3b");
   assert.equal(pick({}, "fast"), "upscale-flashvsr-plus");
   assert.equal(pick({ total_ram_gb: 24 }), "upscale-seedvr2-3b");
   assert.equal(pick({ total_ram_gb: 8 }), "upscale-tspan");
-  assert.equal(pick({ available_vram_mb: 8192 }, "balanced"), "upscale-flashvsr-plus");
-  assert.equal(pick({ available_vram_mb: 8191 }), "upscale-tspan");
-  assert.equal(pick({ detected: false }), "upscale-tspan");
+  assert.equal(pick({ available_vram_mb: 8192 }, "balanced"), "upscale-seedvr2-3b");
+  assert.equal(pick({ available_vram_mb: 8191 }), "upscale-seedvr2-3b");
+  assert.equal(pick({ total_vram_mb: 15359 }), "upscale-seedvr2-3b");
+  assert.equal(pick({ total_vram_mb: 15360, total_ram_gb: 30 }), "upscale-seedvr2-3b");
+  assert.equal(pick({ total_ram_gb: 29 }), "upscale-seedvr2-3b");
+  const gpu = { ...system, total_vram_mb: 16303, available_vram_mb: 4096, total_ram_gb: 31 };
+  const maximum = recommendPreset(gpu, "max_quality");
+  assert.equal(maximum.upscale, "upscale-seedvr2-3b");
+  assert.equal(maximum.mosaic, "mosaic-kukkiri-kiyo-ltx-v12");
+  assert.equal(maximum.mosaicSensitivity, "high");
+  assert.equal(recommendPreset(gpu, "balanced").mosaic, "mosaic-kukkiri-kiyo-v4");
+  assert.equal(recommendPreset(gpu, "fast").mosaic, "mosaic-kukkiri-kiyo-v4");
+  const catalog = readFileSync(new URL("../../../../../catalog/engines.toml", import.meta.url), "utf8");
+  const minimum = (id: string) => Number(catalog.split('id = "' + id + '"')[1]?.split("[[")[0].match(/min_vram_mb\s*=\s*(\d+)/)?.[1]);
+  assert.equal(minimum(maximum.upscale), 8192);
+  assert.equal(minimum("upscale-seedvr2-7b"), 16384);
+  assert.ok(minimum("upscale-seedvr2-7b") > gpu.total_vram_mb);
+  for (const [vram, ram, expected] of [
+    [15360, 30, "upscale-seedvr2-3b"], [16303, 31, "upscale-seedvr2-3b"],
+    [20479, 32, "upscale-seedvr2-3b"], [20480, 29, "upscale-seedvr2-3b"],
+    [20480, 30, "upscale-seedvr2-7b"], [24576, 32, "upscale-seedvr2-7b"],
+  ] as const) {
+    const available = vram - 2048;
+    const preset = recommendPreset({ ...system, total_vram_mb: vram, available_vram_mb: available, total_ram_gb: ram }, "max_quality");
+    assert.equal(preset.upscale, expected);
+    assert.equal(preset.mosaic, "mosaic-kukkiri-kiyo-ltx-v12");
+    for (const id of [preset.mosaic, preset.upscale, preset.watermark]) assert.ok(minimum(id) <= available);
+  }
+  const unknown = { ...system, detected: false };
+  const goals = ["fast", "balanced", "max_quality"] as const;
+  const presets = goals.map(goal => recommendPreset(unknown, goal));
+  assert.deepEqual(presets.map(p => p.tile), [256, 512, 512]);
+  assert.deepEqual(presets.map(p => p.upscale), ["upscale-tspan", "upscale-tspan", "upscale-flashvsr-plus"]);
+  assert.deepEqual(presets.map(p => p.mosaicSensitivity), ["low", "medium", "high"]);
+});
+
+test("private recovery policy names both actions in every locale", () => {
+  for (const messages of Object.values(translations)) {
+    assert.ok(messages.privacy.includes("SQLite"));
+    assert.ok(messages.guideRecovery.includes(messages.recover));
+    assert.ok(messages.guideRecovery.includes(messages.discard));
+  }
 });
 
 test("private approval is limited to one selected file", () => {
@@ -134,6 +174,8 @@ test("approval is bound to the normalized profile origin", () => {
 test("interrupted is inactive and standalone resume starts queue tracking", () => {
   assert.ok(isTerminalJobState("interrupted"));
   assert.equal(isTerminalJobState("running"), false);
+  assert.deepEqual(trackQueue({ ids: ["regular"], failed: true }, ["private", "private"]),
+    { ids: ["regular", "private"], failed: true });
   assert.deepEqual(trackQueue(null, ["resumed"]), { ids: ["resumed"], failed: false });
 });
 

@@ -1,3 +1,4 @@
+import { recoveryDestination } from "./privateRecovery.ts";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -15,6 +16,7 @@ import type {
   HardwareTierInfo,
   JobProgressEvent,
   JobSummary,
+  RecoverablePrivateSession,
   PreviewSampleInput,
   PreviewSampleResponse,
   ProbeMediaResponse,
@@ -426,6 +428,35 @@ export async function submitJob(request: SubmitJobInput): Promise<JobSummary> {
     throw new Error("Private remote translation requires an approved origin and a single-use ID.");
   }
   return invoke<JobSummary>("submit_job", { request });
+}
+
+export async function listRecoverablePrivateSessions(): Promise<RecoverablePrivateSession[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<RecoverablePrivateSession[]>("list_recoverable_private_sessions");
+}
+
+export async function resumePrivateRecoverySession(
+  sessionId: string,
+  outputDirectory?: string | null,
+  sameAsSource = false,
+): Promise<JobSummary> {
+  if (!isTauriRuntime()) {
+    return {
+      id: sessionId, source_media: "", output_directory: "", private_mode: true,
+      state: "completed", phase: "completed", completed: 0, total: 0,
+      message: null, failure: null, outputs: [], untranslated_count: 0,
+      codec: null, stage_order: [], completed_stages: [], resumable: false, run_generation: 0,
+    };
+  }
+  const destination = recoveryDestination(outputDirectory, sameAsSource);
+  return invoke<JobSummary>("resume_private_recovery_session", {
+    sessionId, outputDirectory: destination.outputDirectory, sameAsSource,
+  });
+}
+
+export async function discardPrivateRecoverySession(sessionId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("discard_private_recovery_session", { sessionId });
 }
 
 export async function resumeJob(jobId: string): Promise<JobSummary> {

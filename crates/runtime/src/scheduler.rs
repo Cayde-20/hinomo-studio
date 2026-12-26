@@ -5,7 +5,7 @@ use crate::{
         extract_preview_pairs, PipelineError, PreviewSampleRequest, PreviewSampleResult,
         PreviewStagesRequest, VideoStageSpec, CHECKPOINT_PARAM,
     },
-    privacy::PrivateWorkspaces,
+    privacy::{OutputContract, PrivateWorkspaces, RecoveryMeta, RecoverySession, RecoveryStage},
     supervisor::{
         ArtifactValidation, AttemptDisposition, AttemptReport, AttemptRequest, EngineCommand,
         Supervisor, ValidatedArtifact,
@@ -41,7 +41,6 @@ use std::{
 };
 use thiserror::Error;
 use tokio::{
-    process::Command,
     sync::{broadcast, mpsc, Notify},
     task::{JoinHandle, JoinSet},
 };
@@ -321,7 +320,7 @@ impl Scheduler {
     pub fn submit_with_options(&self, request: JobRequest, options: SubmitOptions) -> JobHandle {
         let claim = self.inner.try_claim_job(&request.job.id);
         match claim {
-            Ok(guard) => self.submit_claimed(request, options, guard),
+            Ok(guard) => self.submit_claimed(request, options, guard, None),
             Err(error) => {
                 let cancel = CancellationToken::new();
                 let worker = tokio::spawn(async move { Err(error) });
@@ -330,18 +329,127 @@ impl Scheduler {
         }
     }
 
+    pub fn submit_restored(
+        &self,
+        job_id: String,
+        output_directory: &Path,
+        session: RecoverySession,
+        options: SubmitOptions,
+    ) -> Result<JobHandle, SchedulerError> {
+        let guard = self.inner.try_claim_job(&job_id)?;
+        let checkpoint = session
+            .inspect()?
+            .checkpoint
+            .ok_or(SchedulerError::NotResumable)?;
+        let RecoveryStage::Restored(path) = checkpoint.stage else {
+            return Err(SchedulerError::NotResumable);
+        };
+        let video = ValidatedArtifact::from_existing(session.path(), &path)?;
+        let source = self.inner.validate_job_path(&checkpoint.source)?;
+        let directory = self.inner.prepare_output_directory(output_directory)?;
+        if checkpoint.blocked.is_some() {
+            return Err(SchedulerError::NotResumable);
+        }
+        let contract = checkpoint.contract;
+        let subtitles: SubtitleResult = if contract.has_subtitle_pipeline {
+            let name = contract
+                .completed_subtitles
+                .ok_or(SchedulerError::NotResumable)?;
+            let file =
+                ValidatedArtifact::from_existing(session.path(), &session.path().join(name))?;
+            let tracks: SubtitleResult = serde_json::from_reader(fs::File::open(file.path())?)
+                .map_err(|_| SchedulerError::NotResumable)?;
+            if tracks.track.is_none() {
+                return Err(SchedulerError::NotResumable);
+            }
+            tracks
+        } else {
+            SubtitleResult::default()
+        };
+        let mut encode = options.final_encode.ok_or(SchedulerError::InvalidJob)?;
+        encode.codec = contract.final_codec;
+        let inner = self.inner.clone();
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let worker = tokio::spawn(async move {
+            let _guard = guard;
+            let result = publish_encoded_outputs(
+                &directory,
+                session.path(),
+                &video,
+                &source,
+                &subtitle_output_stem(&source, true),
+                checkpoint.clip_range,
+                checkpoint.has_audio,
+                &encode,
+                subtitles.original_track.as_ref(),
+                subtitles.track.as_ref(),
+                contract.subtitle_options.as_ref(),
+                &token,
+            )
+            .await;
+            let (state, outputs, failure) = match result {
+                Ok(outputs) => {
+                    session.discard()?;
+                    inner.hook.completed(&job_id);
+                    (JobState::Completed, outputs, None)
+                }
+                Err(SchedulerError::Cancelled) => {
+                    session.discard()?;
+                    (JobState::Cancelled, Vec::new(), None)
+                }
+                Err(e) => (JobState::Failed, Vec::new(), Some(e.to_string())),
+            };
+            Ok(JobResult {
+                job_id,
+                state,
+                outputs,
+                failure,
+                subtitle_track: subtitles.track,
+                untranslated_count: subtitles.untranslated,
+                attempts: Vec::new(),
+            })
+        });
+        Ok(JobHandle { cancel, worker })
+    }
+
+    pub fn submit_recovery(
+        &self,
+        request: JobRequest,
+        options: SubmitOptions,
+        session: RecoverySession,
+    ) -> Result<JobHandle, SchedulerError> {
+        if !request.job.private_mode.0
+            || request.stages.len() != 1
+            || request.stages[0].engine_id != crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID
+        {
+            return Err(SchedulerError::InvalidJob);
+        }
+        let guard = self.inner.try_claim_job(&request.job.id)?;
+        Ok(self.submit_claimed(request, options, guard, Some(session)))
+    }
+
     fn submit_claimed(
         &self,
         request: JobRequest,
         options: SubmitOptions,
         guard: ActiveJobGuard,
+        recovery: Option<RecoverySession>,
     ) -> JobHandle {
         let cancel = CancellationToken::new();
         let inner = self.inner.clone();
         let token = cancel.clone();
         let worker = tokio::spawn(async move {
             let _active_guard = guard;
-            inner.run(request, options, token).await
+            let result = inner
+                .run(request, options, token, recovery.as_ref())
+                .await?;
+            if matches!(result.state, JobState::Completed | JobState::Cancelled) {
+                if let Some(session) = recovery {
+                    session.discard()?;
+                }
+            }
+            Ok(result)
         });
         JobHandle { cancel, worker }
     }
@@ -396,7 +504,7 @@ impl Scheduler {
             subtitle_output: None,
             priority: 0,
         };
-        Ok(self.submit_claimed(request, options, guard))
+        Ok(self.submit_claimed(request, options, guard, None))
     }
 
     pub async fn run_preview_sample(
@@ -604,6 +712,7 @@ struct VideoResult {
     attempts: Vec<AttemptReport>,
     failure: Option<SchedulerError>,
 }
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct SubtitleResult {
     original_track: Option<SubtitleTrack>,
     track: Option<SubtitleTrack>,
@@ -653,8 +762,10 @@ impl SchedulerInner {
         mut request: JobRequest,
         options: SubmitOptions,
         user_cancel: CancellationToken,
+        recovery: Option<&RecoverySession>,
     ) -> Result<JobResult, SchedulerError> {
-        let source_path = self.validate_job_path(request.job.source_media.path())?;
+        let source = request.job.source_media.path();
+        let source_path = self.validate_job_path(source)?;
         let output_directory = self.validate_job_path(&request.job.output_directory)?;
         for stage in &mut request.stages {
             stage.required_vram_mb = self
@@ -751,6 +862,38 @@ impl SchedulerInner {
         let machine = Arc::new(Mutex::new(state));
         let mut private_workspace = if job.private_mode.0 {
             Some(self.private.create()?)
+        } else {
+            None
+        };
+        let mut recovery_meta = if let Some(private) = private_workspace.as_ref().filter(|_| {
+            request
+                .stages
+                .iter()
+                .any(|stage| stage.engine_id == crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID)
+        }) {
+            let contract = OutputContract {
+                final_codec: options
+                    .final_encode
+                    .as_ref()
+                    .map(|c| c.codec)
+                    .ok_or(SchedulerError::InvalidJob)?,
+                stage_order: job.stage_order.stages().to_vec(),
+                expected_stage_count: request.stages.len()
+                    + usize::from(request.stt.is_some())
+                    + usize::from(
+                        request.translation.is_some() || request.stt_translation.is_some(),
+                    ),
+                has_subtitle_pipeline: subtitles_enabled,
+                subtitle_options: request.subtitle_output.clone(),
+                ..Default::default()
+            };
+            let meta = RecoveryMeta::capture(&source_path, job.clip_range, contract)?;
+            if let Some(session) = recovery {
+                session.prepare_parts(&meta)?;
+            } else {
+                meta.save(private.path())?;
+            }
+            Some(meta)
         } else {
             None
         };
@@ -945,7 +1088,33 @@ impl SchedulerInner {
                 failure = Some(error);
             }
         }
+        if state == JobState::Completed
+            && recovery_meta
+                .as_ref()
+                .is_some_and(|meta| !meta.valid(self.private.root()))
+        {
+            state = JobState::Failed;
+            failure = Some(SchedulerError::NotResumable);
+        }
+        if state == JobState::Completed && recovery.is_none() {
+            if let Some(meta) = &mut recovery_meta {
+                let saved = video
+                    .artifact
+                    .as_ref()
+                    .filter(|_| !meta.contract.has_subtitle_pipeline || subtitles.track.is_some())
+                    .ok_or(SchedulerError::StageFailed)
+                    .and_then(|artifact| {
+                        meta.complete(&workspace, artifact.path(), &subtitles)
+                            .map_err(Into::into)
+                    });
+                if let Err(error) = saved {
+                    state = JobState::Failed;
+                    failure = Some(error);
+                }
+            }
+        }
         if state == JobState::Completed {
+            let subtitle_stem = subtitle_output_stem(&source_path, job.private_mode.0);
             let published = match (options.final_encode.as_ref(), video.artifact.as_ref()) {
                 (Some(final_encode), Some(video_artifact)) => {
                     if let Some(tx) = &options.progress {
@@ -972,7 +1141,9 @@ impl SchedulerInner {
                                 &workspace,
                                 video_artifact,
                                 &source_path,
+                                &subtitle_stem,
                                 job.clip_range,
+                                recovery_meta.as_ref().is_some_and(|meta| meta.has_audio),
                                 final_encode,
                                 subtitles.original_track.as_ref(),
                                 subtitles.track.as_ref(),
@@ -1002,7 +1173,7 @@ impl SchedulerInner {
                     .and_then(|directory| {
                         publish_outputs(
                             &directory,
-                            &source_path,
+                            &subtitle_stem,
                             video.artifact.as_ref(),
                             subtitles.original_track.as_ref(),
                             subtitles.track.as_ref(),
@@ -1035,7 +1206,11 @@ impl SchedulerInner {
             return Err(error.into());
         }
         if let Some(private) = &mut private_workspace {
-            private.cleanup()?;
+            if state == JobState::Failed && recovery_meta.is_some() && recovery.is_none() {
+                private.retain_recoverable()?;
+            } else {
+                private.cleanup()?;
+            }
         } else if matches!(state, JobState::Completed | JobState::Cancelled) {
             let _ = self
                 .sqlite
@@ -1702,7 +1877,7 @@ async fn encode_checkpoint(
         ["-rc", "constqp", "-qp", "12"].map(OsString::from),
     );
     let result = async {
-        let mut child = Command::new(command.program)
+        let mut child = crate::background_command(command.program)
             .args(command.args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1739,7 +1914,9 @@ async fn publish_encoded_outputs(
     workspace: &Path,
     video: &ValidatedArtifact,
     source_media: &Path,
+    subtitle_stem: &str,
     clip_range: Option<hinomo_core::domain::ClipRange>,
+    require_audio: bool,
     final_encode: &FinalEncodeConfig,
     original_subtitles: Option<&SubtitleTrack>,
     subtitles: Option<&SubtitleTrack>,
@@ -1760,7 +1937,7 @@ async fn publish_encoded_outputs(
                 if opts.write_srt || opts.dual_subtitles {
                     match write_configured_subtitles(
                         directory,
-                        source_media,
+                        subtitle_stem,
                         original_subtitles,
                         track,
                         opts,
@@ -1793,7 +1970,7 @@ async fn publish_encoded_outputs(
             None => {
                 subtitle_artifacts = publish_outputs(
                     directory,
-                    source_media,
+                    subtitle_stem,
                     None,
                     original_subtitles,
                     Some(track),
@@ -1830,7 +2007,7 @@ async fn publish_encoded_outputs(
             return Err(SchedulerError::StageFailed);
         }
     };
-    let mut child = match Command::new(&command.program)
+    let mut child = match crate::background_command(&command.program)
         .args(&command.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1894,6 +2071,7 @@ async fn publish_encoded_outputs(
     let expect_subtitle = mux_subtitle_path.is_some();
     let verified = tokio::task::spawn_blocking(move || {
         let info = verify_tools.verify_artifact(&verify_path, &expectation)?;
+        info.require_audio(require_audio)?;
         if expect_subtitle && info.subtitle_codecs.is_empty() {
             return Err(hinomo_media::MediaError::InvalidArtifact(
                 "expected soft-muxed subtitle stream",
@@ -1920,7 +2098,7 @@ async fn publish_encoded_outputs(
 
 fn publish_outputs(
     directory: &Path,
-    source_media: &Path,
+    subtitle_stem: &str,
     video: Option<&ValidatedArtifact>,
     original_subtitles: Option<&SubtitleTrack>,
     subtitles: Option<&SubtitleTrack>,
@@ -1951,7 +2129,7 @@ fn publish_outputs(
                 Some(opts) => {
                     let mut extra = write_configured_subtitles(
                         directory,
-                        source_media,
+                        subtitle_stem,
                         original_subtitles,
                         track,
                         opts,
@@ -2021,17 +2199,16 @@ fn write_srt_unique(
 
 fn write_configured_subtitles(
     directory: &Path,
-    source_media: &Path,
+    stem: &str,
     original_subtitles: Option<&SubtitleTrack>,
     translated: &SubtitleTrack,
     opts: &SubtitleOutputOptions,
 ) -> Result<Vec<OutputArtifact>, SchedulerError> {
     let mut written: Vec<OutputArtifact> = Vec::new();
-    let stem = sanitized_source_stem(source_media);
     let lang = sanitize_lang_tag(&effective_subtitle_lang(translated, opts));
     let result: Result<(), SchedulerError> = (|| {
         if opts.write_srt {
-            let srt_path = write_srt_unique(directory, &stem, &lang, translated)?;
+            let srt_path = write_srt_unique(directory, stem, &lang, translated)?;
             written.push(OutputArtifact {
                 kind: OutputArtifactKind::SubtitleTrack,
                 path: srt_path,
@@ -2041,7 +2218,7 @@ fn write_configured_subtitles(
             let orig = original_subtitles.unwrap_or(translated);
             let dual_track = build_dual_subtitle_track(orig, translated)
                 .map_err(|_| SchedulerError::StageFailed)?;
-            let dual_path = write_srt_unique(directory, &stem, "dual", &dual_track)?;
+            let dual_path = write_srt_unique(directory, stem, "dual", &dual_track)?;
             written.push(OutputArtifact {
                 kind: OutputArtifactKind::SubtitleTrack,
                 path: dual_path,
@@ -2069,7 +2246,10 @@ fn effective_subtitle_lang(track: &SubtitleTrack, opts: &SubtitleOutputOptions) 
     }
 }
 
-fn sanitized_source_stem(source_media: &Path) -> String {
+fn subtitle_output_stem(source_media: &Path, private: bool) -> String {
+    if private {
+        return format!("subtitles-{}", Uuid::new_v4());
+    }
     let raw = source_media
         .file_stem()
         .and_then(|s| s.to_str())
@@ -2347,6 +2527,15 @@ impl GpuGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_subtitle_names_do_not_identify_the_source() {
+        let source = Path::new("private-original.mp4");
+        let stem = subtitle_output_stem(source, true);
+        assert!(!stem.contains("private-original"));
+        assert_ne!(stem, subtitle_output_stem(source, true));
+        assert_eq!(subtitle_output_stem(source, false), "private-original");
+    }
 
     #[tokio::test]
     async fn final_major_02_forced_wait_io_error_blocks_gpu() {

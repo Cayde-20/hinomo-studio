@@ -28,6 +28,7 @@ use hinomo_runtime::{
         WATERMARK_DIFFUERASER_ENGINE_ID, WATERMARK_LAMA_ENGINE_ID, WATERMARK_PROPAINTERX_ENGINE_ID,
     },
     power::{OsPowerExecutor, PowerAction, PowerExecutionPlan, PowerExecutor, PowerOutcome},
+    privacy::{PrivateWorkspaces, RecoveryInfo, RecoverySession, RecoveryStage},
     scheduler::{
         FinalEncodeConfig, JobHandle, JobProgressUpdate, NoCompletionHook, Scheduler,
         SubmitOptions, SubtitleTranslationConfig,
@@ -353,6 +354,51 @@ pub struct SubmitJobInput {
     pub dry_run_inpaint: bool,
     #[serde(default)]
     pub subtitle: Option<SubtitleJobInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverablePrivateSession {
+    pub session_id: String,
+    pub kind: String,
+    pub completed_parts: u32,
+    pub total_parts: u32,
+    pub total_bytes: u64,
+    pub updated_epoch_s: u64,
+    pub can_resume: bool,
+    pub model_label: Option<String>,
+}
+
+impl From<RecoveryInfo> for RecoverablePrivateSession {
+    fn from(info: RecoveryInfo) -> Self {
+        let cp = info.checkpoint;
+        Self {
+            session_id: info.session_id,
+            kind: if cp
+                .as_ref()
+                .is_some_and(|c| matches!(c.stage, RecoveryStage::Restored(_)))
+            {
+                "kukkiri_restored"
+            } else if cp.is_some() {
+                "kukkiri_parts"
+            } else {
+                "private_workspace"
+            }
+            .into(),
+            completed_parts: cp.as_ref().map_or(0, |c| c.completed_parts),
+            total_parts: cp.as_ref().map_or(0, |c| c.total_parts),
+            total_bytes: info.total_bytes,
+            updated_epoch_s: info.updated_epoch_s,
+            can_resume: cp.as_ref().is_some_and(|c| c.blocked.is_none()),
+            model_label: cp.map(|_| "kiyo-ltx-v1.2".into()),
+        }
+    }
+}
+
+struct PrivateResume {
+    session: RecoverySession,
+    stage: RecoveryStage,
+    stage_order: Vec<Stage>,
+    same_as_source: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2159,6 +2205,8 @@ impl AppRuntime {
     {
         let job_id = initial_summary.id.clone();
         let private_mode = initial_summary.private_mode;
+        let hide_output_parent =
+            private_mode && initial_summary.output_directory.as_os_str().is_empty();
         let stage_order = initial_summary.stage_order.clone();
         let run_generation = initial_summary.run_generation;
         let cancel_token = handle.cancel_token();
@@ -2246,7 +2294,13 @@ impl AppRuntime {
             };
 
             let event = match outcome {
-                Ok(result) => {
+                Ok(mut result) => {
+                    if hide_output_parent {
+                        for output in &mut result.outputs {
+                            output.path =
+                                PathBuf::from(output.path.file_name().unwrap_or_default());
+                        }
+                    }
                     let state = state_label(result.state).to_string();
                     let final_completed_stages = if result.state == JobState::Completed {
                         finish_stage_order.clone()
@@ -2332,7 +2386,126 @@ impl AppRuntime {
         Ok(initial_summary)
     }
 
+    fn private_workspaces(&self) -> Result<PrivateWorkspaces, String> {
+        PrivateWorkspaces::new(self.data_dir.join("private"))
+            .map_err(|_| "Private workspace unavailable".into())
+    }
+
+    pub fn list_recoverable_private_sessions(
+        &self,
+    ) -> Result<Vec<RecoverablePrivateSession>, String> {
+        let sessions = self
+            .private_workspaces()?
+            .recoverable_sessions()
+            .map_err(|_| "Private session scan failed")?;
+        Ok(sessions.into_iter().map(Into::into).collect())
+    }
+
+    fn acquire_recovery(&self, id: &str) -> Result<Option<RecoverySession>, String> {
+        self.private_workspaces()?
+            .recovery_session(id)
+            .map_err(|_| "Invalid or busy private session".into())
+    }
+
+    pub fn discard_private_recovery_session(&self, session_id: &str) -> Result<bool, String> {
+        let Some(session) = self.acquire_recovery(session_id)? else {
+            return Ok(false);
+        };
+        session
+            .discard()
+            .map_err(|_| "Private session cleanup failed")?;
+        Ok(true)
+    }
+
+    pub fn resume_private_recovery_session<F>(
+        &self,
+        session_id: &str,
+        output_directory: Option<String>,
+        same_as_source: Option<bool>,
+        on_event: F,
+    ) -> Result<JobSummary, String>
+    where
+        F: Fn(JobProgressEvent) + Send + Sync + 'static,
+    {
+        let session = self
+            .acquire_recovery(session_id)?
+            .ok_or("Private session not found")?;
+        let checkpoint = session
+            .inspect()
+            .map_err(|_| "Cannot inspect private session")?
+            .checkpoint
+            .ok_or("No resumable kukkiri checkpoint")?;
+        if let Some(reason) = checkpoint.blocked {
+            return Err(reason.into());
+        }
+        let same_as_source = same_as_source.unwrap_or(false);
+        let output_directory = if same_as_source {
+            checkpoint
+                .source
+                .parent()
+                .ok_or("Missing original folder")?
+                .to_path_buf()
+        } else {
+            output_directory
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.data_dir.join("outputs"))
+        };
+        let input = SubmitJobInput {
+            source_path: checkpoint.source,
+            output_directory,
+            stages: vec![VideoStageInput::MosaicRestoration {
+                engine_id: MOSAIC_KUKKIRI_LTX_ENGINE_ID.into(),
+                model: Some("kiyo-ltx-v1.2".into()),
+                sensitivity: Some(checkpoint.sensitivity),
+                staged_mode: None,
+                staged_passes: None,
+                min_free_vram_mb: None,
+                skip_check: true,
+                dry_run_restore: false,
+            }],
+            private_mode: true,
+            clip_range: checkpoint.clip_range.map(|range| ClipRangeInput {
+                start_ms: range.start_ms(),
+                end_ms: range.end_ms(),
+            }),
+            hardware_tier: None,
+            mask_regions: Vec::new(),
+            crop_padding: default_crop_padding(),
+            checkpoint_mode: Default::default(),
+            codec: checkpoint.contract.final_codec,
+            dry_run_inpaint: false,
+            subtitle: None,
+        };
+        self.submit_inner(
+            input,
+            Some(PrivateResume {
+                session,
+                stage: checkpoint.stage,
+                stage_order: checkpoint.contract.stage_order,
+                same_as_source,
+            }),
+            on_event,
+        )
+        .map_err(|_| {
+            "Private recovery could not start. Check the kukkiri LTX installation and job queue."
+                .into()
+        })
+    }
+
     pub fn submit_job<F>(&self, input: SubmitJobInput, on_event: F) -> Result<JobSummary, String>
+    where
+        F: Fn(JobProgressEvent) + Send + Sync + 'static,
+    {
+        self.submit_inner(input, None, on_event)
+    }
+
+    fn submit_inner<F>(
+        &self,
+        input: SubmitJobInput,
+        recovery: Option<PrivateResume>,
+        on_event: F,
+    ) -> Result<JobSummary, String>
     where
         F: Fn(JobProgressEvent) + Send + Sync + 'static,
     {
@@ -2347,7 +2520,14 @@ impl AppRuntime {
             .map_err(|error| error.to_string())?;
         let subtitle_only =
             input.stages.is_empty() && input.subtitle.is_some() && input.mask_regions.is_empty();
-        let (request, stage_order_vec, has_video) = if subtitle_only {
+        let (request, stage_order_vec, has_video) = if let Some(PrivateResume {
+            stage: RecoveryStage::Restored(_),
+            stage_order,
+            ..
+        }) = &recovery
+        {
+            (None, stage_order.clone(), true)
+        } else if subtitle_only {
             let sub_input = input.subtitle.as_ref().expect("checked is_some");
             let sub_spec = self.build_subtitle_job_spec(&job_id, input.private_mode, sub_input)?;
             let req = build_subtitle_only_job(
@@ -2360,7 +2540,7 @@ impl AppRuntime {
                 sub_spec,
             )
             .map_err(|error| error.to_string())?;
-            (req, Vec::new(), false)
+            (Some(req), Vec::new(), false)
         } else {
             let (stage_order, stages) = self.build_stage_specs(&input)?;
             let stage_order_vec = stage_order.stages().to_vec();
@@ -2382,7 +2562,7 @@ impl AppRuntime {
                     self.build_subtitle_job_spec(&job_id, input.private_mode, sub_input)?;
                 req = attach_subtitle_pipeline(req, sub_spec).map_err(|error| error.to_string())?;
             }
-            (req, stage_order_vec, true)
+            (Some(req), stage_order_vec, true)
         };
 
         let tauri_handle;
@@ -2396,16 +2576,44 @@ impl AppRuntime {
 
         let (progress_tx, progress_rx) = mpsc::unbounded_channel::<JobProgressUpdate>();
         let _power_guard = self.reserve_job_start()?;
-        let handle = self.scheduler.submit_with_options(
-            request,
-            SubmitOptions {
-                final_encode: has_video.then(|| FinalEncodeConfig {
-                    codec: input.codec,
-                    media_tools: self.media_tools.clone(),
+        let options = SubmitOptions {
+            final_encode: has_video.then(|| FinalEncodeConfig {
+                codec: input.codec,
+                media_tools: self.media_tools.clone(),
+            }),
+            progress: Some(progress_tx),
+        };
+        let hide_output_parent = recovery.as_ref().is_some_and(|r| r.same_as_source);
+        let handle = match (request, recovery) {
+            (
+                None,
+                Some(PrivateResume {
+                    session,
+                    stage: RecoveryStage::Restored(_),
+                    ..
                 }),
-                progress: Some(progress_tx),
-            },
-        );
+            ) => self
+                .scheduler
+                .submit_restored(job_id.clone(), &input.output_directory, session, options)
+                .map_err(|_| "Private final encoding unavailable")?,
+            (
+                Some(mut request),
+                Some(PrivateResume {
+                    session,
+                    stage: RecoveryStage::Parts(dir),
+                    ..
+                }),
+            ) => {
+                request.stages[0]
+                    .params
+                    .insert("resume_job_dir".into(), serde_json::json!(dir));
+                self.scheduler
+                    .submit_recovery(request, options, session)
+                    .map_err(|_| "Private recovery unavailable")?
+            }
+            (Some(request), None) => self.scheduler.submit_with_options(request, options),
+            _ => return Err("Invalid recovery stage".into()),
+        };
 
         let initial_summary = JobSummary {
             id: job_id,
@@ -2414,7 +2622,11 @@ impl AppRuntime {
             } else {
                 input.source_path.to_string_lossy().into_owned()
             },
-            output_directory: input.output_directory,
+            output_directory: if hide_output_parent {
+                PathBuf::new()
+            } else {
+                input.output_directory
+            },
             state: "running".into(),
             phase: "queued".into(),
             completed: 0,
@@ -3093,6 +3305,632 @@ mod tests {
         )
         .unwrap()
         .with_engine_command_overrides(all_engine_overrides(&engines))
+    }
+
+    fn orphan(root: &Path) -> (String, PathBuf) {
+        let id = Uuid::new_v4().to_string();
+        let path = root.join("data/private").join(&id);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(
+            path.join(".hinomo-private-session"),
+            b"hinomo-private-session-v1\n",
+        )
+        .unwrap();
+        fs::write(path.join(".active"), []).unwrap();
+        (id, path)
+    }
+
+    fn orphan_parts(root: &Path, source: &Path) -> (String, PathBuf) {
+        let (id, path) = orphan(root);
+        let job = path.join("attempt/.kukkiri-ltx-old/restored.mp4.kukkiri-job");
+        fs::create_dir_all(&job).unwrap();
+        fs::write(job.join("job.json"), serde_json::json!({
+            "identity":{"source":source,"config":{"version":"ltx-v1.2","sensitivity":"high","codec":"hevc"}},
+            "parts":[[0,10],[10,20],[20,30]]
+        }).to_string()).unwrap();
+        for i in 0..2 {
+            fs::write(
+                job.join(format!("part{i:03}.json")),
+                br#"{"output_bytes":4}"#,
+            )
+            .unwrap();
+            fs::write(job.join(format!("part{i:03}.hevc")), b"data").unwrap();
+        }
+        fs::write(job.join("part002.json"), br#"{"output_bytes":8}"#).unwrap();
+        (id, path)
+    }
+
+    #[test]
+    fn private_startup_removes_unverifiable_prepared_and_changed_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.mp4");
+        fs::write(&source, b"original").unwrap();
+        let (_, legacy) = orphan_parts(root.path(), &source);
+        let dir = legacy.join("attempt/.kukkiri-ltx-old");
+        let prepared = dir.join("nvdec_input.mp4");
+        fs::write(&prepared, b"silent").unwrap();
+        let job = dir.join("restored.mp4.kukkiri-job/job.json");
+        let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&job).unwrap()).unwrap();
+        data["identity"]["source"] = serde_json::json!(prepared);
+        fs::write(job, data.to_string()).unwrap();
+        let (_, changed) = orphan_parts(root.path(), &source);
+        fs::write(
+            changed.join("recovery-meta.json"),
+            serde_json::json!({
+                "original_source_media":source, "size":8, "mtime_ns":0, "has_audio":true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let runtime = test_runtime(root.path());
+        assert!(runtime
+            .list_recoverable_private_sessions()
+            .unwrap()
+            .is_empty());
+        assert!(!legacy.exists() && !changed.exists() && source.is_file());
+    }
+
+    #[test]
+    fn private_rejects_missing_codec_and_blocks_unfinished_compound_parts() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.mp4");
+        fs::write(&source, b"source").unwrap();
+        for codec in [None, Some(""), Some("bogus"), Some("hevc")] {
+            let (_, path) = orphan_parts(root.path(), &source);
+            let job = path.join("attempt/.kukkiri-ltx-old/restored.mp4.kukkiri-job");
+            let mut data: serde_json::Value =
+                serde_json::from_slice(&fs::read(job.join("job.json")).unwrap()).unwrap();
+            let config = data["identity"]["config"].as_object_mut().unwrap();
+            config.remove("codec");
+            if let Some(c) = codec {
+                config.insert("codec".into(), serde_json::json!(c));
+            }
+            fs::write(job.join("job.json"), data.to_string()).unwrap();
+            fs::write(job.join("part000.json"), b"{}").unwrap();
+            for i in 0..2 {
+                fs::remove_file(job.join(format!("part{i:03}.hevc"))).unwrap();
+            }
+            let manager = PrivateWorkspaces::new(root.path().join("data/private")).unwrap();
+            assert_eq!(manager.cleanup_orphans().unwrap(), 1);
+            assert!(!path.exists());
+        }
+        let (id, path) = orphan_parts(root.path(), &source);
+        let stat = source.metadata().unwrap();
+        fs::write(path.join("recovery-meta.json"),serde_json::json!({
+            "original_source_media":source,"size":stat.len(),"has_audio":false,
+            "mtime_ns":stat.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64,
+            "expected_stage_count":2,"completed_stage_count":0,"final_codec":"h264",
+            "stage_order":["mosaic_restoration","upscaling"]
+        }).to_string()).unwrap();
+        let runtime = test_runtime(root.path());
+        let list = runtime.list_recoverable_private_sessions().unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].can_resume);
+        assert!(runtime
+            .resume_private_recovery_session(&id, None, None, |_| {})
+            .unwrap_err()
+            .contains("incomplete"));
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn private_startup_without_ffprobe_preserves_merged_video() {
+        const CHILD: &str = "HINOMO_PRIVATE_FFPROBE_TEST_ROOT";
+        if let Some(root) = env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let manager = PrivateWorkspaces::new(root.join("data/private")).unwrap();
+            assert_eq!(manager.cleanup_orphans().unwrap(), 1);
+            let runtime = test_runtime(&root);
+            let list = runtime.list_recoverable_private_sessions().unwrap();
+            assert_eq!(list.len(), 1);
+            assert!(!list[0].can_resume);
+            assert!(runtime
+                .resume_private_recovery_session(&list[0].session_id, None, None, |_| {})
+                .unwrap_err()
+                .contains("FFprobe"));
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.mp4");
+        assert!(hinomo_core::background_command("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x120:duration=1",
+                "-c:v",
+                "libx264"
+            ])
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success());
+        let stat = source.metadata().unwrap();
+        let (_, path) = orphan(root.path());
+        let (_, empty) = orphan(root.path());
+        for session in [&path, &empty] {
+            fs::write(session.join("recovery-meta.json"),serde_json::json!({
+                "original_source_media":source,"size":stat.len(),"has_audio":false,
+                "mtime_ns":stat.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64
+            }).to_string()).unwrap();
+        }
+        fs::copy(&source, path.join("restored.mp4")).unwrap();
+        fs::write(empty.join("restored.mp4"), []).unwrap();
+        let child = hinomo_core::background_command(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime::tests::private_startup_without_ffprobe_preserves_merged_video",
+            ])
+            .env(CHILD, root.path())
+            .env("PATH", root.path())
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        assert!(!empty.exists() && path.join("restored.mp4").is_file());
+    }
+
+    #[test]
+    fn private_recovery_is_anonymous_owned_exclusive_and_discardable() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("sensitive-name.mp4");
+        let (id, path) = orphan_parts(root.path(), &source);
+        fs::write(&source, b"source").unwrap();
+        let (_, legacy) = orphan_parts(root.path(), &root.path().join("gone.mp4"));
+        let (other, media) = orphan(root.path());
+        fs::write(media.join("intermediate.mkv"), b"media").unwrap();
+        let (_, empty) = orphan(root.path());
+        fs::write(empty.join("empty.lock"), []).unwrap();
+        fs::write(empty.join("dummy.txt"), b"dummy").unwrap();
+        let runtime = test_runtime(root.path());
+        assert!(!empty.exists() && !legacy.exists() && !media.exists());
+        let sessions = runtime.list_recoverable_private_sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        let json = serde_json::to_string(&sessions).unwrap();
+        assert!(!json.contains("sensitive-name") && !json.contains("attempt"));
+        let parts = sessions.iter().find(|s| s.session_id == id).unwrap();
+        assert_eq!(parts.kind, "kukkiri_parts");
+        assert_eq!((parts.completed_parts, parts.total_parts), (2, 3));
+        assert!(parts.total_bytes > 8 && parts.updated_epoch_s > 0 && parts.can_resume);
+        assert!(runtime
+            .resume_private_recovery_session(&other, None, None, |_| {})
+            .is_err());
+        for invalid in [
+            "..",
+            ".",
+            "a/b",
+            r"a\b",
+            &format!("../{id}"),
+            &format!(r"{id}\.."),
+        ] {
+            assert!(runtime.discard_private_recovery_session(invalid).is_err());
+            assert!(runtime
+                .resume_private_recovery_session(invalid, None, None, |_| {})
+                .is_err());
+        }
+        assert!(runtime
+            .list_recoverable_private_sessions()
+            .unwrap()
+            .iter()
+            .any(|s| s.session_id == id && s.can_resume));
+        let lease = runtime.acquire_recovery(&id).unwrap().unwrap();
+        assert!(runtime.discard_private_recovery_session(&id).is_err());
+        assert_eq!(
+            runtime.list_recoverable_private_sessions().unwrap().len(),
+            0
+        );
+        drop(lease);
+        assert!(runtime.discard_private_recovery_session(&id).unwrap());
+        assert!(!runtime.discard_private_recovery_session(&id).unwrap());
+        assert!(!runtime.discard_private_recovery_session(&other).unwrap());
+        assert!(!path.exists() && !media.exists() && source.is_file());
+    }
+
+    #[tokio::test]
+    async fn private_new_job_keeps_original_metadata_on_encoder_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let (runtime, id, dir) = failed_private_encode(&root, false).await;
+        assert!(runtime.discard_private_recovery_session(&id).unwrap());
+        assert!(!dir.exists() && root.path().join("media/first-original.mkv").is_file());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn private_compound_retry_preserves_contract_and_uses_original_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let (runtime, id, dir) = failed_private_encode(&root, true).await;
+        drop(runtime);
+        let meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("recovery-meta.json")).unwrap()).unwrap();
+        assert_eq!(meta["final_codec"], "h264");
+        assert_eq!(meta["expected_stage_count"], 3);
+        assert_eq!(meta["completed_stage_count"], 3);
+        assert!(meta["final_video_artifact"]
+            .as_str()
+            .unwrap()
+            .ends_with("upscale-tspan.mkv"));
+        let tracks = dir.join(meta["completed_subtitles"].as_str().unwrap());
+        assert!(tracks.is_file());
+        let mut runtime = test_runtime(root.path());
+        runtime.engine_command_overrides.clear();
+        let old = root.path().join("Synthetic-A");
+        let shim = root.path().join("encode.py");
+        fs::write(
+            &shim,
+            r#"
+import sys, subprocess
+args = sys.argv[1:]
+assert float(args[args.index("-ss")+1]) == 0.5 and float(args[args.index("-t")+1]) == 1
+args[args.index("h264_nvenc")] = "libx264"
+sys.exit(subprocess.call(["ffmpeg", *args]))
+"#,
+        )
+        .unwrap();
+        let encode = root.path().join("encode.cmd");
+        fs::write(
+            &encode,
+            format!(
+                "@echo off\r\n\"{}\" \"{}\" %*\r\n",
+                python_for_tests().display(),
+                shim.display()
+            ),
+        )
+        .unwrap();
+        runtime.media_tools = MediaTools::new(encode, "ffprobe");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let summary = runtime
+            .resume_private_recovery_session(
+                &id,
+                Some(old.to_string_lossy().into_owned()),
+                Some(true),
+                move |event| {
+                    tx.send(event).unwrap();
+                },
+            )
+            .unwrap();
+        assert_eq!(summary.codec, Some(NvencCodec::H264));
+        assert_eq!(
+            summary.stage_order,
+            [Stage::MosaicRestoration, Stage::Upscaling]
+        );
+        assert!(summary.output_directory.as_os_str().is_empty());
+        let event = loop {
+            let event = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if event.state != "running" {
+                break event;
+            }
+        };
+        assert_eq!(event.state, "completed", "{:?}", event.failure);
+        assert_eq!(event.outputs.len(), 2);
+        assert!(event
+            .outputs
+            .iter()
+            .all(|a| a.path.components().count() == 1));
+        let output = |ext: &str| {
+            root.path().join("media").join(
+                &event
+                    .outputs
+                    .iter()
+                    .find(|a| a.path.extension().is_some_and(|e| e == ext))
+                    .unwrap()
+                    .path,
+            )
+        };
+        let info = MediaTools::default().probe(&output("mp4")).unwrap();
+        assert_eq!((info.width, info.height), (320, 240));
+        assert_eq!(info.video_codec, "h264");
+        assert_eq!(info.audio_codecs, ["aac"]);
+        assert_eq!(info.subtitle_codecs, ["mov_text"]);
+        assert!(fs::read_to_string(output("srt")).unwrap().contains("-->"));
+        assert!(
+            !old.exists()
+                && !dir.exists()
+                && root.path().join("media/first-original.mkv").is_file()
+        );
+        assert!(runtime.sqlite.list_jobs().unwrap().is_empty());
+    }
+
+    async fn failed_private_encode(
+        root: &tempfile::TempDir,
+        compound: bool,
+    ) -> (AppRuntime, String, PathBuf) {
+        fs::create_dir(root.path().join("media")).unwrap();
+        let source = root.path().join("media/first-original.mkv");
+        assert!(hinomo_core::background_command("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x120:rate=24:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=2",
+                "-c:a",
+                "aac",
+                "-c:v",
+                "ffv1"
+            ])
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success());
+        let mut runtime = test_runtime(root.path());
+        runtime.media_tools = MediaTools::new(root.path().join("missing-encoder"), "ffprobe");
+        let script = r#"
+import sys, shutil, subprocess
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import hinomo_ipc
+session = hinomo_ipc.EngineSession()
+spec = session.receive_run()
+session.emit('ready')
+out = Path(spec['output_path'])
+work = out.parent / ".kukkiri-ltx-job"
+work.mkdir()
+assert (out.parent.parent / "recovery-meta.json").is_file()
+subprocess.run(["ffmpeg","-v","error","-i",spec["source_media"],"-an","-c:v","libx264",str(work/"restored.mp4")],check=True)
+subprocess.run(["ffmpeg","-v","error","-ss","0.5","-t","1","-i",spec["source_media"],"-an","-c:v","ffv1",str(out)], check=True)
+session.result(str(out))
+"#;
+        runtime.engine_command_overrides.insert(
+            MOSAIC_KUKKIRI_LTX_ENGINE_ID.into(),
+            EngineCommand {
+                program: python_for_tests(),
+                args: vec![
+                    "-c".into(),
+                    script.into(),
+                    test_engines_dir().join("sdk").into_os_string(),
+                ],
+            },
+        );
+        let mut input = serde_json::json!({
+            "source_path":source, "output_directory":root.path().join("out"),
+            "clip_range":{"start_ms":500,"end_ms":1500},
+            "private_mode":true, "stages":[{"stage":"mosaic_restoration","engine_id":MOSAIC_KUKKIRI_LTX_ENGINE_ID}]
+        });
+        if compound {
+            runtime.engine_command_overrides.insert(
+                STT_KOTOBA_WHISPER_ENGINE_ID.into(),
+                EngineCommand {
+                    program: python_for_tests(),
+                    args: vec![test_engines_dir()
+                        .join("stt-kotoba-whisper/entrypoint.py")
+                        .into_os_string()],
+                },
+            );
+            input["codec"] = serde_json::json!("h264");
+            input["stages"].as_array_mut().unwrap().push(serde_json::json!({
+                "stage":"upscaling", "engine_id":UPSCALE_TSPAN_ENGINE_ID, "scale":2,"dry_run_upscale":true
+            }));
+            input["subtitle"] = serde_json::json!({"stt_engine_id":STT_KOTOBA_WHISPER_ENGINE_ID,
+                "dry_run_stt":true, "write_srt":true,"soft_mux":true, "local_only":true});
+        }
+        let input = serde_json::from_value(input).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        runtime
+            .submit_job(input, move |event| {
+                tx.send(event).unwrap();
+            })
+            .unwrap();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if event.state != "running" {
+                assert_eq!(event.state, "failed");
+                break;
+            }
+        }
+        let sessions = runtime.list_recoverable_private_sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].kind, "kukkiri_restored");
+        assert!(!serde_json::to_string(&sessions)
+            .unwrap()
+            .contains("first-original"));
+        let dir = root
+            .path()
+            .join("data/private")
+            .join(&sessions[0].session_id);
+        let meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("recovery-meta.json")).unwrap()).unwrap();
+        assert_eq!(meta["has_audio"], true);
+        assert_eq!(
+            Path::new(meta["original_source_media"].as_str().unwrap()),
+            source.canonicalize().unwrap()
+        );
+        assert!(runtime.sqlite.list_jobs().unwrap().is_empty());
+        (runtime, sessions[0].session_id.clone(), dir)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn private_resume_forwards_checkpoint_and_cleans_after_publication() {
+        verify_private_audio_recovery(false).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn private_missing_audio_retains_restored_video_for_encode_only_retry() {
+        verify_private_audio_recovery(true).await;
+    }
+
+    #[cfg(windows)]
+    async fn verify_private_audio_recovery(drop_audio: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("private-original.mkv");
+        assert!(hinomo_core::background_command("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x120:rate=24:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=2",
+                "-c:a",
+                "aac",
+                "-c:v",
+                "ffv1"
+            ])
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success());
+        let (id, path) = orphan_parts(root.path(), &source);
+        let dir = path.join("attempt/.kukkiri-ltx-old");
+        let prepared = dir.join("nvdec_input.mp4");
+        assert!(hinomo_core::background_command("ffmpeg")
+            .args(["-v", "error", "-ss", "0.5", "-i"])
+            .arg(&source)
+            .args(["-t", "1", "-an", "-c:v", "libx264"])
+            .arg(&prepared)
+            .status()
+            .unwrap()
+            .success());
+        assert!(MediaTools::default()
+            .probe(&prepared)
+            .unwrap()
+            .audio_codecs
+            .is_empty());
+        let job = dir.join("restored.mp4.kukkiri-job/job.json");
+        let mut identity: serde_json::Value =
+            serde_json::from_slice(&fs::read(&job).unwrap()).unwrap();
+        identity["identity"]["source"] = serde_json::json!(prepared);
+        fs::write(job, identity.to_string()).unwrap();
+        let stat = source.metadata().unwrap();
+        let meta = dir.join("recovery-meta.json");
+        fs::write(&meta, serde_json::json!({
+            "original_source_media":source, "size":stat.len(),
+            "mtime_ns":stat.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64,
+            "clip_range":{"start_ms":500,"end_ms":1500}, "has_audio":true
+        }).to_string()).unwrap();
+        let mut runtime = test_runtime(root.path());
+        let script = r#"
+import sys, shutil
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import hinomo_ipc
+session = hinomo_ipc.EngineSession()
+spec = session.receive_run()
+session.emit('ready')
+params = spec['params']
+assert spec['private_mode'] and params['sensitivity'] == 'high'
+job = Path(params['resume_job_dir'])
+assert (job / 'part001.hevc').read_bytes() == b'data'
+assert Path(spec['source_media']).name == 'private-original.mkv'
+assert spec['clip_range'] == {'start_ms':500,'end_ms':1500}
+import subprocess
+restored = job.parent / "restored.mp4"
+shutil.copyfile(job.parent / "nvdec_input.mp4", restored)
+shutil.rmtree(job)
+subprocess.run(["ffmpeg","-v","error","-i",str(restored),"-c:v","ffv1",spec["output_path"]],check=True)
+session.result(spec['output_path'])
+"#;
+        runtime.engine_command_overrides.insert(
+            MOSAIC_KUKKIRI_LTX_ENGINE_ID.into(),
+            EngineCommand {
+                program: python_for_tests(),
+                args: vec![
+                    "-c".into(),
+                    script.into(),
+                    test_engines_dir().join("sdk").into_os_string(),
+                ],
+            },
+        );
+        let encode = root.path().join("encode.cmd");
+        let shim = root.path().join("encode.py");
+        fs::write(
+            &shim,
+            r#"
+import sys, subprocess
+from pathlib import Path
+args = sys.argv[1:]
+assert Path(args[args.index("-ss")+5]).name == "private-original.mkv", args
+assert float(args[args.index("-ss")+1]) == 0.5 and float(args[args.index("-t")+1]) == 1
+args[args.index("hevc_nvenc")] = "libx265"
+args[-1:-1] = ["-x265-params","pools=1:frame-threads=1:log-level=error"]
+if Path(__file__).with_suffix(".drop").exists():
+    args.insert(-1, "-an")
+sys.exit(subprocess.call(["ffmpeg", *args]))
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &encode,
+            format!(
+                "@echo off\r\n\"{}\" \"{}\" %*\r\n",
+                python_for_tests().display(),
+                shim.display()
+            ),
+        )
+        .unwrap();
+        runtime.media_tools = MediaTools::new(&encode, "ffprobe");
+        if drop_audio {
+            fs::write(shim.with_extension("drop"), []).unwrap();
+            let failed = run_private_recovery(&runtime, &id).await;
+            assert_eq!(failed.state, "failed");
+            assert!(failed.outputs.is_empty());
+            assert!(meta.is_file() && dir.join("restored.mp4").is_file());
+            assert!(!dir.join("restored.mp4.kukkiri-job").exists());
+            drop(runtime);
+            runtime = test_runtime(root.path());
+            runtime.media_tools = MediaTools::new(&encode, "ffprobe");
+            let list = runtime.list_recoverable_private_sessions().unwrap();
+            assert_eq!(list.len(), 1);
+            assert!(list[0].can_resume && list[0].kind == "kukkiri_restored");
+            fs::remove_file(shim.with_extension("drop")).unwrap();
+        }
+        let event = run_private_recovery(&runtime, &id).await;
+        assert_eq!(event.state, "completed", "{:?}", event.failure);
+        let output = &event.outputs[0].path;
+        assert_eq!(output.extension().unwrap(), "mp4");
+        let info = MediaTools::default().probe(output).unwrap();
+        assert_eq!(info.audio_codecs, ["aac"]);
+        assert!((info.duration_seconds - 1.0).abs() < 0.15);
+        assert!(runtime.sqlite.list_jobs().unwrap().is_empty());
+        assert!(!path.exists() && source.is_file());
+    }
+
+    #[cfg(windows)]
+    async fn run_private_recovery(runtime: &AppRuntime, id: &str) -> JobProgressEvent {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let summary = runtime
+            .resume_private_recovery_session(id, None, None, move |event| {
+                tx.send(event).unwrap();
+            })
+            .unwrap();
+        assert!(summary.private_mode && summary.source_media == "[private]");
+        assert_eq!(summary.output_directory, runtime.data_dir.join("outputs"));
+        assert!(!serde_json::to_string(&summary)
+            .unwrap()
+            .contains("private-original"));
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!serde_json::to_string(&event)
+                .unwrap()
+                .contains("private-original"));
+            if event.state != "running" {
+                return event;
+            }
+        }
     }
 
     #[test]

@@ -15,7 +15,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
-use tokio::process::Command;
 use uuid::Uuid;
 
 const ENGINE_PYTHON: &str = "3.12";
@@ -206,7 +205,7 @@ async fn extract_uv(
     } else {
         PathBuf::from("tar")
     };
-    let output = Command::new(tar)
+    let output = crate::background_command(tar)
         .arg("-xf")
         .arg(&archive_path)
         .arg("-C")
@@ -1275,7 +1274,7 @@ async fn run_uv(
     args: &[OsString],
     environment: &[(&str, &OsStr)],
 ) -> Result<(), InstallerError> {
-    let output = Command::new(uv)
+    let output = crate::background_command(uv)
         .args(args)
         .envs(environment.iter().copied())
         .env_remove("VIRTUAL_ENV")
@@ -1436,7 +1435,7 @@ else:
     fn make_directory_link(link: &Path, target: &Path) {
         #[cfg(windows)]
         {
-            let status = std::process::Command::new("cmd")
+            let status = hinomo_core::background_command("cmd")
                 .args(["/C", "mklink", "/J"])
                 .arg(link)
                 .arg(target)

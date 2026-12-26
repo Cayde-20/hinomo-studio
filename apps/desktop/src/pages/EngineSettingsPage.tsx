@@ -1,3 +1,4 @@
+import { HelpHint } from "../components/HelpHint";
 import { stageNames, useTranslation } from "../lib/language";
 import { useMemo, useState, type CSSProperties } from "react";
 import { Badge } from "@astryxdesign/core/Badge";
@@ -848,24 +849,24 @@ export default function EngineSettingsPage({
                                 </Text>
                                 {!engine.entrypoint && !engine.byob && <Text>{t("planned")}</Text>}
                                 {engine.non_commercial && <Badge label={t("noncommercial")} variant="warning" />}
-                                {engine.byob && <Text>BYOB</Text>}
+                                {engine.byob && <Text>BYOB <HelpHint topic="byobHint" /></Text>}
                               </HStack>
                               <Text type="body">
                                 {t("runtime")} · {t(engine.installed ? "installed" : "uninstalled")} · {formatBytes(engine.disk_bytes)}
                               </Text>
                               <Text type="body">
                                 {t("weights")} · {t(engine.weights_ready ? "ready" : engine.weights_bytes > 0 ? "incomplete" : "missing")}
-                                {" · " + formatBytes(engine.weights_bytes)}
+                                {" · " + formatBytes(engine.weights_bytes)} <HelpHint topic="weightsHint" />
                               </Text>
                               {engine.weights_note && <Text type="supporting">{engine.weights_note}</Text>}
                               {engine.id === "watermark-propainterx" && <Banner status="warning" title={t("license")} />}
                               <Text type="supporting" color="secondary">
                                 {engine.id} ·{" "}
                                 {t(stageNames[engine.stage])} · {t("minVram")}{" "}
-                                {engine.min_vram_mb} MB
+                                {engine.min_vram_mb} MB <HelpHint topic="vramHint" />
                               </Text>
                               <Text type="supporting" color="secondary">
-                                {t("engineLicense")} · {engine.license}
+                                {t("engineLicense")} · {engine.license} <HelpHint topic="licenseHint" />
                               </Text>
                               {engine.byob_path && (
                                 <Text type="supporting" color="secondary">
