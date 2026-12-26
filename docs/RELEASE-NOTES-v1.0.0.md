@@ -4,7 +4,7 @@ Windows 11 x64용 무설치 ZIP으로 배포한다. 모자이크 복원, 워터�
 
 ## 다운로드와 무결성 확인
 
-최종 ZIP 크기는 7,048,436바이트이며 SHA-256은 `190585171abcf8b88e227c63076d2fd3baafa2914ae8bb681e29ab26f0135c16`이다.
+최종 ZIP 크기는 7,048,271바이트이며 SHA-256은 `ccfd2327a60ef735e1969d4b00684c83a70c4d662e873680586117853e407794`이다.
 
 - `HinomoStudio-v1.0.0-windows-x64-portable.zip`에는 실행 파일, 엔진 어댑터 11개, 공용 SDK 파일, README.md, README.ko.md, LICENSE, NOTICE, THIRD-PARTY-NOTICES.md가 포함된다.
 - `HinomoStudio-v1.0.0-windows-x64-portable.zip.sha256`에는 소문자 SHA-256과 ZIP 파일명이 공백 두 칸으로 구분되어 있다.

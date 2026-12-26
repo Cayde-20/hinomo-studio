@@ -1,23 +1,23 @@
 # Third-Party Notices
 
-Hinomo Studio의 코어와 자체 엔진 어댑터는 [Apache-2.0](LICENSE)으로 배포한다. [NOTICE](NOTICE)는 프로젝트의 저작권과 제3자 고지 위치를 안내한다. 아래의 제3자 구성요소에는 각각 명시한 조건이 적용된다.
+Hinomo Studio distributes its core and in-house engine adapters under the [Apache License, Version 2.0](LICENSE). The [NOTICE](NOTICE) file identifies the project's copyright and points to the third-party notices. Each third-party component below is subject to the terms listed for it.
 
 ## Core Runtime Dependencies (Rust & Frontend)
 
-Windows x64용 `hinomo-desktop`의 `custom-protocol` 빌드를 기준으로 감사했다. Rust는 잠금 파일과 Cargo 메타데이터에서 Windows MSVC 대상의 일반 의존성을 추적했다. 프론트엔드는 `package-lock.json`과 Vite가 실제로 출력한 JavaScript, CSS 및 글꼴을 대조했다.
+The audit covered the Windows x64 build of `hinomo-desktop` with the `custom-protocol` feature enabled. For Rust, we traced normal dependencies for the Windows MSVC target using the lockfile and Cargo metadata. For the frontend, we checked `package-lock.json` against the JavaScript, CSS, and fonts that Vite emitted.
 
-| 범위 | 수량 | 감사 결과 |
+| Scope | Count | Audit findings |
 |---|---:|---|
-| Rust 런타임 | 196개 외부 크레이트 | 작업공간 4개와 빌드·개발 전용 의존성, 절차 매크로를 제외한 패키지 버전 수 |
-| 프론트엔드 | Vite 독립 모듈 14개 + `@stylexjs/stylex` 내부 포함 구성요소 1개(`styleq 0.2.1`) | 독립 모듈은 MIT 10개, MIT 또는 Apache-2.0 2개, BSD-3-Clause 1개, ISC 1개다. `styleq`는 MIT다. |
-| 글꼴 | Figtree 8개 WOFF2 파일 | SIL Open Font License 1.1 |
-| Windows 네이티브 구성요소 | WebView2 정적 로더 | Microsoft SDK 구성요소로 별도 고지 |
+| Rust runtime | 196 external crates | Counts distinct package versions, excluding the 4 workspace crates, build-only and development-only dependencies, and procedural macros. |
+| Frontend | 14 independent Vite modules plus `styleq 0.2.1` bundled with `@stylexjs/stylex` and `tslib` bundled with `@tauri-apps/api` | Of the independent modules, 10 use MIT, 2 offer a choice of MIT or Apache-2.0, 1 uses BSD-3-Clause, and 1 uses ISC. `styleq` uses MIT. |
+| Fonts | 8 Figtree WOFF2 files | SIL Open Font License 1.1 |
+| Native Windows components | WebView2 static loader | Covered by a separate notice for the Microsoft SDK component. |
 
-Rust와 npm의 패키지 선언에서 GPL, AGPL, 독점 라이선스는 각각 0건이다. Rust 런타임에는 파일 단위 카피레프트인 MPL-2.0 크레이트 1개가 있다. Rust의 나머지 195개와 npm 독립 모듈 14개 및 `styleq`는 허용적 라이선스 또는 그 선택지를 제공한다. `OR`는 선택 가능한 조건이고 `AND`는 함께 적용되는 조건이다. 이 집계는 패키지 의존성 기준이며 링커가 실제로 남긴 코드의 심볼 수와 구분한다.
+The Rust and npm package declarations list 0 GPL, 0 AGPL, and 0 proprietary licenses. One Rust runtime crate, `option-ext 0.2.0`, uses MPL-2.0, which applies copyleft at the file level. The other 195 Rust crates, the 14 independent npm modules, and `styleq` each offer at least one permissive license. `OR` indicates a choice of licenses. `AND` means all listed terms apply together. These counts reflect package dependencies. The number of symbols retained by the linker is a separate measure.
 
 ### Rust
 
-| 구성요소 | 버전 | 라이선스 |
+| Component | Version | License |
 |---|---|---|
 | Tauri, Tauri Runtime | 2.13.1 | Apache-2.0 OR MIT |
 | Tauri Runtime Wry, Wry | 2.14.0, 0.58.2 | Apache-2.0 OR MIT |
@@ -25,57 +25,57 @@ Rust와 npm의 패키지 선언에서 GPL, AGPL, 독점 라이선스는 각각 0
 | Tokio, tokio-util | 1.55.0, 0.7.20 | MIT |
 | Serde, serde_json | 1.0.230, 1.0.157 | MIT OR Apache-2.0 |
 | rusqlite, libsqlite3-sys | 0.32.1, 0.30.1 | MIT |
-| SQLite | 3.46.0 | 퍼블릭 도메인. rusqlite의 `bundled` 기능으로 C 소스를 컴파일한다. |
+| SQLite | 3.46.0 | Public domain. The `bundled` feature of `rusqlite` compiles the C source code. |
 | ring, rustls | 0.17.14, 0.23.49 | Apache-2.0 AND ISC, Apache-2.0 OR ISC OR MIT |
 | webpki-roots | 1.0.12 | CDLA-Permissive-2.0 |
 | option-ext | 0.2.0 | MPL-2.0 |
 
-`option-ext`는 `tauri → dirs → dirs-sys`를 거쳐 사용한다. 수정하지 않은 해당 버전의 [소스 아카이브](https://static.crates.io/crates/option-ext/option-ext-0.2.0.crate)와 [소스 열람 페이지](https://docs.rs/crate/option-ext/0.2.0/source/)에서 MPL 적용 파일을 받을 수 있다. MPL-2.0 원문은 아래에 수록했다.
+Hinomo Studio uses `option-ext` through `tauri → dirs → dirs-sys`. The MPL-covered files are available in the [source archive](https://static.crates.io/crates/option-ext/option-ext-0.2.0.crate) and the [source browser](https://docs.rs/crate/option-ext/0.2.0/source/) for the unmodified release. The full text of MPL-2.0 appears below.
 
-`webview2-com`과 `webview2-com-sys` 0.39.1의 Rust 바인딩은 MIT다. MSVC 대상은 Microsoft Edge WebView2 SDK의 `WebView2LoaderStatic.lib`를 정적으로 연결한다. 이 네이티브 로더의 조건은 Rust 바인딩과 구분한다. WebView2 Runtime은 사용자가 설치한 환경에서 제공된다. [Microsoft WebView2 정적 연결 안내](https://learn.microsoft.com/en-us/microsoft-edge/webview2/how-to/static) · [WebView2 SDK](https://www.nuget.org/packages/Microsoft.Web.WebView2)
+The Rust bindings `webview2-com` and `webview2-com-sys` (both version 0.39.1) use MIT. The MSVC build statically links `WebView2LoaderStatic.lib` from the Microsoft Edge WebView2 SDK. Separate terms apply to this native loader and the Rust bindings. The user's system supplies the installed WebView2 Runtime. [Microsoft guide to static linking with WebView2](https://learn.microsoft.com/en-us/microsoft-edge/webview2/how-to/static) · [WebView2 SDK](https://www.nuget.org/packages/Microsoft.Web.WebView2)
 
 ### Frontend
 
-| 패키지 | 버전 | 라이선스 |
+| Package | Version | License |
 |---|---|---|
 | React, React DOM, Scheduler | 19.3.1, 19.3.1, 0.28.0 | MIT |
 | @astryxdesign/core, @astryxdesign/theme-neutral | 0.7.29 | MIT · Meta Open Source |
 | @stylexjs/stylex | 0.19.2 | MIT · Meta Platforms, Inc. and affiliates |
-| styleq (`@stylexjs/stylex` 내부 번들) | 0.2.1 | MIT · Nicolas Gallagher |
+| styleq (bundled with `@stylexjs/stylex`) | 0.2.1 | MIT · Nicolas Gallagher |
 | @heroicons/react | 2.2.0 | MIT · Tailwind Labs, Inc. |
 | @tauri-apps/api, @tauri-apps/plugin-dialog | 2.13.0, 2.9.0 | MIT OR Apache-2.0 |
 | @formatjs/fast-memoize, @formatjs/icu-messageformat-parser, @formatjs/icu-skeleton-parser | 3.1.7, 3.5.18, 2.1.11 | MIT |
 | intl-messageformat | 11.2.15 | BSD-3-Clause |
 | lucide-react | 1.96.0 | ISC |
 
-`@tauri-apps/api` 배포 파일에는 Microsoft의 `tslib` 보조 함수도 포함된다. 이 코드는 독립 npm 모듈 집계에 포함되지 않으며 원본 허가문을 아래에 수록했다.
+The `@tauri-apps/api` distribution also includes helper functions from Microsoft's `tslib`. These functions are excluded from the count of independent npm modules. The original permission notice appears below.
 
-Astryx Neutral 테마에 포함된 Figtree 글꼴의 저작권은 The Figtree Project Authors에 있다. 글꼴의 OFL 1.1 원문을 아래에 수록했다. [Astryx](https://github.com/meta/astryx/blob/main/LICENSE) · [StyleX](https://github.com/meta/stylex/blob/main/LICENSE)
+The Figtree Project Authors hold the copyright to the Figtree fonts included in the Astryx Neutral theme. The full text of OFL 1.1 appears below. [Astryx](https://github.com/meta/astryx/blob/main/LICENSE) · [StyleX](https://github.com/meta/stylex/blob/main/LICENSE)
 
-## 선택형 엔진과 모델
+## Optional Engines and Models
 
-카탈로그 13개 항목 중 11개는 자체 실행 어댑터를 제공한다. 설치기는 사용자가 엔진을 선택하고 이용 조건에 동의한 뒤 독립 Python 환경에 해당 의존성을 설치한다. 모델 가중치는 선택한 기능의 설치 또는 실행 시 필요에 따라 다운로드한다. 외부 코드와 모델은 아래 조건에 따르며, 가중치와 NVIDIA RTX Video SDK는 ZIP에 포함되지 않는다.
+Hinomo Studio provides its own execution adapters for 11 of the 13 catalog entries. After the user selects an engine and accepts its terms, the installer sets up the engine’s dependencies in an isolated Python environment. Hinomo Studio downloads model weights as needed when the user installs or runs the selected feature. The terms below apply to external code and models. The ZIP excludes model weights and the NVIDIA RTX Video SDK.
 
-| 엔진 | 업스트림 및 이용 조건 |
+| Engine | Upstream projects and terms of use |
 |---|---|
-| LaMa | [LaMa](https://github.com/advimman/lama) 및 `simple-lama-inpainting` 0.1.0. 카탈로그 기준 Apache-2.0. |
-| ProPainterX | [Zarxrax/ProPainterX](https://github.com/Zarxrax/ProPainterX) 외부 체크아웃. S-Lab License 1.0, 비상업 용도에 명시적으로 동의한 경우에만 사용한다. |
-| DiffuEraser | Apache-2.0. 어댑터는 `diffusers` 0.29.2로 사용자가 지정한 모델 디렉터리를 읽는다. |
+| LaMa | [LaMa](https://github.com/advimman/lama) and `simple-lama-inpainting` 0.1.0. The catalog lists Apache-2.0. |
+| ProPainterX | External checkout of [Zarxrax/ProPainterX](https://github.com/Zarxrax/ProPainterX). S-Lab License 1.0. Use requires explicit agreement to the non-commercial use restriction. |
+| DiffuEraser | Apache-2.0. The adapter uses `diffusers` 0.29.2 to load the model from the directory specified by the user. |
 | kukkiri kiyo-v4 | [treehog2/kukkiri](https://github.com/treehog2/kukkiri). GPL-3.0-only AND Apache-2.0. |
-| kukkiri kiyo-ltx-v1.2 | kukkiri 및 [LTX-2](https://github.com/Lightricks/LTX-2). GPL-3.0-only AND Apache-2.0. 가중치에는 LTX-2.x Community License가 적용된다. |
-| lada BasicVSR++ | AGPL-3.0. 계획 항목으로 실행 어댑터가 없다. |
-| TSPAN | [spandrel](https://github.com/chaiNNer-org/spandrel) MIT. 기본 2×·4× 가중치는 Apache-2.0으로 표시한다. |
-| FlashVSR+ | [OpenImagingLab/FlashVSR_Plus](https://github.com/OpenImagingLab/FlashVSR_Plus) Apache-2.0. [가중치](https://huggingface.co/ruchangyao/FlashVSR_plus)는 별도 모델 저장소에서 가져온다. |
-| SeedVR2 3B FP8, 7B | [NumZ 실행기](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler) Apache-2.0. [NumZ](https://huggingface.co/numz/SeedVR2_comfyUI) 및 7B FP8용 [AInVFX](https://huggingface.co/AInVFX/SeedVR2_comfyUI) 가중치는 각 모델의 조건을 따른다. |
-| NVIDIA RTX Video SDK | Windows BYOB. NVIDIA 독점 SDK는 사용자가 직접 확보해 로컬 설치 경로를 등록한다. |
-| Kotoba-Whisper | [faster-whisper](https://github.com/SYSTRAN/faster-whisper) MIT. [Kotoba-Whisper v2.0](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0-faster) 모델 조건이 별도로 적용된다. |
-| WhisperX | [WhisperX](https://github.com/m-bain/whisperX) BSD-2-Clause. 기본 `large-v3`와 음성 구간 탐지 모델은 각각의 조건을 따른다. |
+| kukkiri kiyo-ltx-v1.2 | kukkiri and [LTX-2](https://github.com/Lightricks/LTX-2). GPL-3.0-only AND Apache-2.0. The LTX-2.x Community License applies to the weights. |
+| lada BasicVSR++ | AGPL-3.0. This planned entry has no execution adapter. |
+| TSPAN | [spandrel](https://github.com/chaiNNer-org/spandrel) uses MIT. The default 2× and 4× weights are listed under Apache-2.0. |
+| FlashVSR+ | [OpenImagingLab/FlashVSR_Plus](https://github.com/OpenImagingLab/FlashVSR_Plus) uses Apache-2.0. The [weights](https://huggingface.co/ruchangyao/FlashVSR_plus) come from a separate model repository. |
+| SeedVR2 3B FP8, 7B | The [NumZ runner](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler) uses Apache-2.0. The [NumZ](https://huggingface.co/numz/SeedVR2_comfyUI) weights and the [AInVFX](https://huggingface.co/AInVFX/SeedVR2_comfyUI) weights for 7B FP8 are subject to their respective model terms. |
+| NVIDIA RTX Video SDK | Windows BYOB. Users obtain NVIDIA's proprietary SDK separately and register its local installation path. |
+| Kotoba-Whisper | [faster-whisper](https://github.com/SYSTRAN/faster-whisper) uses MIT. Separate terms apply to the [Kotoba-Whisper v2.0](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0-faster) model. |
+| WhisperX | [WhisperX](https://github.com/m-bain/whisperX) uses BSD-2-Clause. The default `large-v3` model and the voice activity detection model each have their own terms. |
 
-ProPainterX 자동 탐지는 [Florence-2-base](https://huggingface.co/microsoft/Florence-2-base)와 OCR을 지원한다. Florence-2의 MIT 표기는 프로젝트의 M5 고지 기준이다. RapidOCR ONNX Runtime과 선택형 EasyOCR의 코드 및 탐지 가중치는 각 프로젝트의 조건을 따른다. FFmpeg, NVIDIA 드라이버, CUDA 구성요소와 `uv`는 외부 실행 환경 또는 온디맨드 설치에 속한다.
+ProPainterX supports automatic detection with [Florence-2-base](https://huggingface.co/microsoft/Florence-2-base) and optical character recognition (OCR). The project's M5 notice lists Florence-2 under MIT. The code and detection weights for RapidOCR ONNX Runtime and optional EasyOCR are subject to each project's terms. FFmpeg, NVIDIA drivers, CUDA components, and `uv` are part of the external runtime environment or are installed on demand.
 
-## Runtime inventory / 런타임 전체 목록
+## Runtime Inventory
 
-Rust의 라이선스 표기는 같은 선택 조건의 순서와 구분자를 통일했다. 버전별 출처는 각 크레이트의 crates.io 링크에서 확인할 수 있다.
+The Rust inventory uses consistent ordering and separators for equivalent license choices. Each crate's crates.io link identifies the source for the listed version.
 
 | License | Count | Crates |
 |---|---:|---|

@@ -86,7 +86,7 @@ cargo test -p hinomo-desktop --test m2_e2e_real_lama -- --ignored --nocapture
 
 `powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1 -SkipFrontendBuild`도 종료 코드 0으로 통과했다. 두 실행에서 Astryx doctor 결과는 통과 27건, 경고 1건, 실패 0건, 정보 10건이다. 경고는 PATH에서 찾은 Astryx 실행 파일에 관한 것이다. Vite는 500 kB 초과 번들 청크, Cargo는 실행 파일과 라이브러리의 PDB 파일명 충돌을 경고했다. PDB는 ZIP에 포함되지 않았다.
 
-- `dist/release/HinomoStudio-v1.0.0-windows-x64-portable.zip`은 7,048,436바이트다. SHA-256은 `190585171abcf8b88e227c63076d2fd3baafa2914ae8bb681e29ab26f0135c16`이며 동봉한 `.sha256`과 일치한다.
+- `dist/release/HinomoStudio-v1.0.0-windows-x64-portable.zip`은 7,048,271바이트다. SHA-256은 `ccfd2327a60ef735e1969d4b00684c83a70c4d662e873680586117853e407794`이며 동봉한 `.sha256`과 일치한다.
 - 빌드 직후, 스테이징 및 새 임시 폴더에 압축 해제한 실행 파일에서 사용자 홈, 계정명, 프로필 폴더명과 저장소·워크트리 절대 경로를 검사했다. ASCII와 UTF-16LE 모두 각 0건이다.
 - 압축 해제본에서 실행 파일, 엔진 11개의 진입점과 프로젝트 파일, 공용 SDK 파일 4개, LaMa 잠금 파일, 문서 5개를 확인했다. 총 33개 파일이 허용 목록과 일치했고 테스트 파일, 캐시, 가상환경, 모델 가중치는 0건이다.
 - 휴대용 모드의 TSPAN 경로 회귀 테스트에서 앱과 Python 엔진이 동일한 가중치 파일을 조회했다. Vite 독립 모듈 14개와 StyleX 내부 `styleq`의 고지를 대조하고 Tauri API의 `tslib` 허가문도 포함했다.
