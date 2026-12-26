@@ -77,6 +77,7 @@ fn repository_path(relative: &str) -> PathBuf {
 
 fn engine_cmd(relative: &str) -> EngineCommand {
     EngineCommand {
+        env: Default::default(),
         program: python(),
         args: vec![repository_path(relative).into_os_string()],
     }
@@ -501,6 +502,7 @@ runpy.run_path({target:?}, run_name="__main__")
         stages: vec![
             VideoStageSpec::watermark_lama(
                 EngineCommand {
+                    env: Default::default(),
                     program: python(),
                     args: vec![stage1_wrapper.into_os_string()],
                 },
@@ -513,6 +515,7 @@ runpy.run_path({target:?}, run_name="__main__")
             .unwrap(),
             VideoStageSpec::mosaic_kukkiri_kiyo_v4(
                 EngineCommand {
+                    env: Default::default(),
                     program: python(),
                     args: vec![stage2_wrapper.into_os_string()],
                 },
@@ -746,6 +749,7 @@ raise SystemExit(module.run(session, module.parse_request(spec)))
             Stage::Upscaling,
             UPSCALE_TSPAN_ENGINE_ID,
             EngineCommand {
+                env: Default::default(),
                 program: python(),
                 args: vec![oom_wrapper.into_os_string()],
             },
@@ -866,6 +870,7 @@ runpy.run_path({target:?}, run_name="__main__")
             .unwrap(),
             VideoStageSpec::mosaic_kukkiri_kiyo_v4(
                 EngineCommand {
+                    env: Default::default(),
                     program: python(),
                     args: vec![stage2_wrapper.into_os_string()],
                 },

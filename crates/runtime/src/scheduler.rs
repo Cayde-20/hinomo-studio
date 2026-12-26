@@ -28,7 +28,7 @@ use hinomo_core::{
 use hinomo_media::{ArtifactExpectation, MediaTools, NvencCodec};
 use serde_json::{Map, Value};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     ffi::OsString,
     fs, io,
     num::{NonZeroU32, NonZeroUsize},
@@ -459,6 +459,15 @@ impl Scheduler {
         job_id: &str,
         options: SubmitOptions,
     ) -> Result<JobHandle, SchedulerError> {
+        self.resume_job_with_env(job_id, options, &BTreeMap::new())
+    }
+
+    pub fn resume_job_with_env(
+        &self,
+        job_id: &str,
+        options: SubmitOptions,
+        engine_env: &BTreeMap<OsString, OsString>,
+    ) -> Result<JobHandle, SchedulerError> {
         let guard = self.inner.try_claim_job(job_id)?;
         let stored = self
             .inner
@@ -484,6 +493,7 @@ impl Scheduler {
                     stage_id: stage.stage_id,
                     engine_id: stage.engine_id,
                     command: EngineCommand {
+                        env: engine_env.clone(),
                         program: stage.program,
                         args: stage.args,
                     },
@@ -2624,6 +2634,7 @@ mod tests {
             )
             .unwrap(),
             engine_command: EngineCommand {
+                env: Default::default(),
                 program: "python".into(),
                 args: Vec::new(),
             },

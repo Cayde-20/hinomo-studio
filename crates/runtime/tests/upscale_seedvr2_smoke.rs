@@ -57,6 +57,7 @@ fn repository_path(relative: &str) -> PathBuf {
 
 fn engine_command(engine_id: &str) -> EngineCommand {
     EngineCommand {
+        env: Default::default(),
         program: python(),
         args: vec![repository_path(&format!("engines/{engine_id}/entrypoint.py")).into_os_string()],
     }

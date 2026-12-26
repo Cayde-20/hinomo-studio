@@ -1,50 +1,296 @@
-# Hinomo Studio
+<p align="center">
+  <img src="docs/assets/icon.svg" width="112" alt="Hinomo Studio">
+</p>
 
-Hinomo Studio는 로컬 영상 복원, 워터마크 제거, 업스케일링 및 자막 번역을 한곳에서 처리하기 위한 오픈소스 데스크톱 워크벤치다. Windows 11 및 NVIDIA CUDA를 우선 대상으로 하며 Linux CUDA 호환 구조를 유지한다.
+<h1 align="center">Hinomo Studio</h1>
 
-## 주요 기능
+<p align="center">Restore, upscale and subtitle video on your own GPU.</p>
 
-- 불변 Source Media와 선택적 Clip Range, 사용자가 조정하는 Stage Order(기본 워터마크 제거 → 모자이크 복원 → 업스케일링).
-- 별도 Python 환경에서 실행되는 교체 가능한 Engine, FFV1 Checkpoint 기반 재개와 NVENC Output Artifact 및 오디오 패스스루.
-- Mask Region·Mask Preset과 1~5초 Preview Sample로 복원 품질을 확인하는 데스크톱 워크벤치.
-- Subtitle Track, 원격·로컬 Translation Profile, Term Dictionary, 청크 단위 로컬 폴백 및 Private Mode.
+<p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a></p>
 
-M1은 Rust 실행 기반, IPC 계약, 모의 Engine, 카탈로그와 프로세스 감독·분할 큐·SQLite·Keyring·Private Mode 실행 경계를 제공한다. 기본 산출물 검증은 `NonEmptyFile`(할당된 경로의 비어 있지 않은 일반 파일)이며, `Media` 검증을 지정하면 FFprobe 메타데이터까지 확인한다. 실제 AI Engine 설치 및 복원 파이프라인과 Tauri/Astryx UI는 이후 마일스톤에서 통합한다.
+<p align="center">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v1.0.0-2563eb">
+  <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-16804b">
+  <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078d4">
+  <img alt="GPU" src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-76b900">
+  <img alt="UI" src="https://img.shields.io/badge/UI-EN%20%7C%20KO%20%7C%20ZH-7654c4">
+</p>
 
-## Hardware Tier
+The portable ZIP includes both guides and the license files. Screenshots and source links are available in the GitHub repository.
 
-M1은 가용 MiB 기준 Hardware Tier 판별과 Engine 카탈로그 기본 파라미터 적용, 작업별 VRAM 실행 가드를 제공한다. Hardware Tier별 프리셋의 자동 선택 및 실제 Engine 연결은 M3a에서 구현한다. 아래 값은 예정된 등급별 설정 기준이다.
+## Screenshots
 
-| 가용 GPU 메모리 | Hardware Tier | 용도 |
-|---|---|---|
-| 8,000 MiB 미만 | 8GB 미만 | 메모리 제한 및 실행 가드 적용 |
-| 8,000–11,999 MiB | 8GB | 저메모리 설정 |
-| 12,000–15,999 MiB | 12GB | 타일링 및 제한 배치 |
-| 16,000–23,999 MiB | 16GB | SeedVR2 3B FP8 기본 VAE 타일 512, 배치 5, BlockSwap 0 |
-| 24,000 MiB 이상 | 24GB+ | 지원 Engine의 더 큰 배치·타일 설정 |
+These captures use the actual frontend with simulated desktop responses and an original synthetic scene. The comparison illustrates the UI using two generated frames.
 
-## 개발 시작
+![Workbench](docs/assets/screenshot-workbench.png)
 
-Rust/Cargo와 Python 3.12를 설치한다. 미디어 실측 테스트에는 FFmpeg 및 FFprobe가 PATH에 있어야 하며, NVIDIA NVENC를 지원하는 GPU와 드라이버가 필요하다.
+**Workbench** · A 12-second synthetic clip with a mask, media metadata and the Balanced preset.
 
-```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-python tests/fixtures/mock_engine.py
+![Split Compare](docs/assets/screenshot-split-compare.png)
+
+**Split Compare** · The left half shows the clean synthetic frame. The right half shows the same frame with a test mark.
+
+![Engine Settings](docs/assets/screenshot-engines.png)
+
+**Engine Settings** · The catalog shows minimum VRAM, license terms and the ProPainterX non-commercial restriction.
+
+## Key Features
+
+| Feature | What you can do |
+|---|---|
+| Mosaic restoration | Choose a kukkiri model and adjust sensitivity. |
+| Watermark removal | Draw a mask or use ProPainterX detection and keep zones. |
+| Upscaling | Choose an engine and adjust tile size or batch settings. |
+| Subtitles and translation | Transcribe speech, translate subtitle tracks and apply a glossary. A configured local profile can retry failed remote chunks. |
+| Media pipeline | Reorder stages, select a clip and compare a 1–5 second sample. Resume from lossless FFV1 checkpoints and export with NVENC and original audio passthrough. |
+| Private mode | Keep source paths out of persistent history, require per-job approval for remote translation and recover valid sessions anonymously after a crash. |
+| Power control | Optionally sleep or shut down after the queue finishes. The default 60-second countdown is cancellable. |
+| Interface and presets | Switch between English, Korean and Chinese. Use help, tooltips and presets based on VRAM and system RAM. |
+
+## Quick Start (Portable ZIP)
+
+Use Windows 11 x64 with an NVIDIA CUDA GPU and driver, Microsoft Edge WebView2 Runtime, and `ffmpeg` and `ffprobe` on PATH. Video export requires NVENC support in both the GPU and FFmpeg. GPU detection uses `nvidia-smi`.
+
+1. Download the ZIP and its `.sha256` file into the same folder. Run the following in PowerShell and continue only if it prints `True`.
+
+```powershell
+$zip = 'HinomoStudio-v1.0.0-windows-x64-portable.zip'
+$hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+(Get-Content -LiteralPath "$zip.sha256" -Raw).TrimEnd() -ceq "$hash  $zip"
 ```
 
-Cargo Workspace는 `hinomo-core`, `hinomo-media`, `hinomo-runtime`, `hinomo-desktop` 네 크레이트로 구성된다. Core는 순수 도메인 정책을 소유하고 Runtime은 실행을, Media는 미디어 도구를, Desktop은 UI 진입점을 담당한다. 외부 AI Engine은 별도 프로세스와 엔진별 격리 환경으로 연결한다.
+2. Extract the entire ZIP to a writable directory. Keep `engines/` beside `hinomo-desktop.exe`. For portable storage, create an empty file named `portable.txt` beside the executable before starting it.
+3. Run `hinomo-desktop.exe`. In Engine Settings, select an engine, review its terms and consent to installation. The installer uses `uv` from PATH or downloads and checks it automatically. Engine setup requires internet access and disk space.
 
-## 문서
+### Data location
 
-- [도메인 용어집](GLOSSARY.md)
-- [아키텍처 및 마일스톤](docs/ARCHITECTURE.md)
-- [IPC v1 계약](docs/IPC.md)
-- [Engine 카탈로그](catalog/engines.toml)
-- [Architecture Decision Records](docs/adr/)
-- [M0 위험 조사 및 실측 결과](docs/M0-RISK-MATRIX.md)
-- [제3자 라이선스 고지](THIRD-PARTY-NOTICES.md)
+The application uses the first matching rule at startup. Changing the location does not move existing data.
 
-## 라이선스
+| Priority | Condition | Location |
+|---|---|---|
+| 1 | Non-empty `HINOMO_DATA_DIR` | Specified path |
+| 2 | Regular file `portable.txt` next to the executable | `data/` next to the executable |
+| 3 | Windows default | `%LOCALAPPDATA%\HinomoStudio` |
 
-Hinomo Studio 코어는 [Apache License 2.0](LICENSE)으로 배포된다. 별도 프로세스의 AI Engine 코드와 모델 가중치는 각 원저작자 라이선스를 따르며 개별 다운로드로 제공한다. NVIDIA RTX Video SDK는 선택적 BYOB(사용자 직접 확보·설치) 방식으로 연동한다. 독점 바이너리와 모델 가중치는 저장소에 포함하지 않는다.
+This directory holds SQLite data, engine environments, working files and private sessions. For regular jobs, choose an output folder or the source directory. The app uses `<data_dir>/outputs` as a fallback when recovering a private session without a destination.
+
+The app passes the absolute data directory to engine processes as `HINOMO_DATA_DIR`, but external Python libraries such as Hugging Face and Torch may use their own default cache directories.
+
+## Architecture
+
+The frontend submits jobs through asynchronous Tauri commands. The scheduler controls GPU access and supervises isolated engine processes. The media layer handles decoding and export.
+
+```mermaid
+flowchart LR
+    UI["React + Astryx"] -->|"Async IPC"| Tauri["Tauri commands"]
+    Tauri --> Scheduler
+    subgraph Runtime["Rust runtime"]
+        Scheduler["Scheduler"] --> Gate["GpuGate"]
+        Scheduler --> Privacy["Privacy and recovery"]
+        Scheduler --> Core["Core job rules"]
+    end
+    Gate -->|"IPC v1"| Engines["Isolated Python engine subprocesses"]
+    Scheduler --> Media["Media pipeline"]
+    Media --> FFmpeg["FFprobe / FFmpeg / NVENC"]
+    Engines -->|"Progress and results"| Scheduler
+    Scheduler -->|"Events"| Tauri
+    Tauri --> UI
+```
+
+[Architecture guide](docs/ARCHITECTURE.md) · [Engine IPC](docs/IPC.md) · [Privacy](docs/adr/0008-privacy-keyring-and-ephemeral-previews.md)
+
+## Project Directory Structure
+
+Repository layout, with repeated engine files and test cases grouped by directory.
+
+```text
+Hinomo Studio/
+|-- apps/
+|   `-- desktop/
+|       |-- src/
+|       |   |-- components/
+|       |   |-- lib/
+|       |   |   `-- __tests__/
+|       |   |-- pages/
+|       |   |-- App.tsx
+|       |   `-- main.tsx
+|       |-- src-tauri/
+|       |   |-- capabilities/
+|       |   |-- src/
+|       |   |   |-- lib.rs
+|       |   |   |-- main.rs
+|       |   |   `-- runtime.rs
+|       |   |-- tests/
+|       |   |-- build.rs
+|       |   |-- Cargo.toml
+|       |   `-- tauri.conf.json
+|       |-- tests/
+|       |-- astryx-themes.ts
+|       |-- index.html
+|       |-- package.json
+|       |-- package-lock.json
+|       |-- tsconfig.json
+|       `-- vite.config.ts
+|-- catalog/
+|   `-- engines.toml
+|-- contracts/
+|   `-- ipc-v1.schema.json
+|-- crates/
+|   |-- core/
+|   |   |-- Cargo.toml
+|   |   `-- src/                 (domain, ipc, job, translation)
+|   |-- media/
+|   |   |-- Cargo.toml
+|   |   |-- src/
+|   |   `-- tests/
+|   `-- runtime/
+|       |-- Cargo.toml
+|       |-- src/                 (catalog, installer, keyring, persistence,
+|       |                         pipeline, power, privacy, scheduler,
+|       |                         supervisor, translate)
+|       `-- tests/
+|-- docs/
+|   |-- adr/
+|   |-- assets/
+|   |-- ARCHITECTURE.md
+|   |-- IPC.md
+|   |-- LINUX-CUDA-COMPAT.md
+|   |-- M0-RISK-MATRIX.md
+|   |-- M6-RELEASE-CHECKLIST.md
+|   `-- RELEASE-NOTES-v1.0.0.md
+|-- engines/
+|   |-- mosaic-kukkiri-kiyo-ltx-v12/
+|   |-- mosaic-kukkiri-kiyo-v4/
+|   |-- sdk/
+|   |   |-- hinomo_ipc.py
+|   |   |-- seedvr2_runner.py
+|   |   |-- test_watermark_detect.py
+|   |   |-- upscale_weights.json
+|   |   `-- watermark_detect.py
+|   |-- stt-kotoba-whisper/
+|   |-- stt-whisperx/
+|   |-- upscale-flashvsr-plus/
+|   |-- upscale-seedvr2-3b/
+|   |-- upscale-seedvr2-7b/
+|   |-- upscale-tspan/
+|   |-- watermark-diffueraser/
+|   |-- watermark-lama/
+|   `-- watermark-propainterx/
+|-- scripts/
+|   `-- package-portable-zip.ps1
+|-- tests/
+|   `-- fixtures/
+|       |-- lama_video_tool.py
+|       `-- mock_engine.py
+|-- .gitignore
+|-- Cargo.lock
+|-- Cargo.toml
+|-- GLOSSARY.md
+|-- LICENSE
+|-- NOTICE
+|-- README.md
+|-- README.ko.md
+`-- THIRD-PARTY-NOTICES.md
+```
+
+| Directory | Responsibility and boundary |
+|---|---|
+| `apps/desktop/` | React and Astryx views, translations, preferences and preset selection. The TypeScript bridge sends commands and subscribes to events. |
+| `apps/desktop/src-tauri/` | Tauri entry point and asynchronous commands. AppRuntime resolves paths, initializes shared state and connects the frontend to the Rust crates. |
+| `crates/core/` | Pure rules for jobs, time ranges, stage order, hardware tiers, IPC messages and translation fallback. Independent of Tauri, databases and GPU drivers. |
+| `crates/media/` | FFprobe metadata, frame timing, FFV1 intermediates, NVENC encoding and audio stream copying. |
+| `crates/runtime/` | Queues and GPU admission, subprocess supervision, isolated installs, SQLite persistence, keyring access, private sessions and power actions. |
+| `engines/` | Each of the 11 adapters has an entrypoint.py and a pyproject.toml. LaMa also ships uv.lock. The installer builds a separate environment per engine. |
+| `engines/sdk/` | Shared Python message handling, watermark detection, SeedVR2 execution and the weight checksum manifest. |
+| `catalog/` | Engine IDs, minimum VRAM, licenses, entry points, package indexes and defaults. The runtime embeds the catalog. |
+| `contracts/` | Versioned JSON schema for communication between Rust and engine subprocesses. |
+| `docs/` | Architecture, IPC, platform notes, release checks and screenshots. |
+| `docs/adr/` | Architecture decision records explain design choices and their trade-offs. |
+| `scripts/` | Windows packaging, path and account checks, file allowlist and archive verification. |
+| `tests/` | Shared synthetic fixtures and a mock engine. Crate-specific integration tests live beside their crates. |
+
+## Supported Engines & Hardware Presets
+
+The [catalog](catalog/engines.toml) covers 11 executable adapters, a user-provided NVIDIA RTX Video SDK (BYOB) and one planned engine. Engine Settings hides the planned entry by default.
+
+| Task | Engine | Minimum VRAM (MiB) | Availability |
+|---|---|---:|---|
+| Watermark | LaMa | 4,096 | Adapter |
+| Watermark | ProPainterX | 8,192 | Non-commercial adapter |
+| Watermark | DiffuEraser | 12,288 | Adapter |
+| Mosaic | kukkiri kiyo-v4 | 6,000 | Adapter |
+| Mosaic | kukkiri kiyo-ltx-v1.2 (LTX-2.5) | 7,680 | Adapter |
+| Mosaic | lada BasicVSR++ | 6,144 | Planned |
+| Upscale | TSPAN | 4,096 | Adapter |
+| Upscale | FlashVSR+ | 8,192 | Adapter |
+| Upscale | SeedVR2 3B FP8 | 8,192 | Adapter |
+| Upscale | SeedVR2 7B | 16,384 | Adapter |
+| Upscale | NVIDIA RTX Video SDK (BYOB) | 4,096 | BYOB, Windows only |
+| Speech | Kotoba-Whisper (faster-whisper) | 4,096 | Adapter |
+| Speech | WhisperX | 6,144 | Adapter |
+
+### Additional engine setup
+
+- **ProPainterX** — Set `HINOMO_PROPAINTERX_DIR` to an external ProPainterX checkout containing `inference_propainter.py`.
+- **SeedVR2 3B and 7B** — Set `HINOMO_SEEDVR2_DIR` to the NumZ checkout so Python can import `inference_cli`.
+- **DiffuEraser** — Specify the model weights directory in the stage settings or place it at `<data_dir>/models/watermark-diffueraser/`. It must contain the Diffusers model files and `model_index.json`.
+
+### Hardware tiers and recommendations
+
+The [hardware tier](crates/core/src/domain.rs) uses total VRAM in MiB. The five ranges are below 8,000, 8,000–11,999, 12,000–15,999, 16,000–23,999 and 24,000 or more. Actual execution also checks available VRAM.
+
+The [preset matrix](apps/desktop/src/lib/hardwarePresets.ts) uses total VRAM and system RAM. When detection succeeds, use the first matching row.
+
+| Condition | Fast | Balanced | Max quality |
+|---|---|---|---|
+| VRAM < 8,192 MiB or RAM < 16 GB | TSPAN 256 | TSPAN 256 | TSPAN 256 |
+| VRAM < 12,288 MiB or RAM < 24 GB | TSPAN 512 | FlashVSR+ | SeedVR2 3B, batch 1 |
+| VRAM < 15,360 MiB | FlashVSR+ | SeedVR2 3B | SeedVR2 3B + DiffuEraser |
+| VRAM ≥ 20,480 MiB and RAM ≥ 30 GB | FlashVSR+ | SeedVR2 3B | SeedVR2 7B + DiffuEraser + LTX |
+| Otherwise | FlashVSR+ | SeedVR2 3B | SeedVR2 3B + DiffuEraser + LTX |
+| Detection failed | TSPAN 256 | TSPAN 512 | FlashVSR+ |
+
+Each preset starts with kukkiri kiyo-v4 and LaMa. LTX replaces kiyo-v4 and DiffuEraser replaces LaMa where shown. Mosaic sensitivity is low, medium or high for Fast, Balanced or Max quality.
+
+The TSPAN number is the tile size. FlashVSR+ defaults to 256 for Below8Gb and Gb8, 384 for Gb12, and 512 for Gb16 and above. The recommended SeedVR2 presets use 512. SeedVR2 presets use batch 5 except where the table specifies batch 1. The 3B and 7B presets swap 16 and 8 blocks respectively. These recommendations can differ from engine defaults.
+
+## Build, Test & Packaging
+
+Use Git, Rust/Cargo with the MSVC toolchain, Node.js and npm on Windows. Activate a Python 3.12 environment with `av`, `cv2` and `numpy`. Keep `apps/desktop/astryx-themes.ts` in LF format.
+
+```powershell
+Push-Location apps/desktop
+npm.cmd ci
+node --experimental-strip-types --test src/lib/__tests__/*.test.ts
+npm.cmd run build
+npx.cmd astryx doctor --built dist
+Pop-Location
+$env:HINOMO_PYTHON = (Get-Command python).Source
+python -m unittest discover -s engines/sdk -p "test_watermark_detect.py" -v
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build -p hinomo-desktop --release --locked --features custom-protocol
+```
+
+Build the ZIP from the repository root. The [packaging script](scripts/package-portable-zip.ps1) reads the workspace version and writes to `dist/release/` by default. Override these with `-Version` and `-OutputDir`. The `-SkipFrontendBuild` switch reuses `apps/desktop/dist/` and still runs Astryx doctor.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
+```
+
+The script remaps build paths, scans for local paths and account names, checks the 33-file allowlist, extracts the archive and verifies SHA-256.
+
+## Verification Scope & Platform Support
+
+The Windows 11 test system used an NVIDIA RTX 5070 Ti with 16 GB of VRAM. The recorded GUI checks covered standalone startup without a console window, language switching, help and tooltips, GPU detection and presets, engine visibility and license prompts, media loading and Split Compare, and a short export with audio playback.
+
+GUI cancellation during processing, the complete private-mode flow and the power countdown and cancellation have automated coverage only. The ignored `m2_e2e_real_lama` test and Linux CUDA execution remain unverified. Linux compatibility is structural.
+
+[Release notes](docs/RELEASE-NOTES-v1.0.0.md) · [Verification checklist](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA guide](docs/LINUX-CUDA-COMPAT.md)
+
+## License & Third-Party Notices
+
+The Hinomo core and its adapters use Apache-2.0. Optional engines run in separate Python environments and retain their own code and model terms. The NVIDIA RTX Video SDK is user-provided. The third-party notices cover the MPL-2.0 dependency, fonts and native Windows components.
+
+[LICENSE](LICENSE) · [NOTICE](NOTICE) · [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)

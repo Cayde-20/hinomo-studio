@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="hi-b-title hi-b-desc">
+  <title id="hi-b-title">Hinomo Studio | Hinomo Monogram</title>
+  <desc id="hi-b-desc">Two silver film uprights form the letter H with a folded ribbon of vermilion and amber light.</desc>
+  <defs>
+    <linearGradient id="hi-b-case" gradientUnits="userSpaceOnUse" x1="122" y1="18" x2="331" y2="494">
+      <stop stop-color="#333741"/>
+      <stop offset=".45" stop-color="#181B22"/>
+      <stop offset="1" stop-color="#090B11"/>
+    </linearGradient>
+    <linearGradient id="hi-b-rim" gradientUnits="userSpaceOnUse" x1="184" y1="18" x2="328" y2="494">
+      <stop stop-color="#737986"/>
+      <stop offset=".42" stop-color="#40444D"/>
+      <stop offset=".82" stop-color="#343844"/>
+      <stop offset="1" stop-color="#555965"/>
+    </linearGradient>
+    <linearGradient id="hi-b-silver" gradientUnits="userSpaceOnUse" x1="256" y1="96" x2="256" y2="416">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset=".45" stop-color="#E2EAF3"/>
+      <stop offset="1" stop-color="#B6C3D6"/>
+    </linearGradient>
+    <linearGradient id="hi-b-beam" gradientUnits="userSpaceOnUse" x1="110" y1="320" x2="402" y2="190">
+      <stop stop-color="#FC361D"/>
+      <stop offset=".35" stop-color="#FF591B"/>
+      <stop offset=".72" stop-color="#FF8C19"/>
+      <stop offset="1" stop-color="#FFCF54"/>
+    </linearGradient>
+    <linearGradient id="hi-b-fold" gradientUnits="userSpaceOnUse" x1="96" y1="256" x2="179" y2="256">
+      <stop stop-color="#F44718"/>
+      <stop offset="1" stop-color="#A61A14"/>
+    </linearGradient>
+    <radialGradient id="hi-b-light">
+      <stop stop-color="#FF671F" stop-opacity=".32"/>
+      <stop offset="1" stop-color="#FF671F" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="hi-b-shade" gradientUnits="userSpaceOnUse" x1="96" y1="339" x2="101" y2="359">
+      <stop stop-color="#442313" stop-opacity=".32"/>
+      <stop offset="1" stop-color="#3A2831" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <path d="M256 18C368 18 420 18 457 55C494 92 494 144 494 256C494 368 494 420 457 457C420 494 368 494 256 494C144 494 92 494 55 457C18 420 18 368 18 256C18 144 18 92 55 55C92 18 144 18 256 18Z" fill="url(#hi-b-case)" stroke="url(#hi-b-rim)" stroke-width="6"/>
+  <ellipse cx="256" cy="256" rx="235" ry="143" transform="rotate(-16 256 256)" fill="url(#hi-b-light)"/>
+  <g fill="url(#hi-b-silver)" fill-rule="evenodd">
+    <path d="M132 96H176Q188 96 188 108V404Q188 416 176 416H132Q96 416 96 380V132Q96 96 132 96Z
+           M130 128Q124 128 124 134V150Q124 156 130 156H154Q160 156 160 150V134Q160 128 154 128Z
+           M130 356Q124 356 124 362V378Q124 384 130 384H154Q160 384 160 378V362Q160 356 154 356Z"/>
+    <path d="M336 96H380Q416 96 416 132V380Q416 416 380 416H336Q324 416 324 404V108Q324 96 336 96Z
+           M358 128Q352 128 352 134V150Q352 156 358 156H382Q388 156 388 150V134Q388 128 382 128Z
+           M358 356Q352 356 352 362V378Q352 384 358 384H382Q388 384 388 378V362Q388 356 382 356Z"/>
+  </g>
+  <path d="M96 333L188 310V337L96 361Z" fill="url(#hi-b-shade)"/>
+  <path d="M96 333L188 310V337L96 361Z" fill="url(#hi-b-shade)" transform="rotate(180 256 256)" opacity=".6"/>
+  <path d="M96 206Q96 216 115 221L188 241V275L96 290Z" fill="url(#hi-b-fold)"/>
+  <path d="M96 206Q96 216 115 221L188 241V275L96 290Z" transform="rotate(180 256 256)" fill="url(#hi-b-fold)"/>
+  <path d="M96 276Q96 254 118 248L416 172V236Q416 258 394 264L96 340Z" fill="url(#hi-b-beam)"/>
+  <path d="M118 248L416 172V178L118 253Q101 258 96 276Q96 254 118 248Z" fill="#FFF8C6" opacity=".62"/>
+</svg>

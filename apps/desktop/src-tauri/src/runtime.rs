@@ -46,7 +46,9 @@ use serde::{Deserialize, Serialize};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap, HashSet},
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{
@@ -548,11 +550,31 @@ fn state_label(state: JobState) -> &'static str {
 }
 
 pub fn resolve_data_dir() -> PathBuf {
-    if let Some(override_dir) = env::var_os("HINOMO_DATA_DIR") {
-        if !override_dir.is_empty() {
-            return PathBuf::from(override_dir);
+    let exe = env::current_exe().ok();
+    resolve_data_dir_with(
+        env::var_os("HINOMO_DATA_DIR").map(PathBuf::from),
+        exe.as_deref(),
+        default_data_dir,
+    )
+}
+
+fn resolve_data_dir_with(
+    override_dir: Option<PathBuf>,
+    exe: Option<&Path>,
+    fallback: impl FnOnce() -> PathBuf,
+) -> PathBuf {
+    if let Some(dir) = override_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        return dir;
+    }
+    if let Some(dir) = exe.and_then(Path::parent) {
+        if dir.join("portable.txt").is_file() {
+            return dir.join("data");
         }
     }
+    fallback()
+}
+
+fn default_data_dir() -> PathBuf {
     #[cfg(windows)]
     if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
         return PathBuf::from(local_app_data).join("HinomoStudio");
@@ -575,19 +597,22 @@ pub fn resolve_engines_dir() -> PathBuf {
             return PathBuf::from(override_dir);
         }
     }
+    resolve_engines_dir_with(env::current_dir().ok(), env::current_exe().ok())
+}
+
+fn resolve_engines_dir_with(cwd: Option<PathBuf>, exe: Option<PathBuf>) -> PathBuf {
     let mut candidates = Vec::new();
-    if let Ok(cwd) = env::current_dir() {
+    if let Some(cwd) = cwd {
         candidates.push(cwd.join("engines"));
         candidates.push(cwd.join("../../engines"));
     }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("engines"));
-            candidates.push(dir.join("../engines"));
-            candidates.push(dir.join("../../engines"));
-            candidates.push(dir.join("../../../engines"));
-        }
+    if let Some(dir) = exe.as_deref().and_then(Path::parent) {
+        candidates.push(dir.join("engines"));
+        candidates.push(dir.join("../engines"));
+        candidates.push(dir.join("../../engines"));
+        candidates.push(dir.join("../../../engines"));
     }
+    #[cfg(debug_assertions)]
     candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../engines"));
     for candidate in candidates {
         if candidate
@@ -778,6 +803,7 @@ impl AppRuntime {
         secrets: Arc<dyn SecretStore>,
         translation_transport: Arc<dyn TranslationTransport>,
     ) -> Result<Self, String> {
+        let data_dir = std::path::absolute(data_dir).map_err(|error| error.to_string())?;
         fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
         let catalog = EngineCatalog::builtin().map_err(|error| error.to_string())?;
         let installer_catalog = EngineCatalog::builtin().map_err(|error| error.to_string())?;
@@ -838,13 +864,23 @@ impl AppRuntime {
         self
     }
 
+    fn engine_env(&self) -> BTreeMap<OsString, OsString> {
+        BTreeMap::from([(
+            "HINOMO_DATA_DIR".into(),
+            self.data_dir.as_os_str().to_owned(),
+        )])
+    }
+
     fn resolve_engine_command(&self, engine_id: &str) -> Result<EngineCommand, String> {
-        if let Some(command) = self.engine_command_overrides.get(engine_id) {
-            return Ok(command.clone());
-        }
-        self.installer
-            .resolve_engine_command(engine_id)
-            .map_err(|error| error.to_string())
+        let mut command = match self.engine_command_overrides.get(engine_id) {
+            Some(command) => command.clone(),
+            None => self
+                .installer
+                .resolve_engine_command(engine_id)
+                .map_err(|error| error.to_string())?,
+        };
+        command.env.extend(self.engine_env());
+        Ok(command)
     }
 
     fn resolve_lama_command(&self) -> Result<EngineCommand, String> {
@@ -2777,7 +2813,7 @@ impl AppRuntime {
         };
 
         let (progress_tx, progress_rx) = mpsc::unbounded_channel::<JobProgressUpdate>();
-        let handle = match self.scheduler.resume_job(
+        let handle = match self.scheduler.resume_job_with_env(
             job_id,
             SubmitOptions {
                 final_encode: Some(FinalEncodeConfig {
@@ -2786,6 +2822,7 @@ impl AppRuntime {
                 }),
                 progress: Some(progress_tx),
             },
+            &self.engine_env(),
         ) {
             Ok(handle) => handle,
             Err(error) => {
@@ -2923,6 +2960,60 @@ mod tests {
         async fn download(&self, _destination: &Path) -> Result<(), InstallerError> {
             Err(InstallerError::Download("offline test stub".into()))
         }
+    }
+
+    #[test]
+    fn data_override_wins_over_portable_file() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("portable.txt"), "").unwrap();
+        let exe = root.path().join("hinomo-desktop.exe");
+        let custom = root.path().join("custom");
+        assert_eq!(
+            resolve_data_dir_with(Some(custom.clone()), Some(&exe), || unreachable!()),
+            custom
+        );
+    }
+
+    #[test]
+    fn portable_file_selects_data_beside_exe() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("portable.txt"), "").unwrap();
+        let exe = root.path().join("hinomo-desktop.exe");
+        assert_eq!(
+            resolve_data_dir_with(Some(PathBuf::new()), Some(&exe), || unreachable!()),
+            root.path().join("data")
+        );
+    }
+
+    #[test]
+    fn missing_or_directory_marker_uses_default_data_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("hinomo-desktop.exe");
+        let fallback = || root.path().join("default");
+        assert_eq!(
+            resolve_data_dir_with(None, Some(&exe), fallback),
+            fallback()
+        );
+        fs::create_dir(root.path().join("portable.txt")).unwrap();
+        assert_eq!(
+            resolve_data_dir_with(None, Some(&exe), fallback),
+            fallback()
+        );
+        assert_eq!(resolve_data_dir_with(None, None, fallback), fallback());
+    }
+
+    #[test]
+    fn finds_engines_beside_exe() {
+        let root = tempfile::tempdir().unwrap();
+        let engines = root.path().join("engines");
+        let lama = engines.join("watermark-lama");
+        fs::create_dir_all(&lama).unwrap();
+        fs::write(lama.join("entrypoint.py"), "").unwrap();
+        let exe = root.path().join("hinomo-desktop.exe");
+        assert_eq!(
+            resolve_engines_dir_with(None, Some(exe)),
+            engines.canonicalize().unwrap()
+        );
     }
 
     fn test_engines_dir() -> PathBuf {
@@ -3102,6 +3193,7 @@ mod tests {
 
         let engines_dir = test_engines_dir();
         let lama_cmd = EngineCommand {
+            env: Default::default(),
             program: python_for_tests(),
             args: vec![engines_dir
                 .join("watermark-lama")
@@ -3192,6 +3284,7 @@ mod tests {
 
         let engines_dir = test_engines_dir();
         let lama_cmd = EngineCommand {
+            env: Default::default(),
             program: python_for_tests(),
             args: vec![engines_dir
                 .join("watermark-lama")
@@ -3285,6 +3378,7 @@ mod tests {
             map.insert(
                 id.to_owned(),
                 EngineCommand {
+                    env: Default::default(),
                     program: py.clone(),
                     args: vec![engines_dir.join(id).join("entrypoint.py").into_os_string()],
                 },
@@ -3305,6 +3399,69 @@ mod tests {
         )
         .unwrap()
         .with_engine_command_overrides(all_engine_overrides(&engines))
+    }
+
+    #[tokio::test]
+    async fn portable_engine_uses_same_tspan_weights_as_app() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("hinomo-desktop.exe");
+        fs::write(root.path().join("portable.txt"), "").unwrap();
+        let local = root.path().join("local-app-data");
+        let data = resolve_data_dir_with(None, Some(&exe), || local.join("HinomoStudio"));
+        let engines = test_engines_dir();
+        let mut overrides = all_engine_overrides(&engines);
+        let env = &mut overrides.get_mut(UPSCALE_TSPAN_ENGINE_ID).unwrap().env;
+        env.insert("LOCALAPPDATA".into(), local.into_os_string());
+        env.insert("HINOMO_DATA_DIR".into(), "stale".into());
+        let runtime = AppRuntime::new(
+            data.clone(),
+            engines,
+            Arc::new(ReadyGpu),
+            Arc::new(StubUv),
+            MediaTools::default(),
+            None,
+        )
+        .unwrap()
+        .with_engine_command_overrides(overrides);
+        let mut command = runtime
+            .resolve_engine_command(UPSCALE_TSPAN_ENGINE_ID)
+            .unwrap();
+        assert!(data.is_absolute());
+        assert_eq!(
+            command.env[&OsString::from("HINOMO_DATA_DIR")],
+            data.as_os_str()
+        );
+        let models = data.join("models").join(UPSCALE_TSPAN_ENGINE_ID);
+        fs::create_dir_all(&models).unwrap();
+        let weights = models.join("tspan_2x.pth");
+        fs::write(&weights, [0; 1024]).unwrap();
+        let status = hinomo_runtime::installer::engine_weights_status(
+            &runtime.data_dir,
+            &runtime.engines_dir,
+            UPSCALE_TSPAN_ENGINE_ID,
+        );
+        assert_eq!(status.weights_path.as_deref(), Some(models.as_path()));
+        assert_eq!(status.weights_bytes, 1024);
+        command.args.splice(
+            ..0,
+            [
+                "-B".into(),
+                "-c".into(),
+                "import runpy, sys; adapter = runpy.run_path(sys.argv[1]); assert adapter['resolve_default_model_path'](2) == adapter['Path'](sys.argv[2])".into(),
+            ],
+        );
+        command.args.push(weights.into_os_string());
+        let output = command
+            .to_process()
+            .current_dir(root.path())
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     fn orphan(root: &Path) -> (String, PathBuf) {
@@ -3686,6 +3843,7 @@ session.result(str(out))
         runtime.engine_command_overrides.insert(
             MOSAIC_KUKKIRI_LTX_ENGINE_ID.into(),
             EngineCommand {
+                env: Default::default(),
                 program: python_for_tests(),
                 args: vec![
                     "-c".into(),
@@ -3703,6 +3861,7 @@ session.result(str(out))
             runtime.engine_command_overrides.insert(
                 STT_KOTOBA_WHISPER_ENGINE_ID.into(),
                 EngineCommand {
+                    env: Default::default(),
                     program: python_for_tests(),
                     args: vec![test_engines_dir()
                         .join("stt-kotoba-whisper/entrypoint.py")
@@ -3844,6 +4003,7 @@ session.result(spec['output_path'])
         runtime.engine_command_overrides.insert(
             MOSAIC_KUKKIRI_LTX_ENGINE_ID.into(),
             EngineCommand {
+                env: Default::default(),
                 program: python_for_tests(),
                 args: vec![
                     "-c".into(),
@@ -3940,6 +4100,7 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
         runtime.engine_command_overrides.insert(
             STT_KOTOBA_WHISPER_ENGINE_ID.into(),
             EngineCommand {
+                env: Default::default(),
                 program: "python".into(),
                 args: vec![],
             },
@@ -4150,6 +4311,7 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
         runtime.engine_command_overrides.insert(
             WATERMARK_PROPAINTERX_ENGINE_ID.into(),
             EngineCommand {
+                env: Default::default(),
                 program: "python".into(),
                 args: vec![],
             },
@@ -4191,6 +4353,7 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
         runtime.engine_command_overrides.insert(
             WATERMARK_PROPAINTERX_ENGINE_ID.into(),
             EngineCommand {
+                env: Default::default(),
                 program: "python".into(),
                 args: vec![],
             },
@@ -4242,6 +4405,7 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
             runtime.engine_command_overrides.insert(
                 id.into(),
                 EngineCommand {
+                    env: Default::default(),
                     program: "python".into(),
                     args: vec![],
                 },
@@ -4286,6 +4450,7 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
             runtime.engine_command_overrides.insert(
                 id.into(),
                 EngineCommand {
+                    env: Default::default(),
                     program: "python".into(),
                     args: vec![],
                 },
@@ -4718,6 +4883,7 @@ runpy.run_path({target:?}, run_name="__main__")
         overrides.insert(
             WATERMARK_LAMA_ENGINE_ID.into(),
             EngineCommand {
+                env: Default::default(),
                 program: python_for_tests(),
                 args: vec![stage1_wrapper.into_os_string()],
             },
@@ -4725,6 +4891,7 @@ runpy.run_path({target:?}, run_name="__main__")
         overrides.insert(
             MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
             EngineCommand {
+                env: Default::default(),
                 program: python_for_tests(),
                 args: vec![stage2_wrapper.into_os_string()],
             },
@@ -4966,6 +5133,7 @@ runpy.run_path({target:?}, run_name="__main__")
         overrides.insert(
             MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
             EngineCommand {
+                env: Default::default(),
                 program: python_for_tests(),
                 args: vec![stage2_wrapper.into_os_string()],
             },
@@ -5158,6 +5326,7 @@ raise SystemExit(mod.run(session, mod.parse_request(spec)))
         overrides.insert(
             UPSCALE_TSPAN_ENGINE_ID.into(),
             EngineCommand {
+                env: Default::default(),
                 program: python_for_tests(),
                 args: vec![spy_wrapper.into_os_string()],
             },
@@ -5285,6 +5454,7 @@ runpy.run_path({target:?}, run_name="__main__")
             overrides.insert(
                 MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
                 EngineCommand {
+                    env: Default::default(),
                     program: python_for_tests(),
                     args: vec![stage2_wrapper.clone().into_os_string()],
                 },
@@ -5798,6 +5968,7 @@ runpy.run_path({target:?}, run_name="__main__")
         overrides.insert(
             WATERMARK_LAMA_ENGINE_ID.to_owned(),
             EngineCommand {
+                env: Default::default(),
                 program: py.clone(),
                 args: vec![engines_dir
                     .join("watermark-lama/entrypoint.py")
@@ -5807,6 +5978,7 @@ runpy.run_path({target:?}, run_name="__main__")
         overrides.insert(
             STT_KOTOBA_WHISPER_ENGINE_ID.to_owned(),
             EngineCommand {
+                env: Default::default(),
                 program: py,
                 args: vec![engines_dir
                     .join("stt-kotoba-whisper/entrypoint.py")
@@ -5989,6 +6161,7 @@ runpy.run_path({target:?}, run_name="__main__")
         overrides.insert(
             STT_KOTOBA_WHISPER_ENGINE_ID.to_owned(),
             EngineCommand {
+                env: Default::default(),
                 program: py,
                 args: vec![engines_dir
                     .join("stt-kotoba-whisper/entrypoint.py")
@@ -6310,6 +6483,7 @@ runpy.run_path({target:?}, run_name="__main__")
         overrides.insert(
             WATERMARK_LAMA_ENGINE_ID.to_owned(),
             EngineCommand {
+                env: Default::default(),
                 program: py.clone(),
                 args: vec![engines_dir
                     .join("watermark-lama/entrypoint.py")
@@ -6319,6 +6493,7 @@ runpy.run_path({target:?}, run_name="__main__")
         overrides.insert(
             MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.to_owned(),
             EngineCommand {
+                env: Default::default(),
                 program: py.clone(),
                 args: vec![engines_dir
                     .join("mosaic-kukkiri-kiyo-v4/entrypoint.py")
@@ -6328,6 +6503,7 @@ runpy.run_path({target:?}, run_name="__main__")
         overrides.insert(
             STT_KOTOBA_WHISPER_ENGINE_ID.to_owned(),
             EngineCommand {
+                env: Default::default(),
                 program: py,
                 args: vec![engines_dir
                     .join("stt-kotoba-whisper/entrypoint.py")
@@ -6516,6 +6692,7 @@ runpy.run_path({target:?}, run_name="__main__")
             overrides.insert(
                 id.to_owned(),
                 EngineCommand {
+                    env: Default::default(),
                     program: py.clone(),
                     args: vec![engines_dir.join(id).join("entrypoint.py").into_os_string()],
                 },
@@ -6710,6 +6887,7 @@ runpy.run_path({target:?}, run_name="__main__")
             overrides.insert(
                 id.to_owned(),
                 EngineCommand {
+                    env: Default::default(),
                     program: py.clone(),
                     args: vec![engines_dir.join(id).join("entrypoint.py").into_os_string()],
                 },

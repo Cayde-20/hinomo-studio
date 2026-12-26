@@ -69,3 +69,30 @@ cargo test -p hinomo-desktop --test m2_e2e_real_lama -- --ignored --nocapture
 - [x] [전원 제어](../crates/runtime/src/power.rs)와 [예약·취소 IPC](../apps/desktop/src-tauri/src/lib.rs)를 연결했다. 기본 동작은 비활성이며 예약 시 기본 유예는 60초다.
 - [ ] 전용 시험 장비에서 카운트다운 취소와 큐 성공 후 절전 또는 종료가 한 번만 실행되는지 확인한다. 절전 복귀 후 상태와 중복 호출 여부를 검사한다.
 - [ ] [Linux CUDA 호환성 가이드](LINUX-CUDA-COMPAT.md)에 따라 구조적 호환과 실측 결과를 구분해 공개한다. Linux 미실측 항목은 Windows의 통과 기록으로 대체하지 않는다.
+
+## v1.0.0 후보 검증 기록
+
+2026-12-26 기준 `feat/v0.1-portable-zip` 워크트리에서 기준 커밋 `9f29f7794fe9cf3cee891cf9225d03f246ca6218`에 후보 변경을 적용해 검사했다. 아래 결과는 상단 체크리스트의 미확인 항목을 대체하지 않는다.
+
+| 실행 명령 | 종료 코드 | 결과 |
+|---|---:|---|
+| `npm.cmd ci` | 0 | 데스크톱 의존성 설치 |
+| `node --experimental-strip-types --test src/lib/__tests__/*.test.ts` | 0 | 19건 통과, 실패·건너뜀 0건 |
+| `python -m unittest discover -s engines/sdk -p "test_watermark_detect.py" -v` | 0 | 엔진 시험용 Python 가상환경에서 15건 통과 |
+| `cargo fmt --all -- --check` | 0 | 포맷 검사 통과 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | 경고 없이 통과 |
+| `cargo test --workspace --locked` | 0 | `HINOMO_PYTHON`에 엔진 시험용 Python 지정, 단일 스레드로 221건 통과, 실패 0건, 제외 1건 |
+| `powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1` | 0 | LF 검사, 프론트엔드 및 `custom-protocol` 릴리스 빌드, ZIP 검증 통과 |
+
+`powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1 -SkipFrontendBuild`도 종료 코드 0으로 통과했다. 두 실행에서 Astryx doctor 결과는 통과 27건, 경고 1건, 실패 0건, 정보 10건이다. 경고는 PATH에서 찾은 Astryx 실행 파일에 관한 것이다. Vite는 500 kB 초과 번들 청크, Cargo는 실행 파일과 라이브러리의 PDB 파일명 충돌을 경고했다. PDB는 ZIP에 포함되지 않았다.
+
+- `dist/release/HinomoStudio-v1.0.0-windows-x64-portable.zip`은 7,048,436바이트다. SHA-256은 `190585171abcf8b88e227c63076d2fd3baafa2914ae8bb681e29ab26f0135c16`이며 동봉한 `.sha256`과 일치한다.
+- 빌드 직후, 스테이징 및 새 임시 폴더에 압축 해제한 실행 파일에서 사용자 홈, 계정명, 프로필 폴더명과 저장소·워크트리 절대 경로를 검사했다. ASCII와 UTF-16LE 모두 각 0건이다.
+- 압축 해제본에서 실행 파일, 엔진 11개의 진입점과 프로젝트 파일, 공용 SDK 파일 4개, LaMa 잠금 파일, 문서 5개를 확인했다. 총 33개 파일이 허용 목록과 일치했고 테스트 파일, 캐시, 가상환경, 모델 가중치는 0건이다.
+- 휴대용 모드의 TSPAN 경로 회귀 테스트에서 앱과 Python 엔진이 동일한 가중치 파일을 조회했다. Vite 독립 모듈 14개와 StyleX 내부 `styleq`의 고지를 대조하고 Tauri API의 `tslib` 허가문도 포함했다.
+- 합성 입력으로 계정명과 프로필 폴더명을 ASCII 및 UTF-16LE 두 오프셋에서 각각 검사해 6건 모두 차단했다. 추적 목록과 임시 스테이징의 PDB 및 예상 외 파일, 필수 잠금 파일 누락도 차단했다.
+- 홈 경로 검색에서는 이 문서의 검사 명령 예시가 검출됐다. 이메일 검색에서는 제3자 라이선스 원문의 저작자 연락처가 검출됐다. 시크릿 키워드 후보에는 코드 식별자와 테스트용 값이 포함됐다. 전체 Git 이력과 작성자 정보 검사는 별도 확인이 필요하다.
+
+Windows 11과 NVIDIA RTX 5070 Ti(16 GB)에서 직접 확인한 기존 GUI 기록은 1~7번이다. 단독 기동, 콘솔 창 미표시, KO/EN/ZH·도움말·툴팁·Dry-run 숨김, GPU 감지와 프리셋 전환, 미지원 엔진 숨김과 라이선스 동의 안내, 영상 로드·메타데이터·미리보기 및 Split 비교, 짧은 클립 처리와 출력 재생·오디오 유지를 확인했다. 이번 패키징에서는 GUI를 다시 실행하지 않았다.
+
+GUI 8~10번은 관련 자동화 검사만 수행했다. 실행 중 취소, 프라이빗 모드 전체 흐름, 완료 후 전원 제어 카운트다운과 취소는 GUI 미실측이다. `m2_e2e_real_lama` 실모델 검사, Linux CUDA 실측, 원격 GitHub 게시는 미완료다.

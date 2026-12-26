@@ -7,7 +7,7 @@ use hinomo_core::ipc::{
 };
 use hinomo_media::{ArtifactExpectation, MediaTools};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     ffi::OsString,
     io,
     num::NonZeroU64,
@@ -137,8 +137,17 @@ pub async fn wait_for_vram(
 
 #[derive(Debug, Clone)]
 pub struct EngineCommand {
+    pub env: BTreeMap<OsString, OsString>,
     pub program: PathBuf,
     pub args: Vec<OsString>,
+}
+
+impl EngineCommand {
+    pub fn to_process(&self) -> tokio::process::Command {
+        let mut command = crate::background_command(&self.program);
+        command.args(&self.args).envs(&self.env);
+        command
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -353,9 +362,8 @@ impl Supervisor {
             attempt_id: attempt_id.clone(),
             sequence: NonZeroU64::MIN,
         };
-        let mut command = crate::background_command(&request.command.program);
+        let mut command = request.command.to_process();
         command
-            .args(&request.command.args)
             .current_dir(&work)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -465,6 +465,7 @@ mod tests {
 
         let engines_dir = test_engines_dir();
         let lama_cmd = EngineCommand {
+            env: Default::default(),
             program: python_for_tests(),
             args: vec![engines_dir
                 .join("watermark-lama")

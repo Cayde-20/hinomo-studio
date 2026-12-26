@@ -63,6 +63,7 @@ fn fixture_command() -> EngineCommand {
         .canonicalize()
         .unwrap();
     EngineCommand {
+        env: Default::default(),
         program: std::env::var_os("HINOMO_PYTHON")
             .map(PathBuf::from)
             .unwrap_or_else(|| "python".into()),

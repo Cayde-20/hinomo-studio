@@ -1262,6 +1262,7 @@ impl EngineInstaller {
             return Err(InstallerError::EntrypointMissing);
         }
         Ok(EngineCommand {
+            env: Default::default(),
             program: venv_python(&directory.join(VENV_DIR)),
             args: vec![entrypoint.into_os_string()],
         })

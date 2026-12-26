@@ -9,7 +9,7 @@ v1의 공식 검증 대상은 Windows 11과 NVIDIA CUDA다. **Linux는 구조적
 
 ## 엔진별 Python 환경
 
-[데스크톱 런타임](../apps/desktop/src-tauri/src/runtime.rs)은 Linux에서 `HINOMO_DATA_DIR`을 우선 사용한다. 미지정 시 `$XDG_DATA_HOME/hinomo-studio`, `$HOME/.local/share/hinomo-studio`, 시스템 임시 디렉터리 아래 `hinomo-studio` 순으로 경로를 선택한다.
+[데스크톱 런타임](../apps/desktop/src-tauri/src/runtime.rs)은 Linux에서 비어 있지 않은 `HINOMO_DATA_DIR`을 우선 사용한다. 그다음 실행 파일 옆에 `portable.txt` 일반 파일이 있으면 같은 위치의 `data/`를 사용한다. 두 조건이 모두 해당하지 않으면 `$XDG_DATA_HOME/hinomo-studio`, `$HOME/.local/share/hinomo-studio`, 시스템 임시 디렉터리 아래 `hinomo-studio` 순으로 경로를 선택한다.
 
 [설치기](../crates/runtime/src/installer.rs)는 `uv`를 확보한 뒤 앱 데이터 디렉터리 아래 `engines-env/envs/<engine-id>/.venv`에 Python 3.12 환경을 만든다. Linux 실행 파일은 `.venv/bin/python`이다. [ADR 0006](adr/0006-uv-isolated-engine-provisioning.md)에 따라 엔진마다 별도 환경을 사용한다.
 

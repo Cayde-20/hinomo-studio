@@ -57,6 +57,7 @@ fn repository_path(relative: &str) -> PathBuf {
 
 fn engine_command() -> EngineCommand {
     EngineCommand {
+        env: Default::default(),
         program: python(),
         args: vec![repository_path("engines/watermark-diffueraser/entrypoint.py").into_os_string()],
     }

@@ -59,6 +59,7 @@ const ENGINE: &str = "upscale-flashvsr-plus";
 fn request(root: &Path, source: &Path, params: Value) -> AttemptRequest {
     AttemptRequest {
         command: EngineCommand {
+            env: Default::default(),
             program: python(),
             args: vec![
                 repository_path("engines/upscale-flashvsr-plus/entrypoint.py").into_os_string(),

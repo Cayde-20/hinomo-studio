@@ -72,6 +72,7 @@ fn repository_path(relative: &str) -> PathBuf {
 
 fn engine_cmd(relative: &str) -> EngineCommand {
     EngineCommand {
+        env: Default::default(),
         program: python(),
         args: vec![repository_path(relative).into_os_string()],
     }
@@ -79,6 +80,7 @@ fn engine_cmd(relative: &str) -> EngineCommand {
 
 fn mock_cmd() -> EngineCommand {
     EngineCommand {
+        env: Default::default(),
         program: python(),
         args: vec![
             repository_path("tests/fixtures/mock_engine.py").into_os_string(),
@@ -532,6 +534,7 @@ runpy.run_path(r"{}", run_name="__main__")
             .unwrap(),
             VideoStageSpec::mosaic_kukkiri_ltx(
                 EngineCommand {
+                    env: Default::default(),
                     program: python(),
                     args: vec![wrapper_path.into_os_string()],
                 },

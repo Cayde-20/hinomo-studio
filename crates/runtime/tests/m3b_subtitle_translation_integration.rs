@@ -68,6 +68,7 @@ fn repository_path(relative: &str) -> PathBuf {
 
 fn engine_cmd(relative: &str) -> EngineCommand {
     EngineCommand {
+        env: Default::default(),
         program: python(),
         args: vec![repository_path(relative).into_os_string()],
     }

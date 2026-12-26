@@ -60,6 +60,7 @@ fn repository_path(relative: &str) -> PathBuf {
 
 fn lama_command() -> EngineCommand {
     EngineCommand {
+        env: Default::default(),
         program: python(),
         args: vec![repository_path("engines/watermark-lama/entrypoint.py").into_os_string()],
     }
@@ -363,6 +364,7 @@ async fn major_2_preview_sample_serializes_behind_active_gpu_job() {
 
     // Launch a real slow GPU job (~900ms) first so it acquires Scheduler's GpuGate.
     let mock_cmd = EngineCommand {
+        env: Default::default(),
         program: python(),
         args: vec![
             repository_path("tests/fixtures/mock_engine.py").into_os_string(),
