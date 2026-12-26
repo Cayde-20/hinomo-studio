@@ -826,6 +826,7 @@ async fn m3b_major1_video_plus_subtitle_job_is_not_resumable_and_preserves_check
                 hinomo_runtime::pipeline::MosaicKukkiriParams {
                     model: "kiyo-v4".into(),
                     sensitivity: "high".into(),
+                    skip_check: false,
                     dry_run_restore: false,
                 },
             )

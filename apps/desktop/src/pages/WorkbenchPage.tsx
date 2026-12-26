@@ -328,6 +328,7 @@ export default function WorkbenchPage({
     useState<MosaicSensitivity>("high");
   const [ltxStagedMode, setLtxStagedMode] = useState<LtxStagedMode>("auto");
   const [ltxStagedPasses, setLtxStagedPasses] = useState(3);
+  const [mosaicSkipCheck, setMosaicSkipCheck] = useState(false);
   const [dryRunRestore, setDryRunRestore] = useState(false);
 
   const [upscaleEngineId, setUpscaleEngineId] =
@@ -1053,6 +1054,7 @@ export default function WorkbenchPage({
               staged_mode: ltxStagedMode,
               staged_passes: ltxStagedPasses,
               min_free_vram_mb: 7680,
+              skip_check: mosaicSkipCheck,
               dry_run_restore: dryRunRestore,
             };
           }
@@ -1061,6 +1063,7 @@ export default function WorkbenchPage({
             engine_id: "mosaic-kukkiri-kiyo-v4",
             model: "kiyo-v4",
             sensitivity: mosaicSensitivity,
+            skip_check: mosaicSkipCheck,
             dry_run_restore: dryRunRestore,
           };
         case "upscaling":
@@ -2379,6 +2382,15 @@ export default function WorkbenchPage({
                                                     />
                                                   </VStack>
                                                 )}
+                                                <Switch
+                                                  label="Skip pre-check (--skip-check)"
+                                                  description="이미 복원되었거나 얇은 모자이크로 판정되어 건너뛰는 영상도 강제로 복원합니다."
+                                                  value={mosaicSkipCheck}
+                                                  onChange={setMosaicSkipCheck}
+                                                  labelPosition="start"
+                                                  labelSpacing="spread"
+                                                  size="sm"
+                                                />
                                                 <Switch
                                                   label="Dry-run restore (no weights)"
                                                   value={dryRunRestore}

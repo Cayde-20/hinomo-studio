@@ -116,7 +116,21 @@ export default function EngineSettingsPage({
   const isNarrow = useMediaQuery("(max-width: 768px)");
   const [mobileView, setMobileView] = useState<"nav" | "detail">("nav");
   const [activeCategory, setActiveCategory] = useState<CategoryKey>("all");
-  const [busyEngineId, setBusyEngineId] = useState<string | null>(null);
+  const [busyEngineIds, setBusyEngineIds] = useState<Record<string, boolean>>(
+    {}
+  );
+
+  const setEngineBusy = (engineId: string, busy: boolean) => {
+    setBusyEngineIds((prev) => {
+      if (busy) {
+        return prev[engineId] ? prev : { ...prev, [engineId]: true };
+      }
+      if (!prev[engineId]) return prev;
+      const next = { ...prev };
+      delete next[engineId];
+      return next;
+    });
+  };
 
   const [licenseDialogEngine, setLicenseDialogEngine] =
     useState<EngineCatalogItem | null>(null);
@@ -181,7 +195,7 @@ export default function EngineSettingsPage({
     if (!licenseDialogEngine || !licenseAccepted) return;
     const target = licenseDialogEngine;
     setLicenseDialogEngine(null);
-    setBusyEngineId(target.id);
+    setEngineBusy(target.id, true);
     try {
       await installEngine(target.id, true);
       await onRefreshEngines();
@@ -197,12 +211,12 @@ export default function EngineSettingsPage({
         uniqueID: `install-err-${target.id}`,
       });
     } finally {
-      setBusyEngineId(null);
+      setEngineBusy(target.id, false);
     }
   };
 
   const handleUninstall = async (engine: EngineCatalogItem) => {
-    setBusyEngineId(engine.id);
+    setEngineBusy(engine.id, true);
     try {
       await uninstallEngine(engine.id);
       await onRefreshEngines();
@@ -218,7 +232,7 @@ export default function EngineSettingsPage({
         uniqueID: `uninstall-err-${engine.id}`,
       });
     } finally {
-      setBusyEngineId(null);
+      setEngineBusy(engine.id, false);
     }
   };
 
@@ -245,7 +259,7 @@ export default function EngineSettingsPage({
       });
       return;
     }
-    setBusyEngineId(engine.id);
+    setEngineBusy(engine.id, true);
     try {
       await registerByobEngine(engine.id, byobPathInput.trim(), true);
       await onRefreshEngines();
@@ -264,7 +278,7 @@ export default function EngineSettingsPage({
         uniqueID: `byob-err-${engine.id}`,
       });
     } finally {
-      setBusyEngineId(null);
+      setEngineBusy(engine.id, false);
     }
   };
 
@@ -819,7 +833,7 @@ export default function EngineSettingsPage({
               <VStack gap={0}>
                 <Divider />
                 {filteredEngines.map((engine) => {
-                  const isBusy = busyEngineId === engine.id;
+                  const isBusy = Boolean(busyEngineIds[engine.id]);
                   const progress = installProgress[engine.id];
                   const isByobExpanded = expandedByobId === engine.id;
                   return (

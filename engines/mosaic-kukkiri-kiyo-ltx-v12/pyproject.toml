@@ -3,15 +3,40 @@ name = "hinomo-mosaic-kukkiri-kiyo-ltx-v12"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
-    "torch>=2.14.0",
-    "torchvision",
-    "kukkiri",
-    "transformers==5.17.0",
-    "tensorrt-cu13>=10.0",
-    "nvidia-cuda-runtime-cu12",
-    "av>=14.0",
-    "opencv-python-headless>=4.10",
+    "torch==2.14.0+cu130",
+    "torchvision==0.29.0+cu130",
     "numpy>=2.0",
+    "opencv-python-headless>=4.10",
+    "rfdetr>=1.10",
+    "PyNvVideoCodec>=2.0",
+    "tensorrt-cu13>=11.3",
+    "onnx>=1.16",
+    "onnxconverter-common>=1.14",
+    "safetensors>=0.4",
+    "nvidia-cuda-runtime-cu12",
+    "av==18.1.0",
+    "transformers==5.17.0",
+    "accelerate==1.15.0",
+    "einops==0.8.2",
+    "scipy==1.18.1",
+    "colour-science==0.4.7",
+    "OpenImageIO==3.2.2.0",
+    "pillow>=11",
+    "tqdm>=4.66",
+    "triton-windows; sys_platform == 'win32'",
+]
+
+[tool.hinomo]
+extra_index_urls = ["https://pypi.nvidia.com"]
+no_deps_packages = [
+    "torch-tensorrt==2.14.0+cu130",
+    "dllist",
+    "psutil",
+    "torchaudio==2.11.0+cu130",
+    "cloudpickle",
+    "ltx-core @ https://github.com/Lightricks/LTX-2/archive/f0f2f8607189c78a72420b2b63cb1975b5eca179.zip#subdirectory=packages/ltx-core",
+    "ltx-pipelines @ https://github.com/Lightricks/LTX-2/archive/f0f2f8607189c78a72420b2b63cb1975b5eca179.zip#subdirectory=packages/ltx-pipelines",
+    "kukkiri @ https://github.com/treehog2/kukkiri/archive/refs/heads/main.zip",
 ]
 
 [tool.uv]

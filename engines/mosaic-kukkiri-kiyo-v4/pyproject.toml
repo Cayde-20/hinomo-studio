@@ -3,14 +3,27 @@ name = "hinomo-mosaic-kukkiri-kiyo-v4"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
-    "torch>=2.14.0",
-    "torchvision",
-    "kukkiri",
-    "tensorrt-cu13>=10.0",
+    "torch==2.14.0+cu130",
+    "torchvision==0.29.0+cu130",
+    "numpy>=2.0",
+    "opencv-python-headless>=4.10",
+    "rfdetr>=1.10",
+    "PyNvVideoCodec>=2.0",
+    "tensorrt-cu13>=11.3",
+    "onnx>=1.16",
+    "onnxconverter-common>=1.14",
+    "safetensors>=0.4",
     "nvidia-cuda-runtime-cu12",
     "av>=14.0",
-    "opencv-python-headless>=4.10",
-    "numpy>=2.0",
+]
+
+[tool.hinomo]
+extra_index_urls = ["https://pypi.nvidia.com"]
+no_deps_packages = [
+    "torch-tensorrt==2.14.0+cu130",
+    "dllist",
+    "psutil",
+    "kukkiri @ https://github.com/treehog2/kukkiri/archive/refs/heads/main.zip",
 ]
 
 [tool.uv]

@@ -189,6 +189,7 @@ impl WatermarkDiffuEraserParams {
 pub struct MosaicKukkiriParams {
     pub model: String,
     pub sensitivity: String,
+    pub skip_check: bool,
     pub dry_run_restore: bool,
 }
 
@@ -197,6 +198,7 @@ impl Default for MosaicKukkiriParams {
         Self {
             model: "kiyo-v4".into(),
             sensitivity: "high".into(),
+            skip_check: false,
             dry_run_restore: false,
         }
     }
@@ -216,6 +218,7 @@ impl MosaicKukkiriParams {
                 .and_then(Value::as_str)
                 .unwrap_or("high")
                 .to_owned(),
+            skip_check: false,
             dry_run_restore: false,
         }
     }
@@ -239,6 +242,7 @@ impl MosaicKukkiriParams {
         let mut params = Map::new();
         params.insert("model".into(), json!(self.model));
         params.insert("sensitivity".into(), json!(self.sensitivity));
+        params.insert("skip_check".into(), json!(self.skip_check));
         params.insert("dry_run_restore".into(), json!(self.dry_run_restore));
         Ok(params)
     }
@@ -251,6 +255,7 @@ pub struct MosaicKukkiriLtxParams {
     pub staged_mode: String,
     pub staged_passes: u32,
     pub min_free_vram_mb: u64,
+    pub skip_check: bool,
     pub dry_run_restore: bool,
 }
 
@@ -262,6 +267,7 @@ impl Default for MosaicKukkiriLtxParams {
             staged_mode: "auto".into(),
             staged_passes: 3,
             min_free_vram_mb: 7680,
+            skip_check: false,
             dry_run_restore: false,
         }
     }
@@ -291,6 +297,7 @@ impl MosaicKukkiriLtxParams {
                 .and_then(Value::as_u64)
                 .unwrap_or(3) as u32,
             min_free_vram_mb: 7680,
+            skip_check: false,
             dry_run_restore: false,
         }
     }
@@ -327,6 +334,7 @@ impl MosaicKukkiriLtxParams {
         params.insert("staged_mode".into(), json!(self.staged_mode));
         params.insert("staged_passes".into(), json!(self.staged_passes));
         params.insert("min_free_vram_mb".into(), json!(self.min_free_vram_mb));
+        params.insert("skip_check".into(), json!(self.skip_check));
         params.insert("dry_run_restore".into(), json!(self.dry_run_restore));
         Ok(params)
     }

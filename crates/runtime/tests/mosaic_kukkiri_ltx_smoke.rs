@@ -200,6 +200,8 @@ async fn invalid_payloads_are_rejected_with_invalid_input() {
             file_source.clone(),
             json!({"dry_run_restore": "yes"}),
         ),
+        ("out.mkv", file_source.clone(), json!({"skip_check": "yes"})),
+        ("out.mkv", file_source.clone(), json!({"skip_check": 1})),
         ("out.avi", file_source.clone(), dry_run_params("staged")),
         (
             "out.mkv",
@@ -423,6 +425,86 @@ fn catalog_defaults_match_kukkiri_ltx_engine() {
     assert_eq!(defaults["weights_download_gb"], 17);
     assert_eq!(defaults["min_free_vram_mb"], 7680);
     assert_eq!(defaults["dry_run_restore"], false);
+}
+
+#[test]
+fn ltx_skip_check_is_parsed_and_skipped_output_reports_invalid_input() {
+    if !video_dependencies_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let source = make_source(root.path(), 4);
+    let entry = repository_path("engines/mosaic-kukkiri-kiyo-ltx-v12/entrypoint.py");
+    let script = r#"
+import importlib.util, io, sys, threading
+entry_path, src_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+spec = importlib.util.spec_from_file_location("kukkiri_ltx_skip", entry_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+base = {"source_media": src_path, "output_path": out_path, "params": {}}
+assert mod.parse_request(base)["skip_check"] is False
+assert mod.parse_request({**base, "params": {"skip_check": True}})["skip_check"] is True
+
+captured = []
+class FakeProc:
+    returncode = 0
+    def __init__(self, cmd, **_kw):
+        captured.append(list(cmd))
+        self.stdout = io.StringIO("skipped: already uncensored or restored. Use --skip-check to restore anyway.\n")
+    def poll(self):
+        return 0
+    def wait(self, timeout=None):
+        return 0
+
+class DummySession:
+    def __init__(self):
+        self.cancelled = threading.Event()
+    def progress(self, *_a): pass
+    def emit(self, *_a): pass
+
+import av
+orig_find = mod.importlib.util.find_spec
+orig_popen = mod.subprocess.Popen
+mod.importlib.util.find_spec = lambda name: object() if name == "kukkiri" else orig_find(name)
+mod.subprocess.Popen = FakeProc
+try:
+    req = mod.parse_request({**base, "params": {"skip_check": True}})
+    try:
+        mod.run_kukkiri_ltx_cli(DummySession(), req, (av, None, None))
+        raise AssertionError("expected EngineFailure")
+    except mod.EngineFailure as exc:
+        assert exc.code == "INVALID_INPUT", exc.code
+        assert "skip pre-check" in str(exc).lower(), str(exc)
+    assert "--skip-check" in captured[0], captured[0]
+
+    req_default = mod.parse_request(base)
+    try:
+        mod.run_kukkiri_ltx_cli(DummySession(), req_default, (av, None, None))
+        raise AssertionError("expected EngineFailure")
+    except mod.EngineFailure as exc:
+        assert exc.code == "INVALID_INPUT", exc.code
+    assert "--skip-check" not in captured[1], captured[1]
+finally:
+    mod.importlib.util.find_spec = orig_find
+    mod.subprocess.Popen = orig_popen
+"#;
+    let output = Command::new(python())
+        .args([
+            "-c",
+            script,
+            entry.to_str().unwrap(),
+            source.to_str().unwrap(),
+            root.path().join("out.mkv").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "ltx skip_check test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

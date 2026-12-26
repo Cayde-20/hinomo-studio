@@ -191,6 +191,8 @@ pub enum VideoStageInput {
         #[serde(default)]
         min_free_vram_mb: Option<u64>,
         #[serde(default)]
+        skip_check: bool,
+        #[serde(default)]
         dry_run_restore: bool,
     },
     Upscaling {
@@ -1315,6 +1317,7 @@ impl AppRuntime {
                     staged_mode,
                     staged_passes,
                     min_free_vram_mb,
+                    skip_check,
                     dry_run_restore,
                 } => match engine_id.as_str() {
                     MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID => {
@@ -1340,6 +1343,7 @@ impl AppRuntime {
                         MosaicKukkiriParams {
                             model: effective_model,
                             sensitivity: effective_sensitivity,
+                            skip_check,
                             dry_run_restore,
                         }
                         .validate()
@@ -1351,6 +1355,7 @@ impl AppRuntime {
                         if let Some(sensitivity) = sensitivity {
                             params.insert("sensitivity".into(), serde_json::json!(sensitivity));
                         }
+                        params.insert("skip_check".into(), serde_json::json!(skip_check));
                         params.insert("dry_run_restore".into(), serde_json::json!(dry_run_restore));
                         let mut spec = VideoStageSpec::custom(
                             Stage::MosaicRestoration,
@@ -1402,6 +1407,7 @@ impl AppRuntime {
                             staged_mode: effective_staged_mode,
                             staged_passes: effective_staged_passes,
                             min_free_vram_mb: effective_min_free_vram_mb,
+                            skip_check,
                             dry_run_restore,
                         }
                         .validate()
@@ -1423,6 +1429,7 @@ impl AppRuntime {
                         if let Some(min_vram) = min_free_vram_mb {
                             params.insert("min_free_vram_mb".into(), serde_json::json!(min_vram));
                         }
+                        params.insert("skip_check".into(), serde_json::json!(skip_check));
                         params.insert("dry_run_restore".into(), serde_json::json!(dry_run_restore));
                         let mut spec = VideoStageSpec::custom(
                             Stage::MosaicRestoration,
@@ -2667,6 +2674,7 @@ mod tests {
                             staged_mode: None,
                             staged_passes: None,
                             min_free_vram_mb: None,
+                            skip_check: false,
                             dry_run_restore: true,
                         },
                         VideoStageInput::Upscaling {
@@ -2760,6 +2768,7 @@ mod tests {
                             staged_mode: None,
                             staged_passes: None,
                             min_free_vram_mb: None,
+                            skip_check: false,
                             dry_run_restore: true,
                         },
                     ],
@@ -2920,6 +2929,7 @@ runpy.run_path({target:?}, run_name="__main__")
                             staged_mode: None,
                             staged_passes: None,
                             min_free_vram_mb: None,
+                            skip_check: false,
                             dry_run_restore: true,
                         },
                         VideoStageInput::Upscaling {
@@ -3133,6 +3143,7 @@ runpy.run_path({target:?}, run_name="__main__")
                             staged_mode: None,
                             staged_passes: None,
                             min_free_vram_mb: None,
+                            skip_check: false,
                             dry_run_restore: true,
                         },
                     ],
@@ -3438,6 +3449,7 @@ runpy.run_path({target:?}, run_name="__main__")
                                 staged_mode: None,
                                 staged_passes: None,
                                 min_free_vram_mb: None,
+                                skip_check: false,
                                 dry_run_restore: true,
                             },
                         ],
@@ -3554,6 +3566,7 @@ runpy.run_path({target:?}, run_name="__main__")
                                 staged_mode: None,
                                 staged_passes: None,
                                 min_free_vram_mb: None,
+                                skip_check: false,
                                 dry_run_restore: true,
                             }],
                             hardware_tier: Some(HardwareTier::Gb16),
@@ -4458,6 +4471,7 @@ runpy.run_path({target:?}, run_name="__main__")
                             staged_mode: None,
                             staged_passes: None,
                             min_free_vram_mb: None,
+                            skip_check: false,
                             dry_run_restore: false,
                         },
                     ],
@@ -4633,6 +4647,7 @@ runpy.run_path({target:?}, run_name="__main__")
                     staged_mode: Some("staged".into()),
                     staged_passes: Some(3),
                     min_free_vram_mb: Some(7680),
+                    skip_check: true,
                     dry_run_restore: true,
                 },
                 VideoStageInput::Upscaling {
@@ -4662,6 +4677,7 @@ runpy.run_path({target:?}, run_name="__main__")
             Some(PathBuf::from("mosaic-kukkiri-kiyo-ltx-v12.mkv"))
         );
         assert_eq!(specs_3b[1].params["model"], "kiyo-ltx-v1.2");
+        assert_eq!(specs_3b[1].params["skip_check"], true);
         assert_eq!(
             specs_3b[2].artifact_name,
             Some(PathBuf::from("upscale-seedvr2-3b.mkv"))
@@ -4719,6 +4735,17 @@ runpy.run_path({target:?}, run_name="__main__")
         )
         .unwrap();
         assert!(matches!(legacy, VideoStageInput::Upscaling { .. }));
+        let legacy_mosaic: VideoStageInput = serde_json::from_str(
+            r#"{"stage":"mosaic_restoration","engine_id":"mosaic-kukkiri-kiyo-v4","dry_run_restore":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_mosaic,
+            VideoStageInput::MosaicRestoration {
+                skip_check: false,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
@@ -4788,6 +4815,7 @@ runpy.run_path({target:?}, run_name="__main__")
                             staged_mode: Some("staged".into()),
                             staged_passes: Some(3),
                             min_free_vram_mb: Some(7680),
+                            skip_check: true,
                             dry_run_restore: true,
                         },
                         VideoStageInput::Upscaling {

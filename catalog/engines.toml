@@ -59,7 +59,7 @@ non_commercial = false
 byob = false
 resource_kind = "gpu"
 min_vram_mb = 7680
-pytorch_index = "https://download.pytorch.org/whl/cu132"
+pytorch_index = "https://download.pytorch.org/whl/cu130"
 entrypoint = "engines/mosaic-kukkiri-kiyo-ltx-v12/entrypoint.py"
 default_params = { model = "kiyo-ltx-v1.2", sensitivity = "high", weights_download_gb = 17, staged_passes = 3, staged_mode = "auto", recommended_ram_gb = 32, min_free_vram_mb = 7680, dry_run_restore = false }
 

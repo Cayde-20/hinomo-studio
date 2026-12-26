@@ -347,6 +347,60 @@ fn directory_bytes(root: &Path) -> io::Result<u64> {
     Ok(total)
 }
 
+#[derive(Debug, Default)]
+struct HinomoInstallOptions {
+    extra_index_urls: Vec<String>,
+    no_deps_packages: Vec<String>,
+}
+
+fn parse_string_array(
+    table: &toml::value::Table,
+    key: &str,
+    error_message: &'static str,
+) -> Result<Vec<String>, InstallerError> {
+    let Some(value) = table.get(key) else {
+        return Ok(Vec::new());
+    };
+    let array = value
+        .as_array()
+        .ok_or(InstallerError::EngineSourceMissing(error_message))?;
+    let mut items = Vec::with_capacity(array.len());
+    for entry in array {
+        let text = entry
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(InstallerError::EngineSourceMissing(error_message))?;
+        items.push(text.to_owned());
+    }
+    Ok(items)
+}
+
+fn parse_hinomo_install_options(pyproject: &Path) -> Result<HinomoInstallOptions, InstallerError> {
+    let document: toml::Value = fs::read_to_string(pyproject)?
+        .parse()
+        .map_err(|_| InstallerError::EngineSourceMissing("pyproject.toml is not valid TOML"))?;
+    let Some(hinomo) = document
+        .get("tool")
+        .and_then(|tool| tool.get("hinomo"))
+        .and_then(toml::Value::as_table)
+    else {
+        return Ok(HinomoInstallOptions::default());
+    };
+    Ok(HinomoInstallOptions {
+        extra_index_urls: parse_string_array(
+            hinomo,
+            "extra_index_urls",
+            "tool.hinomo.extra_index_urls must be an array of non-empty strings",
+        )?,
+        no_deps_packages: parse_string_array(
+            hinomo,
+            "no_deps_packages",
+            "tool.hinomo.no_deps_packages must be an array of non-empty strings",
+        )?,
+    })
+}
+
 fn project_version(pyproject: &Path) -> Result<String, InstallerError> {
     let document: toml::Value = fs::read_to_string(pyproject)?
         .parse()
@@ -814,7 +868,8 @@ impl EngineInstaller {
             message: "installing Engine dependencies".into(),
         });
         let index = (!entry.pytorch_index.is_empty()).then_some(entry.pytorch_index.as_str());
-        let (step, args) = if source.join("uv.lock").is_file() {
+        let pyproject = source.join("pyproject.toml");
+        if source.join("uv.lock").is_file() {
             let mut args: Vec<OsString> = vec![
                 "sync".into(),
                 "--frozen".into(),
@@ -827,27 +882,59 @@ impl EngineInstaller {
             if let Some(index) = index {
                 args.extend(["--index".into(), index.into()]);
             }
-            ("sync", args)
+            run_uv(uv, "sync", &args, &environment).await?;
         } else {
+            let options = parse_hinomo_install_options(&pyproject)?;
+            let mut extra_indexes: Vec<String> = Vec::new();
+            if let Some(index) = index {
+                extra_indexes.push(index.to_owned());
+            }
+            for url in options.extra_index_urls {
+                if !extra_indexes.contains(&url) {
+                    extra_indexes.push(url);
+                }
+            }
+
             let mut args: Vec<OsString> = vec![
                 "pip".into(),
                 "install".into(),
                 "--python".into(),
                 python.as_os_str().into(),
                 "-r".into(),
-                source.join("pyproject.toml").into_os_string(),
+                pyproject.into_os_string(),
             ];
-            if let Some(index) = index {
-                args.extend([
-                    "--extra-index-url".into(),
-                    index.into(),
-                    "--index-strategy".into(),
-                    "unsafe-best-match".into(),
-                ]);
+            for url in &extra_indexes {
+                args.extend(["--extra-index-url".into(), url.into()]);
             }
-            ("pip install", args)
-        };
-        run_uv(uv, step, &args, &environment).await?;
+            if !extra_indexes.is_empty() {
+                args.extend(["--index-strategy".into(), "unsafe-best-match".into()]);
+            }
+            run_uv(uv, "pip install", &args, &environment).await?;
+
+            if !options.no_deps_packages.is_empty() {
+                on_progress(InstallProgress {
+                    phase: InstallPhase::InstallingPackages,
+                    message: "installing Engine packages (--no-deps)".into(),
+                });
+                let mut nodeps_args: Vec<OsString> = vec![
+                    "pip".into(),
+                    "install".into(),
+                    "--python".into(),
+                    python.as_os_str().into(),
+                    "--no-deps".into(),
+                ];
+                for url in &extra_indexes {
+                    nodeps_args.extend(["--extra-index-url".into(), url.into()]);
+                }
+                if !extra_indexes.is_empty() {
+                    nodeps_args.extend(["--index-strategy".into(), "unsafe-best-match".into()]);
+                }
+                for package in options.no_deps_packages {
+                    nodeps_args.push(package.into());
+                }
+                run_uv(uv, "pip install --no-deps", &nodeps_args, &environment).await?;
+            }
+        }
 
         on_progress(InstallProgress {
             phase: InstallPhase::Finalizing,
@@ -1688,5 +1775,108 @@ else:
                 .join("cudart64_12.dll");
             assert_eq!(fs::read(copied).unwrap(), b"kukkiri-cudart-12");
         }
+    }
+
+    #[tokio::test]
+    async fn install_parses_hinomo_extra_indexes_and_runs_two_step_no_deps_pip_install() {
+        let fixture = fixture(false);
+        let engine_dir = fixture.engines_root().join("mosaic-kukkiri-kiyo-v4");
+        fs::create_dir_all(&engine_dir).unwrap();
+        let pyproject = engine_dir.join("pyproject.toml");
+        fs::write(
+            &pyproject,
+            r#"[project]
+name = "hinomo-mosaic-kukkiri-kiyo-v4"
+version = "0.1.0"
+
+[tool.hinomo]
+extra_index_urls = ["https://pypi.nvidia.com", "https://download.pytorch.org/whl/cu130"]
+no_deps_packages = [
+    "torch-tensorrt==2.14.0+cu130",
+    "kukkiri @ https://github.com/treehog2/kukkiri/archive/refs/heads/main.zip",
+]
+"#,
+        )
+        .unwrap();
+        fs::write(engine_dir.join("entrypoint.py"), "").unwrap();
+
+        let parsed = parse_hinomo_install_options(&pyproject).unwrap();
+        assert_eq!(
+            parsed.extra_index_urls,
+            vec![
+                "https://pypi.nvidia.com".to_owned(),
+                "https://download.pytorch.org/whl/cu130".to_owned()
+            ]
+        );
+        assert_eq!(parsed.no_deps_packages.len(), 2);
+
+        fixture
+            .installer
+            .install("mosaic-kukkiri-kiyo-v4", true, |_| {})
+            .await
+            .unwrap();
+        let calls = fixture.calls();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+
+        let step1: Vec<&str> = calls[1]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(&step1[..2], ["pip", "install"]);
+        assert!(step1.windows(2).any(|p| p
+            == [
+                "--extra-index-url",
+                "https://download.pytorch.org/whl/cu130"
+            ]));
+        assert!(step1
+            .windows(2)
+            .any(|p| p == ["--extra-index-url", "https://pypi.nvidia.com"]));
+        assert_eq!(
+            step1
+                .windows(2)
+                .filter(|p| p
+                    == &[
+                        "--extra-index-url",
+                        "https://download.pytorch.org/whl/cu130"
+                    ])
+                .count(),
+            1,
+            "duplicate extra-index-url should be deduplicated"
+        );
+        assert!(step1
+            .windows(2)
+            .any(|p| p == ["--index-strategy", "unsafe-best-match"]));
+
+        let step2: Vec<&str> = calls[2]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(&step2[..2], ["pip", "install"]);
+        assert!(step2.contains(&"--no-deps"));
+        assert!(step2
+            .windows(2)
+            .any(|p| p == ["--extra-index-url", "https://pypi.nvidia.com"]));
+        assert!(step2
+            .windows(2)
+            .any(|p| p == ["--index-strategy", "unsafe-best-match"]));
+        assert!(step2.contains(&"torch-tensorrt==2.14.0+cu130"));
+        assert!(step2.contains(
+            &"kukkiri @ https://github.com/treehog2/kukkiri/archive/refs/heads/main.zip"
+        ));
+
+        // Missing [tool.hinomo] returns empty defaults cleanly.
+        let empty = parse_hinomo_install_options(
+            &fixture
+                .engines_root()
+                .join("watermark-lama")
+                .join("pyproject.toml"),
+        )
+        .unwrap();
+        assert!(empty.extra_index_urls.is_empty());
+        assert!(empty.no_deps_packages.is_empty());
     }
 }

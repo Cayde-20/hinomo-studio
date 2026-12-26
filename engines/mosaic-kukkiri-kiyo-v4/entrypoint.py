@@ -83,6 +83,10 @@ def parse_request(spec):
     if type(dry_run) is not bool:
         _invalid("params.dry_run_restore must be a boolean")
 
+    skip_check = params.get("skip_check", False)
+    if type(skip_check) is not bool:
+        _invalid("params.skip_check must be a boolean")
+
     return {
         "source": source,
         "output": output,
@@ -90,6 +94,7 @@ def parse_request(spec):
         "sensitivity": sensitivity,
         "device": device,
         "dry_run": dry_run,
+        "skip_check": skip_check,
         "clip_range": spec.get("clip_range"),
     }
 
@@ -360,6 +365,8 @@ def run_kukkiri_cli(session, request, modules):
             "--sensitivity",
             request["sensitivity"],
         ]
+        if request["skip_check"]:
+            command.append("--skip-check")
 
         tail = collections.deque(maxlen=64)
         proc = subprocess.Popen(
@@ -417,6 +424,12 @@ def run_kukkiri_cli(session, request, modules):
             raise EngineFailure("ENGINE_CRASH", f"kukkiri CLI exited with code {proc.returncode}")
 
         if not tmp_out.is_file():
+            combined = "\n".join(tail).lower()
+            if "skipped:" in combined or "--skip-check" in combined:
+                raise EngineFailure(
+                    "INVALID_INPUT",
+                    "kukkiri skipped video (detected as already uncensored/restored); enable Skip pre-check to force restore",
+                )
             raise EngineFailure("ENGINE_CRASH", "kukkiri CLI produced no output video")
 
         return _transcode_result(session, tmp_out, output, av)
