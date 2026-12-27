@@ -13,7 +13,7 @@ use std::{
     num::NonZeroU64,
     path::{Component, Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 use thiserror::Error;
@@ -219,11 +219,12 @@ impl ValidatedArtifact {
 
     pub(crate) async fn verify_media(
         &self,
+        tools: &MediaTools,
         validation: &ArtifactValidation,
         timeout: Duration,
     ) -> io::Result<()> {
         if let ArtifactValidation::Media(expectation) = validation {
-            let probe = MediaTools::default().probe_command(&self.path);
+            let probe = tools.probe_command(&self.path);
             let output = time::timeout(
                 timeout,
                 crate::background_command(probe.program)
@@ -283,15 +284,38 @@ pub enum SupervisorError {
     TreeTermination,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SharedMediaTools(Arc<RwLock<MediaTools>>);
+
+impl SharedMediaTools {
+    pub fn get(&self) -> MediaTools {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set(&self, tools: MediaTools) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = tools;
+    }
+}
+
 #[derive(Clone)]
 pub struct Supervisor {
+    pub(crate) media_tools: SharedMediaTools,
     monitor: Arc<dyn GpuMonitor>,
     config: SupervisorConfig,
 }
 
 impl Supervisor {
     pub fn new(monitor: Arc<dyn GpuMonitor>, config: SupervisorConfig) -> Self {
-        Self { monitor, config }
+        Self {
+            monitor,
+            config,
+            media_tools: SharedMediaTools::default(),
+        }
+    }
+
+    pub fn with_media_tools(self, tools: MediaTools) -> Self {
+        self.media_tools.set(tools);
+        self
     }
 
     pub async fn check_available(&self, required_mb: u64) -> Result<Option<u64>, RecoveryError> {
@@ -491,7 +515,11 @@ impl Supervisor {
         let result = match candidate {
             Some(artifact)
                 if artifact
-                    .verify_media(&request.validation, self.config.io_timeout)
+                    .verify_media(
+                        &self.media_tools.get(),
+                        &request.validation,
+                        self.config.io_timeout,
+                    )
                     .await
                     .is_ok() =>
             {

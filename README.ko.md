@@ -49,7 +49,7 @@
 
 ## 무설치 ZIP 실행
 
-Windows 11 x64, NVIDIA CUDA GPU와 드라이버, Microsoft Edge WebView2 Runtime을 준비해 주세요. `ffmpeg`와 `ffprobe`를 PATH에 추가해 주세요. 영상을 출력하려면 GPU와 FFmpeg 모두 NVENC를 지원해야 합니다. 앱은 `nvidia-smi`로 GPU를 감지합니다.
+Windows 11 x64, NVIDIA CUDA GPU와 드라이버, Microsoft Edge WebView2 Runtime을 준비해 주세요. 영상을 출력하려면 GPU와 FFmpeg 모두 NVENC를 지원해야 하며, 앱은 `nvidia-smi`로 GPU를 감지합니다. PATH에 `ffmpeg`와 `ffprobe`가 없어도 앱 실행 후 상단 안내 배너나 엔진 설정에서 **FFmpeg 자동 설치** 버튼으로 내려받아 체크섬을 검증한 뒤 바로 사용할 수 있습니다. 자동 설치 시 두 파일은 앱 데이터 폴더의 `<data_dir>/tools/ffmpeg/bin`에 저장됩니다. 수동으로 준비할 때는 `ffmpeg.exe`와 `ffprobe.exe`를 모두 해당 위치에 넣거나 두 파일이 있는 폴더를 `PATH`에 추가해 주세요.
 
 1. ZIP과 `.sha256` 파일을 같은 폴더에 내려받아 주세요. 해당 폴더에서 다음 명령을 실행하고 결과가 `True`인지 확인해 주세요.
 
@@ -60,7 +60,7 @@ $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant
 ```
 
 2. 쓰기 가능한 폴더에 ZIP 전체를 풀고 `engines/` 폴더를 `hinomo-desktop.exe` 옆에 두세요. 휴대용 모드를 사용하려면 앱을 실행하기 전에 같은 폴더에 `portable.txt`라는 빈 일반 파일을 만들어 주세요.
-3. `hinomo-desktop.exe`를 실행한 뒤 엔진 설정에서 필요한 엔진의 이용 조건을 확인하고 설치에 동의해 주세요. 설치 프로그램은 PATH에 있는 `uv`를 사용합니다. 없으면 자동으로 내려받고 체크섬을 확인합니다. 설치에는 인터넷 연결과 충분한 여유 공간이 필요합니다.
+3. `hinomo-desktop.exe`를 실행한 뒤 FFmpeg가 없으면 상단 배너에서 **FFmpeg 자동 설치**를 눌러 주세요. 이어서 엔진 설정에서 필요한 엔진의 이용 조건을 확인하고 설치에 동의해 주세요. 설치 프로그램은 PATH에 있는 `uv`를 사용하며, 없으면 자동으로 내려받고 체크섬을 확인합니다. 설치에는 인터넷 연결과 충분한 여유 공간이 필요합니다.
 
 ### 데이터 저장 위치
 

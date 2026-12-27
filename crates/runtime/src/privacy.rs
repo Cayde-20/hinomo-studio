@@ -1,4 +1,4 @@
-use crate::supervisor::is_link;
+use crate::supervisor::{is_link, SharedMediaTools};
 use fs2::FileExt;
 use hinomo_core::domain::{ClipRange, Stage, SubtitleOutputOptions};
 use hinomo_media::{MediaError, MediaTools, NvencCodec};
@@ -138,6 +138,7 @@ fn cleanup_owned_session(path: &Path, lock: File) -> io::Result<()> {
 
 #[derive(Debug, Clone)]
 pub struct PrivateWorkspaces {
+    pub(crate) media_tools: SharedMediaTools,
     root: PathBuf,
 }
 
@@ -153,10 +154,14 @@ impl PrivateWorkspaces {
         }
         Ok(Self {
             root: root.canonicalize()?,
+            media_tools: SharedMediaTools::default(),
         })
     }
 
     fn guard(&self) -> io::Result<File> {
+        if is_link(&fs::symlink_metadata(&self.root)?) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let lock = lock_file(&self.root.join(".workspace-lock"))?;
         FileExt::lock_exclusive(&lock)?;
         Ok(lock)
@@ -370,12 +375,13 @@ fn mtime_ns(meta: &fs::Metadata) -> io::Result<u64> {
 
 impl RecoveryMeta {
     pub fn capture(
+        tools: &MediaTools,
         source: &Path,
         clip_range: Option<ClipRange>,
         contract: OutputContract,
     ) -> io::Result<Self> {
         let meta = source.metadata()?;
-        let info = MediaTools::default()
+        let info = tools
             .probe(source)
             .map_err(|_| io::ErrorKind::InvalidData)?;
         Ok(Self {
@@ -645,6 +651,9 @@ impl RecoverySession {
         };
         let mut pending = vec![self.path.clone()];
         let mut linked = false;
+        let tools = self.manager.media_tools.get();
+        let mut ffprobe_valid = None;
+        let mut probe_block = None;
         while let Some(dir) = pending.pop() {
             let restored = ((dir == self.path && dir.join(META).exists())
                 || dir.join("restored.mp4").exists())
@@ -658,14 +667,23 @@ impl RecoverySession {
             for mut candidate in [restored, parts].into_iter().flatten() {
                 let usable = match &candidate.stage {
                     RecoveryStage::Parts(_) => true,
-                    RecoveryStage::Restored(video) => match MediaTools::default().probe(video) {
-                        Ok(_) => true,
-                        Err(MediaError::MissingVideo) => false,
-                        Err(_) => {
-                            candidate.blocked = Some("FFprobe could not verify the video. Check FFprobe and file access, then retry.");
-                            true
+                    RecoveryStage::Restored(video) => {
+                        let valid = *ffprobe_valid.get_or_insert_with(|| tools.has_valid_ffprobe());
+                        match valid.then(|| tools.probe(video)) {
+                            Some(Ok(_)) => true,
+                            Some(Err(MediaError::MissingVideo))
+                                if tools
+                                    .confirms_missing_video(video, self.manager.root.parent()) =>
+                            {
+                                false
+                            }
+                            None | Some(Err(_)) => {
+                                probe_block = Some("FFprobe could not verify the video. Check FFprobe and file access, then retry.");
+                                candidate.blocked = probe_block;
+                                true
+                            }
                         }
-                    },
+                    }
                 };
                 let rank = |cp: &KukkiriCheckpoint| {
                     (
@@ -707,6 +725,8 @@ impl RecoverySession {
         }
         if linked || self.lock.metadata()?.len() == CLEANUP_PENDING {
             info.checkpoint = None;
+        } else if let Some(checkpoint) = &mut info.checkpoint {
+            checkpoint.blocked = probe_block.or(checkpoint.blocked);
         }
         Ok(info)
     }
@@ -820,7 +840,7 @@ mod tests {
             contract.completed_stage_count = 2;
             contract.final_video_artifact = Some("upscale-tspan.mkv".into());
         }
-        RecoveryMeta::capture(&source, None, contract)
+        RecoveryMeta::capture(&manager.media_tools.get(), &source, None, contract)
             .unwrap()
             .save(&session)
             .unwrap();

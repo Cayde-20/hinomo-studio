@@ -4,6 +4,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type {
+  FfmpegInstallProgressEvent,
+  FfmpegStatus,
   SystemResourcesInfo,
   PowerCountdownEvent,
   PowerActionStatusResponse,
@@ -660,6 +662,39 @@ export async function onVideoDrop(handler: (paths: string[]) => void): Promise<U
   return getCurrentWebview().onDragDropEvent(({ payload }) => {
     if (payload.type === "drop" && payload.paths.length) handler(payload.paths);
   });
+}
+
+export async function getFfmpegStatus(): Promise<FfmpegStatus> {
+  if (isTauriRuntime()) return invoke<FfmpegStatus>("get_ffmpeg_status");
+  return {
+    available: true,
+    source: "system_path",
+    ffmpeg_path: "ffmpeg",
+    ffprobe_path: "ffprobe",
+    version: "ffmpeg (preview)",
+    auto_install_supported: true,
+  };
+}
+
+export async function installFfmpeg(): Promise<FfmpegStatus> {
+  if (isTauriRuntime()) return invoke<FfmpegStatus>("install_ffmpeg");
+  return {
+    available: true,
+    source: "managed",
+    ffmpeg_path: "data/tools/ffmpeg/bin/ffmpeg.exe",
+    ffprobe_path: "data/tools/ffmpeg/bin/ffprobe.exe",
+    version: "ffmpeg (preview)",
+    auto_install_supported: true,
+  };
+}
+
+export async function subscribeFfmpegInstallProgress(
+  handler: (event: FfmpegInstallProgressEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<FfmpegInstallProgressEvent>("ffmpeg-install-progress", (e) =>
+    handler(e.payload)
+  );
 }
 
 export async function getSystemResources(): Promise<SystemResourcesInfo> {

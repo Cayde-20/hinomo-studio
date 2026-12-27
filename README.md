@@ -49,7 +49,7 @@ These captures use the actual frontend with simulated desktop responses and an o
 
 ## Quick Start (Portable ZIP)
 
-Use Windows 11 x64 with an NVIDIA CUDA GPU and driver, Microsoft Edge WebView2 Runtime, and `ffmpeg` and `ffprobe` on PATH. Video export requires NVENC support in both the GPU and FFmpeg. GPU detection uses `nvidia-smi`.
+Use Windows 11 x64 with an NVIDIA CUDA GPU and driver and Microsoft Edge WebView2 Runtime. Video export requires NVENC support in both the GPU and FFmpeg, and GPU detection uses `nvidia-smi`. If `ffmpeg` and `ffprobe` are not on PATH yet, click **Install FFmpeg** in the top banner or Engine Settings after launching the app to download and verify them automatically. Automatic installation saves both tools to `<data_dir>/tools/ffmpeg/bin` in the app data folder. For manual setup, put both `ffmpeg.exe` and `ffprobe.exe` there or add their folder to `PATH`.
 
 1. Download the ZIP and its `.sha256` file into the same folder. Run the following in PowerShell and continue only if it prints `True`.
 
@@ -60,7 +60,7 @@ $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant
 ```
 
 2. Extract the entire ZIP to a writable directory. Keep `engines/` beside `hinomo-desktop.exe`. For portable storage, create an empty file named `portable.txt` beside the executable before starting it.
-3. Run `hinomo-desktop.exe`. In Engine Settings, select an engine, review its terms and consent to installation. The installer uses `uv` from PATH or downloads and checks it automatically. Engine setup requires internet access and disk space.
+3. Run `hinomo-desktop.exe`. If FFmpeg is missing, click **Install FFmpeg** in the banner. Then open Engine Settings, select an engine, review its terms and consent to installation. The installer uses `uv` from PATH or downloads and checks it automatically. Engine setup requires internet access and disk space.
 
 ### Data location
 

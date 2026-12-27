@@ -1,10 +1,15 @@
 use hinomo_core::domain::{ClipRange, PreviewSample, SourceMedia};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     ffi::OsString,
     fs,
+    io::Read,
     path::{Path, PathBuf},
-    process::Output,
+    process::{Output, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 
@@ -208,6 +213,15 @@ impl NvencCodec {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaToolsSource {
+    SystemPath,
+    Bundled,
+    Managed,
+    Missing,
+}
+
 #[derive(Debug, Clone)]
 pub struct MediaTools {
     ffmpeg: PathBuf,
@@ -226,6 +240,69 @@ impl MediaTools {
             ffmpeg: ffmpeg.into(),
             ffprobe: ffprobe.into(),
         }
+    }
+
+    pub fn ffmpeg_path(&self) -> &Path {
+        &self.ffmpeg
+    }
+
+    pub fn ffprobe_path(&self) -> &Path {
+        &self.ffprobe
+    }
+
+    pub fn bin_dir(&self) -> Option<&Path> {
+        let parent = self.ffmpeg.parent()?;
+        if parent.as_os_str().is_empty() {
+            None
+        } else {
+            Some(parent)
+        }
+    }
+
+    pub fn probe_version(&self) -> Option<String> {
+        let version = tool_version(&self.ffmpeg, "ffmpeg")?;
+        self.has_valid_ffprobe().then_some(version)
+    }
+
+    pub fn has_valid_ffprobe(&self) -> bool {
+        tool_version(&self.ffprobe, "ffprobe").is_some()
+    }
+
+    pub fn discover(
+        app_dir: Option<&Path>,
+        data_dir: Option<&Path>,
+    ) -> Option<(Self, MediaToolsSource)> {
+        Self::discover_verified(app_dir, data_dir).map(|(tools, source, _)| (tools, source))
+    }
+
+    pub fn discover_verified(
+        app_dir: Option<&Path>,
+        data_dir: Option<&Path>,
+    ) -> Option<(Self, MediaToolsSource, String)> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        Self::discover_in(std::env::split_paths(&path), app_dir, data_dir)
+    }
+
+    fn discover_in(
+        paths: impl Iterator<Item = PathBuf>,
+        app_dir: Option<&Path>,
+        data_dir: Option<&Path>,
+    ) -> Option<(Self, MediaToolsSource, String)> {
+        let paths: Vec<_> = paths.filter(|dir| !dir.as_os_str().is_empty()).collect();
+        let mut system = paths
+            .iter()
+            .cloned()
+            .map(|dir| (dir, MediaToolsSource::SystemPath));
+        let verify = |(dir, source): (PathBuf, MediaToolsSource)| {
+            let (ffmpeg, ffprobe) = pair_in_dir(&dir)?;
+            let tools = Self::new(ffmpeg, ffprobe);
+            let version = tools.probe_version()?;
+            Some((tools, source, version))
+        };
+        system
+            .find_map(verify)
+            .or_else(|| split_path_pair(&paths))
+            .or_else(|| fallback_directories(app_dir, data_dir).find_map(verify))
     }
 
     pub fn probe_command(&self, path: &Path) -> MediaCommand {
@@ -250,6 +327,34 @@ impl MediaTools {
         }
         let output = self.probe_command(path).output()?;
         parse_ffprobe(&output.stdout)
+    }
+
+    pub fn confirms_missing_video(&self, path: &Path, data_dir: Option<&Path>) -> bool {
+        let system_path = std::env::var_os("PATH").unwrap_or_default();
+        let app = std::env::current_exe().ok();
+        let fallback = fallback_directories(app.as_deref().and_then(Path::parent), data_dir);
+        let dirs = std::env::split_paths(&system_path)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .chain(fallback.map(|(dir, _)| dir));
+        let mut seen = HashSet::new();
+        if let Ok(selected) = self.ffprobe.canonicalize() {
+            seen.insert(selected);
+        }
+        for dir in dirs {
+            let probe = dir.join(tool_binary_names().1);
+            if !probe.is_file()
+                || !seen.insert(probe.canonicalize().unwrap_or_else(|_| probe.clone()))
+            {
+                continue;
+            }
+            let candidate = Self::new(&self.ffmpeg, probe);
+            if candidate.has_valid_ffprobe()
+                && !matches!(candidate.probe(path), Err(MediaError::MissingVideo))
+            {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn extract_frame_command(
@@ -619,6 +724,102 @@ fn strings<const N: usize>(values: [&str; N]) -> Vec<OsString> {
     values.into_iter().map(OsString::from).collect()
 }
 
+fn fallback_directories<'a>(
+    app_dir: Option<&'a Path>,
+    data_dir: Option<&Path>,
+) -> impl Iterator<Item = (PathBuf, MediaToolsSource)> + 'a {
+    let bundled = app_dir.into_iter().flat_map(|dir| {
+        ["tools/ffmpeg/bin", "tools/ffmpeg", "ffmpeg/bin", "ffmpeg"]
+            .map(|rel| (dir.join(rel), MediaToolsSource::Bundled))
+    });
+    let managed = data_dir.map(|dir| (dir.join("tools/ffmpeg/bin"), MediaToolsSource::Managed));
+    bundled.chain(managed)
+}
+
+fn tool_version(program: &Path, tool: &str) -> Option<String> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut child = hinomo_core::background_command(program)
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (sender, receiver) = mpsc::channel();
+    let reader = thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        if stdout.take(64 * 1024).read_to_end(&mut bytes).is_ok() {
+            let _ = sender.send(bytes);
+        }
+    });
+    let status = loop {
+        if reader.is_err() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let bytes = receiver
+        .recv_timeout(deadline.checked_duration_since(Instant::now())?)
+        .ok()?;
+    let output = String::from_utf8_lossy(&bytes);
+    let line = output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let mut tokens = line.split_whitespace();
+    (tokens.next()?.eq_ignore_ascii_case(tool) && tokens.next()?.eq_ignore_ascii_case("version"))
+        .then(|| line.to_owned())
+}
+
+fn tool_binary_names() -> (&'static str, &'static str) {
+    if cfg!(windows) {
+        ("ffmpeg.exe", "ffprobe.exe")
+    } else {
+        ("ffmpeg", "ffprobe")
+    }
+}
+
+fn pair_in_dir(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let (ffmpeg_name, ffprobe_name) = tool_binary_names();
+    let ffmpeg = dir.join(ffmpeg_name);
+    let ffprobe = dir.join(ffprobe_name);
+    (ffmpeg.is_file() && ffprobe.is_file()).then_some((ffmpeg, ffprobe))
+}
+
+fn split_path_pair(paths: &[PathBuf]) -> Option<(MediaTools, MediaToolsSource, String)> {
+    let (ff, fp) = tool_binary_names();
+    for dir in paths {
+        let ffmpeg = dir.join(ff);
+        if !ffmpeg.is_file() {
+            continue;
+        }
+        for other in paths.iter().filter(|other| *other != dir) {
+            let ffprobe = other.join(fp);
+            if ffprobe.is_file() {
+                let tools = MediaTools::new(&ffmpeg, ffprobe);
+                if let Some(version) = tools.probe_version() {
+                    return Some((tools, MediaToolsSource::SystemPath, version));
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -814,5 +1015,151 @@ mod tests {
                 NvencCodec::Hevc,
             )
             .is_err());
+    }
+
+    fn version_fixture(name: &str, cases: &[&str]) -> (PathBuf, Vec<PathBuf>) {
+        let root =
+            std::env::temp_dir().join(format!("hinomo-versions-{name}-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let stub = root.join("stub.rs");
+        fs::write(
+            &stub,
+            r#"
+fn main() {
+    let path = std::env::current_exe().unwrap();
+    let tool = path.file_stem().unwrap().to_str().unwrap();
+    match path.parent().unwrap().file_name().unwrap().to_str().unwrap() {
+        "wrong" => println!("ffmpeg version wrong"),
+        "empty" => {},
+        "bad-ffmpeg" if tool == "ffmpeg" => println!("ffmpeg versionless 7.0"),
+        "bad-ffprobe" if tool == "ffprobe" => println!("ffprobe versionless 7.0"),
+        "hang" => {
+            println!("{} version hanging", tool);
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+        _ => println!("\n  {} VERSION valid", tool.to_uppercase()),
+    }
+}
+"#,
+        )
+        .unwrap();
+        let result = hinomo_core::background_command("rustc")
+            .arg(stub)
+            .arg("--out-dir")
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let exe = root.join(format!("stub{}", std::env::consts::EXE_SUFFIX));
+        let (ff, fp) = tool_binary_names();
+        let paths = cases
+            .iter()
+            .map(|name| {
+                let dir = root.join(name);
+                fs::create_dir_all(&dir).unwrap();
+                for binary in [ff, fp] {
+                    fs::copy(&exe, dir.join(binary)).unwrap();
+                }
+                dir
+            })
+            .collect();
+        (root, paths)
+    }
+
+    #[test]
+    fn discovery_rejects_wrong_empty_and_hanging_versions() {
+        let (root, paths) = version_fixture("invalid", &["wrong", "empty", "hang", "valid"]);
+        let (ff, fp) = tool_binary_names();
+        let start = Instant::now();
+        let (tools, source, version) =
+            MediaTools::discover_in(paths.clone().into_iter(), None, None).unwrap();
+        assert_eq!(source, MediaToolsSource::SystemPath);
+        assert_eq!(tools.bin_dir(), Some(paths[3].as_path()));
+        assert_eq!(version, "FFMPEG VERSION valid");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(MediaTools::new(paths[3].join(ff), paths[1].join(fp))
+            .probe_version()
+            .is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn discovery_rejects_versionless_for_both_tools() {
+        let (root, paths) = version_fixture(
+            "versionless",
+            &["bad-ffmpeg", "bad-ffprobe", "valid", "probe-only"],
+        );
+        for invalid in &paths[..2] {
+            let candidates = [invalid.clone(), paths[2].clone()];
+            let (tools, _, _) =
+                MediaTools::discover_in(candidates.into_iter(), None, None).unwrap();
+            assert_eq!(tools.bin_dir(), Some(paths[2].as_path()));
+        }
+        let (ff, fp) = tool_binary_names();
+        fs::remove_file(paths[2].join(fp)).unwrap();
+        fs::remove_file(paths[3].join(ff)).unwrap();
+        let (tools, _, _) =
+            MediaTools::discover_in(paths[2..].iter().cloned(), None, None).unwrap();
+        assert_eq!(tools.ffmpeg_path(), paths[2].join(ff));
+        assert_eq!(tools.ffprobe_path(), paths[3].join(fp));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn discovery_skips_broken_path_and_bundled_pairs() {
+        let (system, _) = MediaTools::discover(None, None).unwrap();
+        let dir = std::env::temp_dir().join(format!("hinomo-fallback-{}", std::process::id()));
+        let broken = dir.join("tools/ffmpeg/bin");
+        let data = dir.join("data");
+        let managed = data.join("tools/ffmpeg/bin");
+        fs::create_dir_all(&broken).unwrap();
+        fs::create_dir_all(&managed).unwrap();
+        let (ff, fp) = tool_binary_names();
+        fs::write(broken.join(ff), b"broken").unwrap();
+        fs::write(broken.join(fp), b"broken").unwrap();
+        let paths = [
+            broken.clone(),
+            system.ffmpeg_path().parent().unwrap().to_path_buf(),
+            system.ffprobe_path().parent().unwrap().to_path_buf(),
+        ];
+        let (tools, source, _) =
+            MediaTools::discover_in(paths.into_iter(), Some(&dir), Some(&data)).unwrap();
+        assert_eq!(source, MediaToolsSource::SystemPath);
+        assert_eq!(tools.ffmpeg_path(), system.ffmpeg_path());
+        assert_eq!(tools.ffprobe_path(), system.ffprobe_path());
+        for (source, name) in [(system.ffmpeg_path(), ff), (system.ffprobe_path(), fp)] {
+            let source = source.canonicalize().unwrap();
+            let target = managed.join(name);
+            if fs::hard_link(&source, &target).is_err() {
+                fs::copy(source, target).unwrap();
+            }
+        }
+        let (tools, source, _) =
+            MediaTools::discover_in([broken].into_iter(), Some(&dir), Some(&data)).unwrap();
+        assert_eq!(source, MediaToolsSource::Managed);
+        assert_eq!(tools.bin_dir(), Some(managed.as_path()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pair_in_dir_and_bin_dir_detect_local_tools() {
+        let dir =
+            std::env::temp_dir().join(format!("hinomo-media-discover-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("tools").join("ffmpeg").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let (ff_name, fp_name) = tool_binary_names();
+        fs::write(bin.join(ff_name), b"").unwrap();
+        assert!(pair_in_dir(&bin).is_none());
+        fs::write(bin.join(fp_name), b"").unwrap();
+        let (ff, fp) = pair_in_dir(&bin).unwrap();
+        let tools = MediaTools::new(ff, fp);
+        assert_eq!(tools.bin_dir(), Some(bin.as_path()));
+        assert_eq!(MediaTools::default().bin_dir(), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

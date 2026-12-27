@@ -1,3 +1,4 @@
+import { formatFfmpegProgress } from "../lib/i18n";
 import { HelpHint } from "../components/HelpHint";
 import { stageNames, useTranslation } from "../lib/language";
 import { useMemo, useState, type CSSProperties } from "react";
@@ -58,6 +59,8 @@ import {
 import type {
   EngineCatalogItem,
   EngineInstallProgressEvent,
+  FfmpegInstallProgressEvent,
+  FfmpegStatus,
   Stage,
   TermDictionary,
   TermEntry,
@@ -94,6 +97,12 @@ const CATEGORY_ITEMS: { key: "all" | Stage; icon: typeof CpuChipIcon }[] = [
 
 interface EngineSettingsPageProps {
   engines: EngineCatalogItem[];
+  ffmpegStatus?: FfmpegStatus | null;
+  ffmpegProgress?: FfmpegInstallProgressEvent | null;
+  isInstallingFfmpeg?: boolean;
+  ffmpegError?: string;
+  onInstallFfmpeg?: () => Promise<void>;
+  onRefreshFfmpeg?: () => Promise<void>;
   translationProfiles: TranslationProfileView[];
   termDictionaries: TermDictionary[];
   installProgress: Record<string, EngineInstallProgressEvent>;
@@ -103,8 +112,24 @@ interface EngineSettingsPageProps {
   onAppendActivity: (message: string) => void;
 }
 
+const EXTRA_SETUP_ENGINES: Record<
+  string,
+  "extraSetupPropainter" | "extraSetupSeedvr2" | "extraSetupDiffueraser"
+> = {
+  "watermark-propainterx": "extraSetupPropainter",
+  "upscale-seedvr2-3b": "extraSetupSeedvr2",
+  "upscale-seedvr2-7b": "extraSetupSeedvr2",
+  "watermark-diffueraser": "extraSetupDiffueraser",
+};
+
 export default function EngineSettingsPage({
   engines,
+  ffmpegStatus = null,
+  ffmpegProgress = null,
+  isInstallingFfmpeg = false,
+  ffmpegError = "",
+  onInstallFfmpeg,
+  onRefreshFfmpeg,
   translationProfiles,
   termDictionaries,
   installProgress,
@@ -499,7 +524,7 @@ export default function EngineSettingsPage({
       </List>
       <Divider />
       <Heading level={4} accessibilityLevel={2} style={sideNavHeading}>
-        Subtitles & Translation
+        {t("subtitlesAndTranslation")}
       </Heading>
       <List density="spacious">
         <ListItem
@@ -561,12 +586,13 @@ export default function EngineSettingsPage({
           {t("installed")} · {installedCount} / {visibleEngines.length}
         </Text>
         <Button
-          label="Refresh status"
+          label={t("refreshStatus")}
           size="sm"
           variant="secondary"
           icon={<Icon icon={ArrowPathIcon} size="xsm" />}
           onClick={() => {
             void onRefreshEngines();
+            if (!isInstallingFfmpeg) void onRefreshFfmpeg?.();
             void onRefreshProfiles();
             void onRefreshDictionaries();
           }}
@@ -829,6 +855,60 @@ export default function EngineSettingsPage({
                 </VStack>
               )}
 
+              {isEngineCategory && ffmpegStatus && (
+                <Banner
+                  status={ffmpegStatus.available ? "success" : "warning"}
+                  title={
+                    ffmpegStatus.available
+                      ? `${t("ffmpegReadyLabel")} · ${t(
+                          ffmpegStatus.source === "managed"
+                            ? "ffmpegManaged"
+                            : ffmpegStatus.source === "bundled"
+                              ? "ffmpegBundled"
+                              : "ffmpegSystem"
+                        )}`
+                      : t("ffmpegMissingTitle")
+                  }
+                  description={
+                    ffmpegStatus.available
+                      ? ffmpegStatus.version ?? ffmpegStatus.ffmpeg_path ?? undefined
+                      : ffmpegError
+                        ? ffmpegError
+                        : isInstallingFfmpeg && ffmpegProgress
+                          ? formatFfmpegProgress(t, ffmpegProgress)
+                          : t(
+                              ffmpegStatus.auto_install_supported
+                                ? "ffmpegMissingDesc"
+                                : "ffmpegManualDesc"
+                            )
+                  }
+                  endContent={
+                    !ffmpegStatus.available && (
+                      <HStack gap={2} vAlign="center">
+                        {ffmpegStatus.auto_install_supported && onInstallFfmpeg && (
+                          <Button
+                            label={isInstallingFfmpeg ? t("ffmpegInstalling") : t("ffmpegInstallBtn")}
+                            size="sm"
+                            variant="primary"
+                            isLoading={isInstallingFfmpeg}
+                            onClick={() => void onInstallFfmpeg()}
+                          />
+                        )}
+                        {onRefreshFfmpeg && (
+                          <Button
+                            label={t("ffmpegCheckBtn")}
+                            variant="secondary"
+                            size="sm"
+                            isDisabled={isInstallingFfmpeg}
+                            onClick={() => void onRefreshFfmpeg()}
+                          />
+                        )}
+                      </HStack>
+                    )
+                  }
+                />
+              )}
+
               {isEngineCategory && (
               <VStack gap={0}>
                 <Divider />
@@ -837,17 +917,24 @@ export default function EngineSettingsPage({
                   const isBusy = Boolean(busyEngineIds[engine.id]);
                   const progress = installProgress[engine.id];
                   const isByobExpanded = expandedByobId === engine.id;
+                  const extraSetupKey = EXTRA_SETUP_ENGINES[engine.id];
                   return (
                     <VStack key={engine.id} gap={0}>
                       <VStack gap={2} style={rowPadding}>
                         <HStack hAlign="between" vAlign="start" gap={4}>
                           <StackItem size="fill">
                             <VStack gap={1}>
-                              <HStack gap={2} vAlign="center">
+                              <HStack gap={2} vAlign="center" wrap="wrap">
                                 <Text type="body" weight="semibold">
                                   {engine.id === "upscale-flashvsr-plus" ? "FlashVSR+" : engine.display_name}
                                 </Text>
                                 {!engine.entrypoint && !engine.byob && <Text>{t("planned")}</Text>}
+                                {engine.installable && !extraSetupKey && (
+                                  <Text type="label">{t("oneClickBadge")}</Text>
+                                )}
+                                {extraSetupKey && (
+                                  <Text type="label">{t("extraSetupBadge")}</Text>
+                                )}
                                 {engine.non_commercial && <Badge label={t("noncommercial")} variant="warning" />}
                                 {engine.byob && <Text>BYOB <HelpHint topic="byobHint" /></Text>}
                               </HStack>
@@ -858,10 +945,14 @@ export default function EngineSettingsPage({
                                 {t("weights")} · {t(engine.weights_ready ? "ready" : engine.weights_bytes > 0 ? "incomplete" : "missing")}
                                 {" · " + formatBytes(engine.weights_bytes)} <HelpHint topic="weightsHint" />
                               </Text>
+                              {extraSetupKey && (
+                                <Text type="supporting" color="secondary">
+                                  {t(extraSetupKey)}
+                                </Text>
+                              )}
                               {engine.weights_note && <Text type="supporting">{engine.weights_note}</Text>}
                               {engine.id === "watermark-propainterx" && <Banner status="warning" title={t("license")} />}
                               <Text type="supporting" color="secondary">
-                                {engine.id} ·{" "}
                                 {t(stageNames[engine.stage])} · {t("minVram")}{" "}
                                 {engine.min_vram_mb} MB <HelpHint topic="vramHint" />
                               </Text>

@@ -11,9 +11,29 @@ use crate::runtime::{
     SaveTranslationProfileInput, SchedulePowerActionInput, SubmitJobInput, SystemResourcesResponse,
     TermDictionaryView, TranslationProfileView,
 };
-use hinomo_runtime::installer::EngineInstallStatus;
+use hinomo_runtime::{ffmpeg::FfmpegStatus, installer::EngineInstallStatus};
 use std::{path::PathBuf, sync::Arc};
 use tauri::{AppHandle, Emitter, State};
+
+#[tauri::command]
+async fn get_ffmpeg_status(state: State<'_, Arc<AppRuntime>>) -> Result<FfmpegStatus, String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.get_ffmpeg_status())
+        .await
+        .map_err(|_| "FFmpeg status check task failed".to_string())
+}
+
+#[tauri::command]
+async fn install_ffmpeg(
+    app: AppHandle,
+    state: State<'_, Arc<AppRuntime>>,
+) -> Result<FfmpegStatus, String> {
+    state
+        .install_ffmpeg(move |progress| {
+            let _ = app.emit("ffmpeg-install-progress", progress);
+        })
+        .await
+}
 
 #[tauri::command]
 async fn get_system_resources(
@@ -282,6 +302,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(app_runtime)
         .invoke_handler(tauri::generate_handler![
+            get_ffmpeg_status,
+            install_ffmpeg,
             probe_media,
             extract_preview_frame,
             list_engines,
@@ -333,6 +355,8 @@ mod tests {
         profile: SaveTranslationProfileInput,
         dictionary: SaveTermDictionaryInput,
     ) {
+        let _ = get_ffmpeg_status(make_state()).await;
+        let _ = install_ffmpeg(app.clone(), make_state()).await;
         let _ = probe_media(make_state(), PathBuf::new()).await;
         let _ = extract_preview_frame(make_state(), PathBuf::new(), 0).await;
         let _ = list_engines(make_state()).await;

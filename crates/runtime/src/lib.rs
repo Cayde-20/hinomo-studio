@@ -32,6 +32,7 @@ async fn background_children_have_no_console_window() {
 }
 
 pub mod catalog;
+pub mod ffmpeg;
 pub mod installer;
 pub mod keyring;
 pub mod persistence;

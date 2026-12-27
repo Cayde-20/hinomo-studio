@@ -4,7 +4,7 @@ import { Button } from "@astryxdesign/core/Button";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Text } from "@astryxdesign/core/Text";
 import { VStack } from "@astryxdesign/core/Layout";
-import { translate, type MessageKey } from "./lib/i18n";
+import { formatFfmpegProgress, translate, type MessageKey } from "./lib/i18n";
 import { LanguageContext } from "./lib/language";
 import { readPreferences, updatePreferences } from "./lib/preferences";
 import { createPowerCountdown } from "./lib/powerCountdown";
@@ -21,17 +21,22 @@ import {
 } from "@heroicons/react/24/outline";
 import { applyJobProgressEvent, mergeJobSummary } from "./lib/jobState";
 import {
+  getFfmpegStatus,
+  installFfmpeg,
   isTauriRuntime,
   listEngines,
   listJobs,
   listTermDictionaries,
   listTranslationProfiles,
+  subscribeFfmpegInstallProgress,
   subscribeInstallProgress,
   subscribeJobProgress,
 } from "./lib/tauriBridge";
 import type {
   EngineCatalogItem,
   EngineInstallProgressEvent,
+  FfmpegInstallProgressEvent,
+  FfmpegStatus,
   JobSummary,
   TermDictionary,
   TranslationProfileView,
@@ -88,6 +93,12 @@ export default function App() {
 
   const [route, setRoute] = useState<AppRoute>("workbench");
   const [engines, setEngines] = useState<EngineCatalogItem[]>([]);
+  const [enginesLoaded, setEnginesLoaded] = useState(false);
+  const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
+  const [ffmpegProgress, setFfmpegProgress] =
+    useState<FfmpegInstallProgressEvent | null>(null);
+  const [isInstallingFfmpeg, setIsInstallingFfmpeg] = useState(false);
+  const [ffmpegError, setFfmpegError] = useState("");
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [translationProfiles, setTranslationProfiles] = useState<TranslationProfileView[]>([]);
   const [termDictionaries, setTermDictionaries] = useState<TermDictionary[]>([]);
@@ -105,7 +116,41 @@ export default function App() {
   const refreshEngines = useCallback(async () => {
     const items = await listEngines();
     setEngines(items);
+    setEnginesLoaded(true);
   }, []);
+
+  const refreshFfmpeg = useCallback(async () => {
+    try {
+      const status = await getFfmpegStatus();
+      setFfmpegStatus(status);
+      if (status.available) setFfmpegError("");
+    } catch (error) {
+      setFfmpegError(String(error));
+    }
+  }, []);
+
+  const handleInstallFfmpeg = useCallback(async () => {
+    if (isInstallingFfmpeg) return;
+    setIsInstallingFfmpeg(true);
+    setFfmpegError("");
+    setFfmpegProgress({
+      phase: "downloading",
+      message: translate(language, "ffmpegInstalling"),
+      percent: 0,
+    });
+    try {
+      const status = await installFfmpeg();
+      setFfmpegStatus(status);
+      setFfmpegProgress(null);
+      appendActivity(translate(language, "ffmpegInstalledToast"));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setFfmpegError(message);
+      appendActivity(`${translate(language, "ffmpegInstallFailed")} · ${message}`);
+    } finally {
+      setIsInstallingFfmpeg(false);
+    }
+  }, [appendActivity, isInstallingFfmpeg, language]);
 
   const refreshJobs = useCallback(async () => {
     const items = await listJobs();
@@ -124,15 +169,28 @@ export default function App() {
 
   useEffect(() => {
     void refreshEngines();
+    void refreshFfmpeg();
     void refreshJobs();
     void refreshProfiles();
     void refreshDictionaries();
-  }, [refreshEngines, refreshJobs, refreshProfiles, refreshDictionaries]);
+  }, [refreshEngines, refreshFfmpeg, refreshJobs, refreshProfiles, refreshDictionaries]);
 
   useEffect(() => {
     let active = true;
     let unlistenInstall: (() => void) | undefined;
     let unlistenJob: (() => void) | undefined;
+    let unlistenFfmpeg: (() => void) | undefined;
+
+    void subscribeFfmpegInstallProgress((event) => {
+      if (!active) return;
+      setFfmpegProgress(event);
+    }).then((unlisten) => {
+      if (active) {
+        unlistenFfmpeg = unlisten;
+      } else {
+        unlisten();
+      }
+    });
 
     void subscribeInstallProgress((event) => {
       if (!active) return;
@@ -164,6 +222,7 @@ export default function App() {
       active = false;
       unlistenInstall?.();
       unlistenJob?.();
+      unlistenFfmpeg?.();
     };
   }, [appendActivity]);
 
@@ -230,7 +289,11 @@ export default function App() {
                     <Text>{t("private")}</Text>
                   </HStack>
                 )}
-                <Text>{t(isTauriRuntime() ? "desktop" : "browser")}</Text>
+                {!isTauriRuntime() && (
+                  <Text type="supporting" color="secondary">
+                    {t("browser")}
+                  </Text>
+                )}
                 {(["en", "ko", "zh-CN"] as const).map((value, index) => (
                   <Button
                     key={value}
@@ -254,6 +317,47 @@ export default function App() {
         }
       >
         <VStack height="100%" gap={0}>
+          {route !== "engines" && ffmpegStatus && !ffmpegStatus.available && (
+            <Banner
+              status="warning"
+              title={t("ffmpegMissingTitle")}
+              description={
+                ffmpegError
+                  ? ffmpegError
+                  : isInstallingFfmpeg && ffmpegProgress
+                    ? formatFfmpegProgress(t, ffmpegProgress)
+                    : t(
+                        ffmpegStatus.auto_install_supported
+                          ? "ffmpegMissingDesc"
+                          : "ffmpegManualDesc"
+                      )
+              }
+              endContent={
+                <HStack gap={2} vAlign="center">
+                  {ffmpegStatus.auto_install_supported && (
+                    <Button
+                      label={
+                        isInstallingFfmpeg
+                          ? t("ffmpegInstalling")
+                          : t("ffmpegInstallBtn")
+                      }
+                      variant="primary"
+                      size="sm"
+                      isLoading={isInstallingFfmpeg}
+                      onClick={() => void handleInstallFfmpeg()}
+                    />
+                  )}
+                  <Button
+                    label={t("ffmpegCheckBtn")}
+                    variant="secondary"
+                    size="sm"
+                    isDisabled={isInstallingFfmpeg}
+                    onClick={() => void refreshFfmpeg()}
+                  />
+                </HStack>
+              }
+            />
+          )}
           {cancelError && !countdown && (
             <Banner status="warning" title={t("unsupported")} description={cancelError} />
           )}
@@ -273,6 +377,7 @@ export default function App() {
             <WorkbenchPage
               isVisible={route === "workbench"}
               engines={engines}
+              enginesLoaded={enginesLoaded}
               jobs={jobs}
               translationProfiles={translationProfiles}
               termDictionaries={termDictionaries}
@@ -292,6 +397,12 @@ export default function App() {
           {route === "engines" && (
             <EngineSettingsPage
               engines={engines}
+              ffmpegStatus={ffmpegStatus}
+              ffmpegProgress={ffmpegProgress}
+              isInstallingFfmpeg={isInstallingFfmpeg}
+              ffmpegError={ffmpegError}
+              onInstallFfmpeg={handleInstallFfmpeg}
+              onRefreshFfmpeg={refreshFfmpeg}
               translationProfiles={translationProfiles}
               termDictionaries={termDictionaries}
               installProgress={installProgress}

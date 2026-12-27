@@ -265,7 +265,8 @@ impl Scheduler {
     ) -> Result<Self, SchedulerError> {
         fs::create_dir_all(work_root)?;
         let work_root = work_root.canonicalize()?;
-        let private = PrivateWorkspaces::new(private_root)?;
+        let mut private = PrivateWorkspaces::new(private_root)?;
+        private.media_tools = supervisor.media_tools.clone();
         if workspace_roots_overlap(&work_root, private.root()) {
             return Err(SchedulerError::OverlappingWorkspaces);
         }
@@ -305,6 +306,18 @@ impl Scheduler {
     pub fn resume(&self) {
         self.inner.gpu.resume();
     }
+    pub fn media_tools(&self) -> MediaTools {
+        self.inner.supervisor.media_tools.get()
+    }
+
+    pub fn set_media_tools(&self, tools: MediaTools) {
+        self.inner.supervisor.media_tools.set(tools);
+    }
+
+    pub fn private_workspaces(&self) -> PrivateWorkspaces {
+        self.inner.private.clone()
+    }
+
     pub fn private_jobs(&self) -> Result<usize, StoreError> {
         self.inner.memory.job_count()
     }
@@ -897,7 +910,12 @@ impl SchedulerInner {
                 subtitle_options: request.subtitle_output.clone(),
                 ..Default::default()
             };
-            let meta = RecoveryMeta::capture(&source_path, job.clip_range, contract)?;
+            let meta = RecoveryMeta::capture(
+                &self.supervisor.media_tools.get(),
+                &source_path,
+                job.clip_range,
+                contract,
+            )?;
             if let Some(session) = recovery {
                 session.prepare_parts(&meta)?;
             } else {
@@ -1386,7 +1404,11 @@ impl SchedulerInner {
                         })
                     {
                         if previous
-                            .verify_media(&checkpoint_validation, std::time::Duration::from_secs(5))
+                            .verify_media(
+                                &self.supervisor.media_tools.get(),
+                                &checkpoint_validation,
+                                std::time::Duration::from_secs(5),
+                            )
                             .await
                             .is_ok()
                         {
@@ -1485,6 +1507,7 @@ impl SchedulerInner {
                             }
                             let verified = if nvenc {
                                 let encoded = encode_checkpoint(
+                                    &self.supervisor.media_tools.get(),
                                     workspace,
                                     &verified,
                                     &checkpoint_validation,
@@ -1872,13 +1895,14 @@ fn apply_translation(
 }
 
 async fn encode_checkpoint(
+    tools: &MediaTools,
     workspace: &Path,
     source: &ValidatedArtifact,
     validation: &ArtifactValidation,
     cancel: &CancellationToken,
 ) -> Result<ValidatedArtifact, SchedulerError> {
     let path = workspace.join(format!("checkpoint-{}.mkv", Uuid::new_v4()));
-    let mut command = MediaTools::default()
+    let mut command = tools
         .final_encode_command(source.path(), &path, NvencCodec::Hevc)
         .map_err(|_| SchedulerError::InvalidJob)?;
     let end = command.args.len() - 1;
@@ -1907,7 +1931,7 @@ async fn encode_checkpoint(
         }
         let artifact = ValidatedArtifact::from_existing(workspace, &path)?;
         artifact
-            .verify_media(validation, std::time::Duration::from_secs(5))
+            .verify_media(tools, validation, std::time::Duration::from_secs(5))
             .await?;
         Ok(artifact)
     }

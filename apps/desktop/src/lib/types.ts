@@ -373,6 +373,23 @@ export interface PowerActionStatusResponse {
   status: string;
 }
 
+export type FfmpegSource = "system_path" | "bundled" | "managed" | "missing";
+
+export interface FfmpegStatus {
+  available: boolean;
+  source: FfmpegSource;
+  ffmpeg_path: string | null;
+  ffprobe_path: string | null;
+  version: string | null;
+  auto_install_supported: boolean;
+}
+
+export interface FfmpegInstallProgressEvent {
+  phase: "downloading" | "verifying" | "extracting" | "finalizing";
+  message: string;
+  percent: number | null;
+}
+
 export interface PowerCountdownEvent {
   action: PowerAction;
   remaining_seconds: number;

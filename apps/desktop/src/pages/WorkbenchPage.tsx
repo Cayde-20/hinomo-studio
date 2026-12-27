@@ -138,14 +138,16 @@ const styles: Record<string, CSSProperties> = {
   },
   propertiesPanel: {
     height: "100%",
-    overflow: "auto",
+    minHeight: 0,
+    overflow: "hidden",
   },
   propertiesContent: {
     flex: 1,
     minHeight: 0,
+    overflow: "auto",
   },
   propertyActions: {
-    marginTop: "auto",
+    flexShrink: 0,
   },
   drawerPanel: {
     flexShrink: 0,
@@ -153,27 +155,10 @@ const styles: Record<string, CSSProperties> = {
   },
 };
 
-const CODEC_OPTIONS = [
-  { label: "NVENC H.265 / HEVC (Default)", value: "hevc" },
-  { label: "NVENC AV1", value: "av1" },
-  { label: "NVENC H.264 / AVC", value: "h264" },
-];
-
 const DEFAULT_STAGE_ORDER: VideoStage[] = [
   "watermark_removal",
   "mosaic_restoration",
   "upscaling",
-];
-
-const SENSITIVITY_OPTIONS = [
-  { label: "High (Recommended)", value: "high" },
-  { label: "Medium", value: "medium" },
-  { label: "Low", value: "low" },
-];
-
-const SCALE_OPTIONS = [
-  { label: "2x Upscale", value: "2" },
-  { label: "4x Upscale", value: "4" },
 ];
 
 const WATERMARK_ENGINE_OPTIONS = [
@@ -246,6 +231,7 @@ function isValidFourNPlusOne(value: number): boolean {
 interface WorkbenchPageProps {
   isVisible: boolean;
   engines: EngineCatalogItem[];
+  enginesLoaded?: boolean;
   jobs: JobSummary[];
   translationProfiles: TranslationProfileView[];
   termDictionaries: TermDictionary[];
@@ -282,6 +268,7 @@ function jobBadgeVariant(
 export default function WorkbenchPage({
   isVisible,
   engines,
+  enginesLoaded = false,
   jobs,
   translationProfiles,
   termDictionaries,
@@ -463,7 +450,39 @@ export default function WorkbenchPage({
   const [activeDrawerTab, setActiveDrawerTab] = useState("queue");
 
   const [showDeveloperOptions, setShowDeveloperOptions] = useState(false);
+  const [showAdvancedPanel, setShowAdvancedPanel] = useState(false);
   const hasManualPresetEditsRef = useRef(false);
+
+  const codecOptions = useMemo(
+    () => [
+      { label: t("codecHevc"), value: "hevc" },
+      { label: t("codecAv1"), value: "av1" },
+      { label: t("codecH264"), value: "h264" },
+    ],
+    [t]
+  );
+
+  const sensitivityOptions = useMemo(
+    () => [
+      { label: t("highRecommended"), value: "high" },
+      { label: t("medium"), value: "medium" },
+      { label: t("low"), value: "low" },
+    ],
+    [t]
+  );
+
+  const scaleOptions = useMemo(
+    () => [
+      { label: t("scale2x"), value: "2" },
+      { label: t("scale4x"), value: "4" },
+    ],
+    [t]
+  );
+
+  const hasAnyInstalledEngine = useMemo(
+    () => engines.some((engine) => engine.installed),
+    [engines]
+  );
 
   const markManualEdit = () => {
     hasManualPresetEditsRef.current = true;
@@ -1502,7 +1521,7 @@ export default function WorkbenchPage({
                             <Divider />
                             <VStack gap={2}>
                               <Heading level={4} accessibilityLevel={3}>
-                                Media Info
+                                {t("media")}
                               </Heading>
                               <MetadataList style={styles.metadataCompact}>
                                 <MetadataListItem label={t("resolution")}>
@@ -1521,8 +1540,8 @@ export default function WorkbenchPage({
                                 </MetadataListItem>
                                 <MetadataListItem label={t("audio")}>
                                   {mediaInfo.audio_codecs.length > 0
-                                    ? `${mediaInfo.audio_codecs.join(", ")} (passthrough)`
-                                    : "None"}
+                                    ? `${mediaInfo.audio_codecs.join(", ")} (${t("audioPassthrough")})`
+                                    : t("none")}
                                 </MetadataListItem>
                               </MetadataList>
                             </VStack>
@@ -1569,20 +1588,6 @@ export default function WorkbenchPage({
                             <Badge label={String(regions.length)} />
                           </HStack>
                           {isPainter && <Switch label={t("keep")} labelTooltip={t("keepHint")} value={keepMode} onChange={changeMode} />}
-                          {!keepMode && <NumberInput
-                            label={t("crop")}
-                            value={cropPadding}
-                            onChange={(val) => {
-                              markManualEdit();
-                              setCropPadding(val);
-                            }}
-                            min={0}
-                            max={256}
-                            step={8}
-                            units={t("pixels")}
-                            size="sm"
-                            isIntegerOnly
-                          />}
                           {regions.length === 0 ? (
                             <Text type="supporting" color="secondary">
                               {t("draw")}
@@ -1906,7 +1911,7 @@ export default function WorkbenchPage({
                                             <HStack gap={2} vAlign="center">
                                               {job.resumable && (
                                                 <Button
-                                                  label="Resume (Skip Completed)"
+                                                  label={t("resumeSkipCompleted")}
                                                   size="sm"
                                                   variant="primary"
                                                   icon={
@@ -1991,8 +1996,8 @@ export default function WorkbenchPage({
                                               <Badge
                                                 label={
                                                   artifact.kind === "video"
-                                                    ? "Video"
-                                                    : "SubtitleTrack"
+                                                    ? t("videoArtifact")
+                                                    : t("subtitleArtifact")
                                                 }
                                                 variant={
                                                   artifact.kind === "video"
@@ -2018,8 +2023,8 @@ export default function WorkbenchPage({
                               {activeDrawerTab === "outputs" &&
                                 (completedOutputs.length === 0 ? (
                                   <EmptyState
-                                    title="No Output Artifacts yet"
-                                    description="Completed NVENC video outputs appear here with their file paths."
+                                    title={t("noOutputsTitle")}
+                                    description={t("noOutputsDesc")}
                                     isCompact
                                   />
                                 ) : (
@@ -2028,7 +2033,7 @@ export default function WorkbenchPage({
                                       <ListItem
                                         key={`${entry.jobId}-${entry.artifact.path}`}
                                         label={entry.artifact.path}
-                                        description={`Job ${entry.jobId} · ${entry.artifact.kind}`}
+                                        description={`Job ${entry.jobId} · ${entry.artifact.kind === "video" ? t("videoArtifact") : t("subtitleArtifact")}`}
                                         startContent={
                                           <Icon
                                             icon={
@@ -2040,26 +2045,9 @@ export default function WorkbenchPage({
                                           />
                                         }
                                         endContent={
-                                          <HStack gap={1} vAlign="center">
-                                            <Badge
-                                              label={
-                                                entry.artifact.kind === "video"
-                                                  ? "Video"
-                                                  : "SubtitleTrack"
-                                              }
-                                              variant={
-                                                entry.artifact.kind === "video"
-                                                  ? "info"
-                                                  : "teal"
-                                              }
-                                            />
-                                            {entry.privateMode && (
-                                              <Badge
-                                                label={t("private")}
-                                                variant="purple"
-                                              />
-                                            )}
-                                          </HStack>
+                                          entry.privateMode ? (
+                                            <Badge label={t("private")} variant="purple" />
+                                          ) : undefined
                                         }
                                       />
                                     ))}
@@ -2069,8 +2057,8 @@ export default function WorkbenchPage({
                               {activeDrawerTab === "activity" &&
                                 (activityLog.length === 0 ? (
                                   <EmptyState
-                                    title="No activity recorded"
-                                    description="Media probes, Preview Samples, and Job events appear here."
+                                    title={t("noActivityTitle")}
+                                    description={t("noActivityDesc")}
                                     isCompact
                                   />
                                 ) : (
@@ -2132,12 +2120,30 @@ export default function WorkbenchPage({
                                 />
                               </SegmentedControl>
 
+                              <Stack
+                                direction="vertical"
+                                gap={3}
+                                style={styles.propertiesContent}
+                              >
+                              {enginesLoaded &&
+                                isTauriRuntime() &&
+                                !hasAnyInstalledEngine && (
+                                  <Banner
+                                    status="info"
+                                    title={t("noEnginesTitle")}
+                                    description={t("noEnginesDesc")}
+                                    endContent={
+                                      <Button
+                                        label={t("goToEngines")}
+                                        size="sm"
+                                        variant="primary"
+                                        onClick={onOpenEngineSettings}
+                                      />
+                                    }
+                                  />
+                                )}
                               {activeInspectorTab === "export" ? (
-                                <Stack
-                                  direction="vertical"
-                                  gap={3}
-                                  style={styles.propertiesContent}
-                                >
+                                <VStack gap={3}>
                                   <VStack gap={2}>
                                     <HStack hAlign="between" vAlign="center">
                                       <Heading
@@ -2184,7 +2190,7 @@ export default function WorkbenchPage({
                                       ))}
                                     </HStack>
                                     <Button
-                                      label={t("apply")}
+                                      label={t("applyShort")}
                                       tooltip={t("applyHint")}
                                       size="sm"
                                       variant="secondary"
@@ -2262,7 +2268,7 @@ export default function WorkbenchPage({
                                         setCodec(val);
                                       }
                                     }}
-                                    options={CODEC_OPTIONS}
+                                    options={codecOptions}
                                   />
 
                                   <MetadataList style={styles.metadataCompact}>
@@ -2342,37 +2348,7 @@ export default function WorkbenchPage({
                                       </HStack>
                                     )}
                                   </VStack>
-
-                                  <Stack
-                                    direction="vertical"
-                                    gap={2}
-                                    style={styles.propertyActions}
-                                  >
-                                    <Button
-                                      label={t("run")}
-                                      variant="primary"
-                                      icon={<Icon icon={PlayIcon} size="sm" />}
-                                      isLoading={isSubmittingJob}
-                                      isDisabled={isProbing || isSubmittingJob}
-                                      onClick={handleSubmitJob}
-                                    />
-                                    <Button
-                                      label={t("preview")}
-                                      variant="secondary"
-                                      icon={<Icon icon={EyeIcon} size="sm" />}
-                                      isLoading={isRunningPreview}
-                                      isDisabled={
-                                        isRunningPreview || hasRunningJob
-                                      }
-                                      tooltip={
-                                        hasRunningJob
-                                          ? t("busy")
-                                          : undefined
-                                      }
-                                      onClick={handleRunPreviewSample}
-                                    />
-                                  </Stack>
-                                </Stack>
+                                </VStack>
                               ) : activeInspectorTab === "pipeline" ? (
                                 <VStack gap={3}>
                                   <HStack hAlign="between" vAlign="center">
@@ -2387,23 +2363,16 @@ export default function WorkbenchPage({
                                     />
                                   </HStack>
 
-                                  <Switch
-                                    label={t("developerOptions")}
-                                    labelTooltip={t("dryHint")}
-                                    value={showDeveloperOptions}
-                                    onChange={toggleDeveloperOptions}
-                                  />
-
                                   {hardwareTierInfo && (
-                                    <HStack hAlign="between" vAlign="center">
+                                    <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap">
                                       <Text type="supporting" color="secondary">
                                         {t("tier")} · {hardwareTierInfo.tier_label}
                                         {hardwareTierInfo.detected
                                           ? ` (${hardwareTierInfo.total_vram_mb} MiB)`
-                                          : " (Fallback)"}
+                                          : ` (${t("fallback")})`}
                                       </Text>
                                       <Button
-                                        label={t("apply")}
+                                        label={t("applyShort")}
                                         tooltip={t("applyHint")}
                                         size="sm"
                                         variant="secondary"
@@ -2435,7 +2404,7 @@ export default function WorkbenchPage({
                                             <Switch
                                               label={`${index + 1}. ${title}`}
                                               labelTooltip={t(`${stageNames[stage]}Hint`)}
-                                              description={`${activeEngineName} (${activeEngineId})`}
+                                              description={activeEngineName}
                                               value={isEnabled}
                                               onChange={(checked) =>
                                                 handleToggleStage(
@@ -2663,7 +2632,7 @@ export default function WorkbenchPage({
                                                       setMosaicSensitivity(val);
                                                     }
                                                   }}
-                                                  options={SENSITIVITY_OPTIONS}
+                                                  options={sensitivityOptions}
                                                   size="sm"
                                                 />
                                                 {mosaicEngineId ===
@@ -2782,7 +2751,7 @@ export default function WorkbenchPage({
                                                       );
                                                     }
                                                   }}
-                                                  options={SCALE_OPTIONS}
+                                                  options={scaleOptions}
                                                   size="sm"
                                                 />}
                                                 {upscaleEngineId === "upscale-flashvsr-plus" ? (
@@ -2994,7 +2963,7 @@ export default function WorkbenchPage({
                                   <List density="compact">
                                     <ListItem
                                       label={t("encode")}
-                                      description={`NVENC ${codec.toUpperCase()} + original audio passthrough`}
+                                      description={`NVENC ${codec.toUpperCase()} + ${t("finalEncodeDesc")}`}
                                       startContent={
                                         <Icon icon={FilmIcon} size="sm" />
                                       }
@@ -3012,17 +2981,39 @@ export default function WorkbenchPage({
                                       onClick={onOpenEngineSettings}
                                     />
                                   )}
+
+                                  <Divider />
+
+                                  <VStack gap={2}>
+                                    <Button
+                                      label={t("advancedOptions")}
+                                      size="sm"
+                                      variant="ghost"
+                                      onClick={() =>
+                                        setShowAdvancedPanel((prev) => !prev)
+                                      }
+                                    />
+                                    {(showAdvancedPanel || showDeveloperOptions) && (
+                                      <Switch
+                                        label={t("developerOptions")}
+                                        labelTooltip={t("dryHint")}
+                                        value={showDeveloperOptions}
+                                        onChange={toggleDeveloperOptions}
+                                        size="sm"
+                                      />
+                                    )}
+                                  </VStack>
                                 </VStack>
                               ) : null}
 
                               {activeInspectorTab === "subtitles" && (
                                 <VStack gap={3}>
                                   <Heading level={3} accessibilityLevel={2}>
-                                    Subtitle & Dual Translation
+                                    {t("subtitleSectionTitle")}
                                   </Heading>
                                   <Switch
                                     label={t("enableSubtitles")} labelTooltip={t("speechHint")}
-                                    description="Works alongside video Stages or as a standalone subtitle-only Job."
+                                    description={t("subtitleSectionDesc")}
                                     value={subtitleEnabled}
                                     onChange={manualChange(setSubtitleEnabled)}
                                     labelPosition="start"
@@ -3032,7 +3023,7 @@ export default function WorkbenchPage({
                                   {subtitleEnabled && (
                                     <VStack gap={3}>
                                       <Selector
-                                        label="STT Engine"
+                                        label={t("sttEngine")}
                                         labelTooltip={t("speechHint")}
                                         value={sttEngineId}
                                         onChange={(val) => {
@@ -3050,7 +3041,7 @@ export default function WorkbenchPage({
                                       <HStack gap={2}>
                                         <StackItem size="fill">
                                           <TextInput
-                                            label="Source lang"
+                                            label={t("sourceLang")}
                                             value={sourceLanguage}
                                             onChange={manualChange(setSourceLanguage)}
                                             placeholder="ja"
@@ -3059,7 +3050,7 @@ export default function WorkbenchPage({
                                         </StackItem>
                                         <StackItem size="fill">
                                           <TextInput
-                                            label="Target lang"
+                                            label={t("targetLang")}
                                             value={targetLanguage}
                                             onChange={manualChange(setTargetLanguage)}
                                             placeholder="ko"
@@ -3080,7 +3071,7 @@ export default function WorkbenchPage({
                                       )}
                                       <Divider />
                                       <Selector
-                                        label="Remote Translation Profile"
+                                        label={t("remoteProfile")}
                                         labelTooltip={t("translationHint")}
                                         value={remoteProfileId}
                                         onChange={(val) => {
@@ -3092,7 +3083,7 @@ export default function WorkbenchPage({
                                         size="sm"
                                       />
                                       <Selector
-                                        label="Local Fallback Profile"
+                                        label={t("localProfile")}
                                         labelTooltip={t("translationHint")}
                                         value={localProfileId}
                                         onChange={(val) => {
@@ -3103,8 +3094,8 @@ export default function WorkbenchPage({
                                         size="sm"
                                       />
                                       <Switch
-                                        label="Local Only (100% offline)"
-                                        description="Skip remote APIs and run translation exclusively on loopback."
+                                        label={t("localOnly")}
+                                        description={t("localOnlyDesc")}
                                         value={localOnly}
                                         onChange={(checked) => {
                                           markManualEdit();
@@ -3116,14 +3107,14 @@ export default function WorkbenchPage({
                                         size="sm"
                                       />
                                       <Selector
-                                        label="Term Dictionary"
+                                        label={t("termDict")}
                                         value={dictionaryName}
                                         onChange={manualChange(value => setDictionaryName(value ?? ""))}
                                         options={dictionaryOptions}
                                         size="sm"
                                       />
                                       <Button
-                                        label="Manage Profiles & Dictionaries"
+                                        label={t("manageProfiles")}
                                         size="sm"
                                         variant="secondary"
                                         onClick={onOpenEngineSettings}
@@ -3150,10 +3141,10 @@ export default function WorkbenchPage({
                                       )}
                                       <Divider />
                                       <Heading level={4} accessibilityLevel={3}>
-                                        Subtitle Outputs
+                                        {t("subtitleOutputs")}
                                       </Heading>
                                       <Switch
-                                        label="Write external .srt"
+                                        label={t("writeSrt")}
                                         value={writeSrt}
                                         onChange={manualChange(setWriteSrt)}
                                         labelPosition="start"
@@ -3161,7 +3152,7 @@ export default function WorkbenchPage({
                                         size="sm"
                                       />
                                       <Switch
-                                        label="Dual Subtitles (.dual.srt)"
+                                        label={t("dualSubtitles")}
                                         value={dualSubtitles}
                                         onChange={manualChange(setDualSubtitles)}
                                         labelPosition="start"
@@ -3169,11 +3160,11 @@ export default function WorkbenchPage({
                                         size="sm"
                                       />
                                       <Switch
-                                        label="Soft Mux into video"
+                                        label={t("softMux")}
                                         description={
                                           activeStageOrder.length === 0
-                                            ? "Enable a video Stage to soft-mux subtitles into the output container."
-                                            : "Embeds mov_text (.mp4) or srt (.mkv) track without burning pixels."
+                                            ? t("softMuxDisabledDesc")
+                                            : t("softMuxEnabledDesc")
                                         }
                                         value={softMux}
                                         isDisabled={activeStageOrder.length === 0}
@@ -3186,6 +3177,39 @@ export default function WorkbenchPage({
                                   )}
                                 </VStack>
                               )}
+                              </Stack>
+
+                              <Divider />
+
+                              <Stack
+                                direction="vertical"
+                                gap={2}
+                                style={styles.propertyActions}
+                              >
+                                <Button
+                                  label={t("run")}
+                                  variant="primary"
+                                  icon={<Icon icon={PlayIcon} size="sm" />}
+                                  isLoading={isSubmittingJob}
+                                  isDisabled={isProbing || isSubmittingJob}
+                                  onClick={handleSubmitJob}
+                                />
+                                <Button
+                                  label={t("preview")}
+                                  variant="secondary"
+                                  icon={<Icon icon={EyeIcon} size="sm" />}
+                                  isLoading={isRunningPreview}
+                                  isDisabled={
+                                    isRunningPreview || hasRunningJob
+                                  }
+                                  tooltip={
+                                    hasRunningJob
+                                      ? t("busy")
+                                      : undefined
+                                  }
+                                  onClick={handleRunPreviewSample}
+                                />
+                              </Stack>
                             </Stack>
                           </LayoutPanel>
                         )}

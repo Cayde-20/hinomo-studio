@@ -11,6 +11,7 @@ use hinomo_core::{
 use hinomo_media::{MediaInfo, MediaTools, NvencCodec};
 use hinomo_runtime::{
     catalog::{EngineCatalog, ResourceKind},
+    ffmpeg::{detect_ffmpeg_status, install_managed_ffmpeg, FfmpegInstallProgress, FfmpegStatus},
     installer::{
         EngineInstallStatus, EngineInstaller, GithubUvProvider, InstallPhase, InstallProgress,
         UvProvider,
@@ -28,7 +29,7 @@ use hinomo_runtime::{
         WATERMARK_DIFFUERASER_ENGINE_ID, WATERMARK_LAMA_ENGINE_ID, WATERMARK_PROPAINTERX_ENGINE_ID,
     },
     power::{OsPowerExecutor, PowerAction, PowerExecutionPlan, PowerExecutor, PowerOutcome},
-    privacy::{PrivateWorkspaces, RecoveryInfo, RecoverySession, RecoveryStage},
+    privacy::{RecoveryInfo, RecoverySession, RecoveryStage},
     scheduler::{
         FinalEncodeConfig, JobHandle, JobProgressUpdate, NoCompletionHook, Scheduler,
         SubmitOptions, SubtitleTranslationConfig,
@@ -736,7 +737,7 @@ pub struct AppRuntime {
     secrets: Arc<dyn SecretStore>,
     scheduler: Scheduler,
     gpu_monitor: Arc<dyn GpuMonitor>,
-    media_tools: MediaTools,
+    ffmpeg_install_lock: Arc<tokio::sync::Mutex<()>>,
     jobs: Arc<Mutex<HashMap<String, ActiveJob>>>,
     profile_lock: Mutex<()>,
     used_approvals: Mutex<HashSet<Uuid>>,
@@ -750,6 +751,12 @@ impl AppRuntime {
     pub fn initialize_default() -> Result<Self, String> {
         let data_dir = resolve_data_dir();
         let engines_dir = resolve_engines_dir();
+        let app_dir = env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        let media_tools = MediaTools::discover(app_dir.as_deref(), Some(&data_dir))
+            .map(|(tools, _)| tools)
+            .unwrap_or_default();
         let uv_provider: Arc<dyn UvProvider> =
             Arc::new(GithubUvProvider::new().map_err(|error| error.to_string())?);
         #[cfg(any(windows, target_os = "linux"))]
@@ -765,7 +772,7 @@ impl AppRuntime {
             engines_dir,
             Arc::new(NvidiaSmi::default()),
             uv_provider,
-            MediaTools::default(),
+            media_tools,
             None,
             secrets,
             transport,
@@ -819,7 +826,8 @@ impl AppRuntime {
         );
         let work_root = data_dir.join("work");
         let private_root = data_dir.join("private");
-        let supervisor = Supervisor::new(gpu_monitor.clone(), SupervisorConfig::default());
+        let supervisor = Supervisor::new(gpu_monitor.clone(), SupervisorConfig::default())
+            .with_media_tools(media_tools);
         let translation = TranslationService::new(translation_transport, Duration::from_secs(30));
         let scheduler = Scheduler::new(
             supervisor,
@@ -845,7 +853,7 @@ impl AppRuntime {
             secrets,
             scheduler,
             gpu_monitor,
-            media_tools,
+            ffmpeg_install_lock: Arc::new(tokio::sync::Mutex::new(())),
             jobs: Arc::new(Mutex::new(HashMap::new())),
             profile_lock: Mutex::new(()),
             used_approvals: Mutex::default(),
@@ -864,11 +872,54 @@ impl AppRuntime {
         self
     }
 
+    fn current_media_tools(&self) -> MediaTools {
+        self.scheduler.media_tools()
+    }
+
+    pub fn set_media_tools(&self, tools: MediaTools) {
+        self.scheduler.set_media_tools(tools);
+    }
+
+    pub fn get_ffmpeg_status(&self) -> FfmpegStatus {
+        let _guard = self.ffmpeg_install_lock.blocking_lock();
+        let app_dir = env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        let status = detect_ffmpeg_status(app_dir.as_deref(), &self.data_dir, None);
+        if status.available {
+            if let (Some(ff), Some(fp)) = (&status.ffmpeg_path, &status.ffprobe_path) {
+                self.set_media_tools(MediaTools::new(ff, fp));
+            }
+        }
+        status
+    }
+
+    pub async fn install_ffmpeg<F>(&self, on_progress: F) -> Result<FfmpegStatus, String>
+    where
+        F: Fn(FfmpegInstallProgress) + Send + Sync + 'static,
+    {
+        let _guard = self.ffmpeg_install_lock.lock().await;
+        let data_dir = self.data_dir.clone();
+        let (tools, status) = install_managed_ffmpeg(&data_dir, on_progress).await?;
+        self.set_media_tools(tools);
+        Ok(status)
+    }
+
     fn engine_env(&self) -> BTreeMap<OsString, OsString> {
-        BTreeMap::from([(
-            "HINOMO_DATA_DIR".into(),
+        let mut vars = BTreeMap::from([(
+            OsString::from("HINOMO_DATA_DIR"),
             self.data_dir.as_os_str().to_owned(),
-        )])
+        )]);
+        if let Some(bin_dir) = self.current_media_tools().bin_dir() {
+            let mut paths = vec![bin_dir.to_path_buf()];
+            if let Some(existing) = env::var_os("PATH") {
+                paths.extend(env::split_paths(&existing));
+            }
+            if let Ok(joined) = env::join_paths(paths) {
+                vars.insert(OsString::from("PATH"), joined);
+            }
+        }
+        vars
     }
 
     fn resolve_engine_command(&self, engine_id: &str) -> Result<EngineCommand, String> {
@@ -1079,7 +1130,7 @@ impl AppRuntime {
 
     pub async fn probe_media(&self, path: PathBuf) -> Result<ProbeMediaResponse, String> {
         let work = self.begin_protected_work()?;
-        let tools = self.media_tools.clone();
+        let tools = self.current_media_tools();
         tokio::task::spawn_blocking(move || {
             let _work = work;
             let media_info = tools.probe(&path).map_err(|error| error.to_string())?;
@@ -1105,7 +1156,7 @@ impl AppRuntime {
         timestamp_ms: u64,
     ) -> Result<FrameResponse, String> {
         let work = self.begin_protected_work()?;
-        let tools = self.media_tools.clone();
+        let tools = self.current_media_tools();
         tokio::task::spawn_blocking(move || {
             let _work = work;
             let png = tools
@@ -1559,11 +1610,12 @@ impl AppRuntime {
         let range =
             ClipRange::new(input.start_ms, input.end_ms).map_err(|error| error.to_string())?;
         let sample = PreviewSample::new(range).map_err(|error| error.to_string())?;
+        let media_tools = self.current_media_tools();
         let result = if input.stages.is_empty() {
             let command = self.resolve_lama_command()?;
             self.scheduler
                 .run_preview_sample(
-                    &self.media_tools,
+                    &media_tools,
                     PreviewSampleRequest {
                         source_media,
                         sample,
@@ -1583,7 +1635,7 @@ impl AppRuntime {
             let (_, stages) = self.video_specs(input.stages, input.hardware_tier)?;
             self.scheduler
                 .run_preview_stages(
-                    &self.media_tools,
+                    &media_tools,
                     PreviewStagesRequest {
                         hardware_tier: input.hardware_tier,
                         source_media,
@@ -2422,23 +2474,20 @@ impl AppRuntime {
         Ok(initial_summary)
     }
 
-    fn private_workspaces(&self) -> Result<PrivateWorkspaces, String> {
-        PrivateWorkspaces::new(self.data_dir.join("private"))
-            .map_err(|_| "Private workspace unavailable".into())
-    }
-
     pub fn list_recoverable_private_sessions(
         &self,
     ) -> Result<Vec<RecoverablePrivateSession>, String> {
         let sessions = self
-            .private_workspaces()?
+            .scheduler
+            .private_workspaces()
             .recoverable_sessions()
             .map_err(|_| "Private session scan failed")?;
         Ok(sessions.into_iter().map(Into::into).collect())
     }
 
     fn acquire_recovery(&self, id: &str) -> Result<Option<RecoverySession>, String> {
-        self.private_workspaces()?
+        self.scheduler
+            .private_workspaces()
             .recovery_session(id)
             .map_err(|_| "Invalid or busy private session".into())
     }
@@ -2615,7 +2664,7 @@ impl AppRuntime {
         let options = SubmitOptions {
             final_encode: has_video.then(|| FinalEncodeConfig {
                 codec: input.codec,
-                media_tools: self.media_tools.clone(),
+                media_tools: self.current_media_tools(),
             }),
             progress: Some(progress_tx),
         };
@@ -2818,7 +2867,7 @@ impl AppRuntime {
             SubmitOptions {
                 final_encode: Some(FinalEncodeConfig {
                     codec,
-                    media_tools: self.media_tools.clone(),
+                    media_tools: self.current_media_tools(),
                 }),
                 progress: Some(progress_tx),
             },
@@ -2941,6 +2990,7 @@ impl AppRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hinomo_runtime::privacy::PrivateWorkspaces;
     use hinomo_runtime::{installer::InstallerError, supervisor::RecoveryError};
 
     struct ReadyGpu;
@@ -3571,6 +3621,208 @@ mod tests {
     }
 
     #[test]
+    fn private_startup_uses_managed_tools_despite_broken_path_ffprobe() {
+        const CHILD: &str = "HINOMO_MANAGED_RECOVERY_TEST_ROOT";
+        if let Some(root) = env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let source = root.join("source.mp4");
+            assert!(matches!(
+                MediaTools::default().probe(&source),
+                Err(hinomo_media::MediaError::MissingVideo)
+            ));
+            let (tools, origin) = MediaTools::discover(None, Some(&root.join("data"))).unwrap();
+            assert_eq!(origin, hinomo_media::MediaToolsSource::Managed);
+            let runtime = test_runtime(&root);
+            let sessions = runtime.list_recoverable_private_sessions().unwrap();
+            assert_eq!(sessions.len(), 1);
+            assert!(!sessions[0].can_resume);
+            drop(runtime);
+            let runtime = AppRuntime::new_with_services(
+                root.join("data"),
+                test_engines_dir(),
+                Arc::new(ReadyGpu),
+                Arc::new(StubUv),
+                tools,
+                None,
+                Arc::new(MemorySecretStore::default()),
+                Arc::new(DisabledTranslationTransport),
+            )
+            .unwrap();
+            let sessions = runtime.list_recoverable_private_sessions().unwrap();
+            assert_eq!(sessions.len(), 1);
+            assert!(sessions[0].can_resume);
+            assert_eq!(sessions[0].kind, "kukkiri_restored");
+            return;
+        }
+        let (root, _) = private_recovery_fixture();
+        compile_test_ffprobe(
+            root.path(),
+            r##"fn main() { println!(r#"{{"streams":[]}}"#); }"##,
+        );
+        run_recovery_child(
+            root.path(),
+            CHILD,
+            "private_startup_uses_managed_tools_despite_broken_path_ffprobe",
+            root.path().as_os_str(),
+        );
+    }
+
+    #[test]
+    fn private_startup_preserves_video_when_path_probes_disagree() {
+        const CHILD: &str = "HINOMO_CONFLICTING_RECOVERY_TEST_ROOT";
+        if let Some(root) = env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let data = root.join("data");
+            let (tools, origin) = MediaTools::discover(None, Some(&data)).unwrap();
+            assert_eq!(origin, hinomo_media::MediaToolsSource::SystemPath);
+            assert_eq!(tools.bin_dir(), Some(root.join("pair").as_path()));
+            let source = root.join("source.mp4");
+            assert!(MediaTools::default().probe(&source).is_ok());
+            assert!(matches!(
+                tools.probe(&source),
+                Err(hinomo_media::MediaError::MissingVideo)
+            ));
+            let runtime = AppRuntime::new(
+                data,
+                test_engines_dir(),
+                Arc::new(ReadyGpu),
+                Arc::new(StubUv),
+                tools,
+                None,
+            )
+            .unwrap();
+            let sessions = runtime.list_recoverable_private_sessions().unwrap();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].kind, "kukkiri_parts");
+            assert!(!sessions[0].can_resume);
+            assert!(runtime
+                .resume_private_recovery_session(&sessions[0].session_id, None, None, |_| {})
+                .unwrap_err()
+                .contains("FFprobe"));
+            return;
+        }
+        let (root, session) = private_recovery_fixture();
+        let restored = session.join("restored.mp4");
+        let job = session.join("restored.mp4.kukkiri-job");
+        fs::create_dir(&job).unwrap();
+        let part = job.join("part000.h264");
+        assert!(hinomo_core::background_command("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&restored)
+            .args(["-an", "-c:v", "copy", "-f", "h264"])
+            .arg(&part)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(
+            job.join("job.json"),
+            serde_json::json!({
+                "identity":{"source":root.path().join("source.mp4"),
+                    "config":{"version":"ltx-v1.2","sensitivity":"high","codec":"h264"}},
+                "parts":[[0,24]]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            job.join("part000.json"),
+            serde_json::json!({
+                "output_bytes":part.metadata().unwrap().len()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let first = root.path().join("first");
+        let pair = root.path().join("pair");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&pair).unwrap();
+        let bin = root.path().join("data/tools/ffmpeg/bin");
+        let (tools, _) = MediaTools::discover(None, None).unwrap();
+        for (tool, dir) in [(tools.ffprobe_path(), &first), (tools.ffmpeg_path(), &pair)] {
+            let name = tool.file_name().unwrap();
+            let source = bin.join(name);
+            let target = dir.join(name);
+            if fs::hard_link(&source, &target).is_err() {
+                fs::copy(source, target).unwrap();
+            }
+        }
+        compile_test_ffprobe(
+            &pair,
+            r##"fn main() {
+            if std::env::args().nth(1).as_deref() == Some("-version") {
+                println!("ffprobe version 7.0");
+            } else {
+                println!(r#"{{"streams":[]}}"#);
+            }
+        }"##,
+        );
+        let path = env::join_paths([first, pair]).unwrap();
+        run_recovery_child(
+            root.path(),
+            CHILD,
+            "private_startup_preserves_video_when_path_probes_disagree",
+            &path,
+        );
+        assert!(restored.is_file() && part.is_file());
+    }
+
+    fn private_recovery_fixture() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.mp4");
+        make_test_video(&source, 1);
+        let stat = source.metadata().unwrap();
+        let (_, session) = orphan(root.path());
+        fs::write(session.join("recovery-meta.json"), serde_json::json!({
+            "original_source_media":source, "size":stat.len(), "has_audio":true,
+            "mtime_ns":stat.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64
+        }).to_string()).unwrap();
+        let restored = session.join("restored.mp4");
+        fs::copy(&source, &restored).unwrap();
+        let (tools, _) = MediaTools::discover(None, None).unwrap();
+        let bin = root.path().join("data/tools/ffmpeg/bin");
+        fs::create_dir_all(&bin).unwrap();
+        for tool in [tools.ffmpeg_path(), tools.ffprobe_path()] {
+            let target = bin.join(tool.file_name().unwrap());
+            let original = tool.canonicalize().unwrap();
+            if fs::hard_link(&original, &target).is_err() {
+                fs::copy(original, target).unwrap();
+            }
+        }
+        (root, session)
+    }
+
+    fn compile_test_ffprobe(dir: &Path, program: &str) {
+        let stub = dir.join("ffprobe.rs");
+        fs::write(&stub, program).unwrap();
+        let result = hinomo_core::background_command("rustc")
+            .arg(stub)
+            .arg("--out-dir")
+            .arg(dir)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    fn run_recovery_child(root: &Path, key: &str, test: &str, path: &std::ffi::OsStr) {
+        let child = hinomo_core::background_command(env::current_exe().unwrap())
+            .args(["--exact", &format!("runtime::tests::{test}")])
+            .env(key, root)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+    }
+
+    #[test]
     fn private_startup_without_ffprobe_preserves_merged_video() {
         const CHILD: &str = "HINOMO_PRIVATE_FFPROBE_TEST_ROOT";
         if let Some(root) = env::var_os(CHILD) {
@@ -3738,7 +3990,7 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
             ),
         )
         .unwrap();
-        runtime.media_tools = MediaTools::new(encode, "ffprobe");
+        runtime.set_media_tools(MediaTools::new(encode, "ffprobe"));
         let (tx, mut rx) = mpsc::unbounded_channel();
         let summary = runtime
             .resume_private_recovery_session(
@@ -3823,7 +4075,10 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
             .unwrap()
             .success());
         let mut runtime = test_runtime(root.path());
-        runtime.media_tools = MediaTools::new(root.path().join("missing-encoder"), "ffprobe");
+        runtime.set_media_tools(MediaTools::new(
+            root.path().join("missing-encoder"),
+            "ffprobe",
+        ));
         let script = r#"
 import sys, shutil, subprocess
 from pathlib import Path
@@ -4039,7 +4294,7 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
             ),
         )
         .unwrap();
-        runtime.media_tools = MediaTools::new(&encode, "ffprobe");
+        runtime.set_media_tools(MediaTools::new(&encode, "ffprobe"));
         if drop_audio {
             fs::write(shim.with_extension("drop"), []).unwrap();
             let failed = run_private_recovery(&runtime, &id).await;
@@ -4049,7 +4304,7 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
             assert!(!dir.join("restored.mp4.kukkiri-job").exists());
             drop(runtime);
             runtime = test_runtime(root.path());
-            runtime.media_tools = MediaTools::new(&encode, "ffprobe");
+            runtime.set_media_tools(MediaTools::new(&encode, "ffprobe"));
             let list = runtime.list_recoverable_private_sessions().unwrap();
             assert_eq!(list.len(), 1);
             assert!(list[0].can_resume && list[0].kind == "kukkiri_restored");
@@ -4497,6 +4752,53 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
             request.stages = vec![serde_json::from_value(invalid).unwrap()];
             assert!(runtime.build_stage_specs(&request).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn preview_and_supervisor_use_updated_tools_without_path() {
+        const CHILD: &str = "HINOMO_PREVIEW_TOOLS_TEST";
+        if let Some(root) = env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            assert!(MediaTools::discover(None, None).is_none());
+            let runtime = test_runtime(&root);
+            let tools = MediaTools::new(
+                env::var_os("HINOMO_TEST_FFMPEG").unwrap(),
+                env::var_os("HINOMO_TEST_FFPROBE").unwrap(),
+            );
+            runtime.set_media_tools(tools);
+            let input = serde_json::from_value(serde_json::json!({
+                "source_path": root.join("clip.mp4"), "start_ms": 0, "end_ms": 1000,
+                "frame_samples": 2,
+                "stages": [
+                    {"stage":"watermark_removal","mask_regions":[[0.1,0.1,0.2,0.2]],"dry_run_inpaint":true},
+                    {"stage":"upscaling","scale":2,"dry_run_upscale":true}
+                ]
+            })).unwrap();
+            let preview = runtime.run_preview_sample(input).await.unwrap();
+            assert_eq!((preview.width, preview.height), (320, 240));
+            assert_eq!(preview.frames.len(), 2);
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (tools, _) = MediaTools::discover(None, None).unwrap();
+        make_test_video(&root.path().join("clip.mp4"), 2);
+        let child = hinomo_core::background_command(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime::tests::preview_and_supervisor_use_updated_tools_without_path",
+            ])
+            .env(CHILD, root.path())
+            .env("PATH", root.path())
+            .env("HINOMO_TEST_FFMPEG", tools.ffmpeg_path())
+            .env("HINOMO_TEST_FFPROBE", tools.ffprobe_path())
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
     }
 
     #[tokio::test]
