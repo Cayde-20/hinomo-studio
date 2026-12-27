@@ -4,7 +4,7 @@ Hinomo Studio는 Windows 11 x64용 무설치 ZIP으로 제공됩니다. 모자�
 
 ## 다운로드와 무결성 확인
 
-최종 ZIP 크기는 7,163,235바이트이며 SHA-256은 `487d55a5f1f93602506892d249195b158ddc8d6455b714fe513e50ae1b115411`입니다.
+최종 ZIP 크기는 7,163,430바이트이며 SHA-256은 `a7aa59560259e5ec91a08bde1676a251d343c018d82bea5e431677da926cfac4`입니다.
 
 - `HinomoStudio-v1.0.0-windows-x64-portable.zip`에는 실행 파일, 엔진 어댑터 11개, 공용 SDK 파일, README.md, README.ko.md, LICENSE, NOTICE, THIRD-PARTY-NOTICES.md가 포함되어 있습니다.
 - `HinomoStudio-v1.0.0-windows-x64-portable.zip.sha256`에는 소문자로 표기한 SHA-256과 ZIP 파일명이 공백 두 칸으로 구분되어 있습니다.

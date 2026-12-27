@@ -20,19 +20,19 @@ The portable ZIP includes both guides and the license files. Screenshots and sou
 
 ## Screenshots
 
-These captures use the actual frontend with simulated desktop responses and an original synthetic scene. The comparison illustrates the UI using two generated frames.
+These screenshots show the actual frontend with simulated desktop responses. The displayed output frame was processed on an RTX 5070 Ti using `watermark-lama` and `upscale-tspan` (2x) to go from 640×360 to 1280×720.
 
 ![Workbench](docs/assets/screenshot-workbench.png)
 
-**Workbench** · A 12-second synthetic clip with a mask, media metadata and the Balanced preset.
+**Workbench** · The watermark mask and media details for the 640×360 input video, with pipeline settings for LaMa watermark removal and TSPAN 2x upscaling.
 
 ![Split Compare](docs/assets/screenshot-split-compare.png)
 
-**Split Compare** · The left half shows the clean synthetic frame. The right half shows the same frame with a test mark.
+**Split Compare** · The divider is at 50%. The left side shows the 1280×720 GPU output after LaMa watermark removal and TSPAN 2x upscaling. The right side shows the original 640×360 frame with its watermark.
 
 ![Engine Settings](docs/assets/screenshot-engines.png)
 
-**Engine Settings** · The catalog shows minimum VRAM, license terms and the ProPainterX non-commercial restriction.
+**Engine Settings** · Check FFmpeg readiness, minimum VRAM per engine, one-click setup or additional requirements, licenses and the non-commercial use restriction for ProPainterX.
 
 ## Key Features
 
