@@ -4,7 +4,7 @@ Hinomo Studio는 Windows 11 x64용 무설치 ZIP으로 제공됩니다. 모자�
 
 ## 다운로드와 무결성 확인
 
-최종 ZIP 크기는 7,163,430바이트이며 SHA-256은 `a7aa59560259e5ec91a08bde1676a251d343c018d82bea5e431677da926cfac4`입니다.
+최종 ZIP 크기는 7,048,271바이트이며 SHA-256은 `ccfd2327a60ef735e1969d4b00684c83a70c4d662e873680586117853e407794`입니다.
 
 - `HinomoStudio-v1.0.0-windows-x64-portable.zip`에는 실행 파일, 엔진 어댑터 11개, 공용 SDK 파일, README.md, README.ko.md, LICENSE, NOTICE, THIRD-PARTY-NOTICES.md가 포함되어 있습니다.
 - `HinomoStudio-v1.0.0-windows-x64-portable.zip.sha256`에는 소문자로 표기한 SHA-256과 ZIP 파일명이 공백 두 칸으로 구분되어 있습니다.
@@ -19,9 +19,8 @@ $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant
 
 ## 실행과 데이터 저장
 
-- Windows 11 x64, NVIDIA CUDA GPU와 드라이버, Microsoft Edge WebView2 Runtime을 준비해 주세요. 영상 출력에는 NVENC가 필요합니다.
+- Windows 11 x64, NVIDIA CUDA GPU와 드라이버, Microsoft Edge WebView2 Runtime을 준비해 주세요. PATH에 `ffmpeg`와 `ffprobe`가 있어야 하며, 영상 출력에는 NVENC가 필요합니다.
 - 쓰기 가능한 폴더에 ZIP 전체를 풀고 `hinomo-desktop.exe`를 실행해 주세요. 엔진 설정에서 라이선스를 확인한 뒤 필요한 엔진만 설치해 주세요. 설치에는 인터넷 연결이 필요합니다. PATH에 `uv`가 없으면 설치 프로그램이 자동으로 내려받습니다.
-- FFmpeg가 없으면 상단 배너나 엔진 설정에서 **FFmpeg 자동 설치**를 한 번 누르세요. 앱에서 체크섬을 검증한 뒤 `ffmpeg.exe`와 `ffprobe.exe`를 `<data_dir>/tools/ffmpeg/bin`에 설치합니다.
 - 기본 데이터 저장 위치는 `%LOCALAPPDATA%\HinomoStudio`입니다. 휴대용 모드를 사용하려면 앱을 실행하기 전에 실행 파일 옆에 `portable.txt`라는 빈 일반 파일을 만들어 주세요. 데이터는 같은 폴더의 `data/`에 저장됩니다. `HINOMO_DATA_DIR` 환경변수에 값이 있으면 두 설정보다 우선 적용됩니다.
 
 앱은 `HINOMO_DATA_DIR`를 통해 엔진 프로세스에 데이터 디렉터리의 절대 경로를 전달합니다. Hugging Face와 Torch 같은 외부 Python 라이브러리는 자체 기본 캐시 디렉터리를 별도로 사용할 수 있습니다.
@@ -36,7 +35,7 @@ $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant
 
 빌드 직후와 압축 해제 후에 실행 파일을 검사했습니다. 사용자 홈 경로, 로컬 계정명, 저장소·워크트리 경로는 ASCII와 UTF-16LE 모두에서 0건으로 확인됐습니다. ZIP에 포함된 33개 파일은 모두 허용 목록과 일치했습니다.
 
-Node 19건, Python 15건, Rust 233건이 통과했고 실패는 0건입니다. Rust 실모델 테스트 1건은 `#[ignore]` 설정에 따라 실행하지 않았습니다. Rust 포맷 검사와 Clippy, 프론트엔드 및 릴리스 빌드도 통과했습니다. 이번 패키징에서 Astryx doctor는 통과 27건, 경고 1건, 실패 0건, 정보 10건을 기록했습니다.
+이번 릴리스에서는 자동화 검사를 진행했습니다. Node 19건, Python 15건, Rust 221건이 통과했으며 실패는 0건입니다. Rust 실모델 검사 1건은 제외했습니다. Rust 포맷 검사와 Clippy, 프론트엔드 및 릴리스 빌드도 통과했습니다. 전체 빌드와 `-SkipFrontendBuild` 실행에서 Astryx doctor는 모두 통과 27건, 경고 1건, 실패 0건, 정보 10건을 기록했습니다.
 
 Windows 11과 NVIDIA RTX 5070 Ti(16 GB) 환경에서 이전에 GUI로 직접 확인한 항목은 다음과 같습니다.
 

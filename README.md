@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a></p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/Version-v1.0.0-2563eb">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v1.1.0-2563eb">
   <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-16804b">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078d4">
   <img alt="GPU" src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-76b900">
@@ -54,7 +54,7 @@ Use Windows 11 x64 with an NVIDIA CUDA GPU and driver and Microsoft Edge WebView
 1. Download the ZIP and its `.sha256` file into the same folder. Run the following in PowerShell and continue only if it prints `True`.
 
 ```powershell
-$zip = 'HinomoStudio-v1.0.0-windows-x64-portable.zip'
+$zip = 'HinomoStudio-v1.1.0-windows-x64-portable.zip'
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 (Get-Content -LiteralPath "$zip.sha256" -Raw).TrimEnd() -ceq "$hash  $zip"
 ```
@@ -157,7 +157,8 @@ Hinomo Studio/
 |   |-- LINUX-CUDA-COMPAT.md
 |   |-- M0-RISK-MATRIX.md
 |   |-- M6-RELEASE-CHECKLIST.md
-|   `-- RELEASE-NOTES-v1.0.0.md
+|   |-- RELEASE-NOTES-v1.0.0.md
+|   `-- RELEASE-NOTES-v1.1.0.md
 |-- engines/
 |   |-- mosaic-kukkiri-kiyo-ltx-v12/
 |   |-- mosaic-kukkiri-kiyo-v4/
@@ -287,7 +288,7 @@ The Windows 11 test system used an NVIDIA RTX 5070 Ti with 16 GB of VRAM. The re
 
 GUI cancellation during processing, the complete private-mode flow and the power countdown and cancellation have automated coverage only. The ignored `m2_e2e_real_lama` test and Linux CUDA execution remain unverified. Linux compatibility is structural.
 
-[Release notes](docs/RELEASE-NOTES-v1.0.0.md) · [Verification checklist](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA guide](docs/LINUX-CUDA-COMPAT.md)
+[Release notes](docs/RELEASE-NOTES-v1.1.0.md) · [Verification checklist](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA guide](docs/LINUX-CUDA-COMPAT.md)
 
 ## License & Third-Party Notices
 

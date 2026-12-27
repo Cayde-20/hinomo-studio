@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a></p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/Version-v1.0.0-2563eb">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v1.1.0-2563eb">
   <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-16804b">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078d4">
   <img alt="GPU" src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-76b900">
@@ -54,7 +54,7 @@ Windows 11 x64, NVIDIA CUDA GPU와 드라이버, Microsoft Edge WebView2 Runtime
 1. ZIP과 `.sha256` 파일을 같은 폴더에 내려받아 주세요. 해당 폴더에서 다음 명령을 실행하고 결과가 `True`인지 확인해 주세요.
 
 ```powershell
-$zip = 'HinomoStudio-v1.0.0-windows-x64-portable.zip'
+$zip = 'HinomoStudio-v1.1.0-windows-x64-portable.zip'
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 (Get-Content -LiteralPath "$zip.sha256" -Raw).TrimEnd() -ceq "$hash  $zip"
 ```
@@ -157,7 +157,8 @@ Hinomo Studio/
 |   |-- LINUX-CUDA-COMPAT.md
 |   |-- M0-RISK-MATRIX.md
 |   |-- M6-RELEASE-CHECKLIST.md
-|   `-- RELEASE-NOTES-v1.0.0.md
+|   |-- RELEASE-NOTES-v1.0.0.md
+|   `-- RELEASE-NOTES-v1.1.0.md
 |-- engines/
 |   |-- mosaic-kukkiri-kiyo-ltx-v12/
 |   |-- mosaic-kukkiri-kiyo-v4/
@@ -287,7 +288,7 @@ Windows 11과 NVIDIA RTX 5070 Ti(16 GB) 환경에서 콘솔 창 없이 앱을 �
 
 실행 중 GUI에서 작업 취소, 프라이빗 모드의 전체 흐름, 전원 제어 카운트다운과 취소는 자동화 검사만 진행했습니다. 검사에서 제외한 `m2_e2e_real_lama`와 Linux CUDA 실행은 실제 환경에서 아직 확인하지 못했습니다. Linux와의 구조적 호환성은 유지하고 있습니다.
 
-[릴리스 노트](docs/RELEASE-NOTES-v1.0.0.md) · [검증 체크리스트](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA 가이드](docs/LINUX-CUDA-COMPAT.md)
+[릴리스 노트](docs/RELEASE-NOTES-v1.1.0.md) · [검증 체크리스트](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA 가이드](docs/LINUX-CUDA-COMPAT.md)
 
 ## 라이선스 및 제3자 고지
 
