@@ -60,16 +60,37 @@ jobs:
           "HINOMO_PYTHON=$python" >> $env:GITHUB_ENV
       - name: Ensure FFmpeg and FFprobe are on PATH
         run: |
-          if (!(Get-Command ffmpeg.exe -ErrorAction SilentlyContinue) -or
-              !(Get-Command ffprobe.exe -ErrorAction SilentlyContinue)) {
-            choco install ffmpeg --yes --no-progress
-            $bin = Join-Path $env:ChocolateyInstall 'bin'
-            $env:PATH = "$bin;$env:PATH"
-            $bin >> $env:GITHUB_PATH
+          $tools = 'ffmpeg.exe', 'ffprobe.exe'
+          $chocoBin = Join-Path $env:ChocolateyInstall 'bin'
+          $install = $false
+          $useRealBin = $false
+          foreach ($tool in $tools) {
+            $exe = (Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+            if (!$exe) {
+              $install = $true
+            } elseif ((Split-Path $exe) -eq $chocoBin -or (Get-Item $exe).Length -le 1MB) {
+              $useRealBin = $true
+            }
           }
-          foreach ($tool in 'ffmpeg.exe', 'ffprobe.exe') {
+          if ($install) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          if ($install -or $useRealBin) {
+            $realBin = Get-ChildItem "$env:ChocolateyInstall\lib\ffmpeg*" -Recurse -File -Filter ffmpeg.exe |
+              Where-Object {
+                $probe = Get-Item (Join-Path $_.DirectoryName 'ffprobe.exe') -ErrorAction SilentlyContinue
+                $_.Length -gt 1MB -and $probe.Length -gt 1MB
+              } | Select-Object -First 1 -ExpandProperty DirectoryName
+            if (!$realBin) { throw 'No FFmpeg and FFprobe binaries larger than 1 MB found in Chocolatey' }
+            $env:PATH = "$realBin;$env:PATH"
+            $realBin >> $env:GITHUB_PATH
+          }
+          foreach ($tool in $tools) {
             $exe = (Get-Command $tool -CommandType Application | Select-Object -First 1).Source
-            Write-Host $exe
+            $size = (Get-Item $exe).Length
+            Write-Host "$exe ($size bytes)"
+            if ($size -le 1MB) { throw "Expected a binary larger than 1 MB: $exe" }
             & $exe -version
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
