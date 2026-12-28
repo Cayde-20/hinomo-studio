@@ -313,6 +313,12 @@ impl Supervisor {
         }
     }
 
+    pub(crate) fn for_interactive_preview(&self) -> Self {
+        let mut supervisor = self.clone();
+        supervisor.config.cancel_grace = Duration::ZERO;
+        supervisor
+    }
+
     pub fn with_media_tools(self, tools: MediaTools) -> Self {
         self.media_tools.set(tools);
         self
@@ -473,23 +479,7 @@ impl Supervisor {
                 wait_child(child.wait(), self.config.io_timeout).await?
             }
         };
-        if tree
-            .active()
-            .map_err(|_| SupervisorError::TreeTermination)?
-        {
-            tree.terminate_remaining();
-        }
-        let tree_deadline = Instant::now() + self.config.io_timeout;
-        while tree
-            .active()
-            .map_err(|_| SupervisorError::TreeTermination)?
-        {
-            if Instant::now() >= tree_deadline {
-                return Err(SupervisorError::TreeTermination);
-            }
-            time::sleep(Duration::from_millis(20)).await;
-        }
-        tree.disarm();
+        tree.finish(self.config.io_timeout).await?;
         let finished_at = std::time::Instant::now();
         let events = match time::timeout(self.config.io_timeout, &mut event_task).await {
             Ok(Ok(summary)) => summary,
@@ -698,7 +688,7 @@ async fn read_events(
                                     *report = hinomo_core::ipc::ProgressReport::new(
                                         report.completed(),
                                         report.total(),
-                                        None,
+                                        private_progress_label(report.message()),
                                     )
                                     .unwrap();
                                 }
@@ -752,6 +742,83 @@ async fn drain_stderr(mut stderr: impl AsyncRead + Unpin, capacity: usize) -> (V
         tail.extend(chunk);
     }
     (tail.into(), total)
+}
+
+impl ProcessTree {
+    async fn finish(&self, timeout: Duration) -> Result<(), SupervisorError> {
+        if self
+            .active()
+            .map_err(|_| SupervisorError::TreeTermination)?
+        {
+            self.terminate_remaining();
+        }
+        let tree_deadline = Instant::now() + timeout;
+        while self
+            .active()
+            .map_err(|_| SupervisorError::TreeTermination)?
+        {
+            if Instant::now() >= tree_deadline {
+                return Err(SupervisorError::TreeTermination);
+            }
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        self.disarm();
+        Ok(())
+    }
+}
+
+pub(crate) async fn preview_output(
+    command: hinomo_media::MediaCommand,
+    cancel: &CancellationToken,
+) -> Result<Option<std::process::Output>, SupervisorError> {
+    let mut cmd = crate::background_command(command.program);
+    cmd.args(command.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    let mut child = cmd.spawn()?;
+    let pid = child.id().ok_or(SupervisorError::TreeTermination)?;
+    let tree = match ProcessTree::new(pid) {
+        Ok(tree) => tree,
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(SupervisorError::TreeTermination);
+        }
+    };
+    let timeout = Duration::from_secs(5);
+    let output = child.wait_with_output();
+    tokio::pin!(output);
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            tree.force(pid, timeout).await;
+            time::timeout(timeout,output).await.map_err(|_| SupervisorError::TreeTermination)??;
+            None
+        }
+        result = &mut output => Some(result?),
+    };
+    tree.finish(timeout).await?;
+    Ok(result.filter(|_| !cancel.is_cancelled()))
+}
+
+fn private_progress_label(message: Option<&str>) -> Option<String> {
+    let message = message?;
+    let label = message
+        .strip_prefix("kukkiri ")
+        .unwrap_or(message)
+        .split_ascii_whitespace()
+        .next()?;
+    match label {
+        "downloading" | "checking" | "loading" | "preparing" | "detect" | "detecting" | "ltx"
+        | "remaster" | "restoring" | "processing" | "remux" | "encoding" => Some(label.into()),
+        _ => None,
+    }
 }
 
 #[cfg(windows)]
@@ -917,5 +984,22 @@ impl Drop for ProcessTree {
                 libc::kill(-(self.pid as i32), libc::SIGKILL);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::private_progress_label;
+    #[test]
+    fn private_progress_only_exposes_known_stage_labels() {
+        for (input, label) in [
+            ("downloading secret.safetensors (file 33%)", "downloading"),
+            ("kukkiri restoring private.mp4", "restoring"),
+            ("encoding /home/private", "encoding"),
+        ] {
+            assert_eq!(private_progress_label(Some(input)).as_deref(), Some(label));
+        }
+        assert!(private_progress_label(Some("secret.mov")).is_none());
+        assert!(private_progress_label(Some("encoding.mp4")).is_none());
     }
 }

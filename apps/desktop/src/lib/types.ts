@@ -181,7 +181,13 @@ export interface UpdateReport {
   engines: Record<string, EngineUpdate>;
 }
 
+export type WeightsState = "unknown" | "missing" | "partial" | "ready";
+
 export interface EngineCatalogItem {
+  weights_status?: WeightsState;
+  weights_managed?: boolean;
+  estimated_weights_gb?: number | null;
+  estimated_runtime_gb?: number | null;
   paths?: EnginePathView | null;
   id: string;
   stage: Stage;
@@ -220,9 +226,43 @@ export type InstallPhase =
   | "installing_packages"
   | "finalizing";
 
-export interface EngineInstallProgressEvent {
+export type ProgressScope = "overall" | "current_file" | "indeterminate";
+export type OperationState = "running" | "cancelling" | "completed" | "cancelled" | "failed";
+export type OperationKind = "install" | "preview" | "uninstall";
+
+interface ProgressMetrics {
+  percent?: number | null;
+  progress_scope?: ProgressScope;
+  downloaded_bytes?: number | null;
+  total_bytes?: number | null;
+  speed_bytes_per_sec?: number | null;
+  eta_seconds?: number | null;
+  current_item?: string | null;
+  target_path?: string | null;
+  started_at_unix_ms?: number | null;
+  last_activity_unix_ms?: number | null;
+  cancellable?: boolean;
+}
+
+export interface PreviewProgressEvent extends ProgressMetrics {
+  operation_id: string;
+  revision: number;
+  engine_id?: string | null;
+  stage?: string | null;
+  state: OperationState;
+  phase: string;
+  message: string;
+}
+
+export interface OperationSnapshot extends Omit<PreviewProgressEvent, "stage"> {
+  kind: OperationKind;
+  step_index?: number;
+  step_total?: number;
+}
+
+export interface EngineInstallProgressEvent extends Partial<OperationSnapshot> {
   engine_id: string;
-  phase: InstallPhase;
+  phase: string;
   message: string;
 }
 

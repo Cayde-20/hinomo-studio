@@ -1,3 +1,7 @@
+import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
+import { installCandidates, isTrialStage, type SettingsTarget } from "../lib/engineSettings";
+import { estimatedWeights, OperationProgress, PreviewDownloadDialog } from "../components/OperationProgress";
+import type { OperationSnapshot } from "../lib/types";
 import { PrivateRecoveryBanner } from "../components/PrivateRecoveryBanner";
 import { stageNames, useTranslation } from "../lib/language";
 import { clampTimecode, clipTime, parseTimecode, formatTimecode } from "../lib/timecode";
@@ -230,6 +234,9 @@ function isValidFourNPlusOne(value: number): boolean {
 
 interface WorkbenchPageProps {
   isVisible: boolean;
+  operations: OperationSnapshot[];
+  cancelling: ReadonlySet<string>;
+  onCancelling: (id: string, pending: boolean) => void;
   engines: EngineCatalogItem[];
   enginesLoaded?: boolean;
   jobs: JobSummary[];
@@ -243,7 +250,7 @@ interface WorkbenchPageProps {
   onJobSubmitted: (job: JobSummary) => void;
   onJobResumed: (job: JobSummary) => void;
   onRefreshJobs: () => Promise<void>;
-  onOpenEngineSettings: () => void;
+  onOpenEngineSettings: (target?: SettingsTarget) => void;
   onAppendActivity: (message: string) => void;
 }
 
@@ -267,6 +274,9 @@ function jobBadgeVariant(
 
 export default function WorkbenchPage({
   isVisible,
+  operations,
+  cancelling,
+  onCancelling,
   engines,
   enginesLoaded = false,
   jobs,
@@ -439,7 +449,18 @@ export default function WorkbenchPage({
     useState<PreviewSampleResponse | null>(null);
   const [previewFrameIndex, setPreviewFrameIndex] = useState(0);
   const [splitPercent, setSplitPercent] = useState(50);
-  const [isRunningPreview, setIsRunningPreview] = useState(false);
+  const [previewStart, setPreviewStart] = useState<number | null>(null);
+  const [previewDownloads, setPreviewDownloads] = useState<EngineCatalogItem[]>([]);
+  const previewOperation = operations.find(op => op.kind === "preview");
+  const isRunningPreview = previewStart !== null || Boolean(previewOperation);
+  const [previewReceived, setPreviewReceived] = useState(false);
+  useEffect(() => {
+    if (previewOperation) setPreviewReceived(true);
+  }, [previewOperation]);
+  const previewProgress: OperationSnapshot | undefined = previewOperation ?? (previewStart !== null && !previewReceived ? {
+    operation_id: "pending-preview", revision: 0, kind: "preview", state: "running",
+    phase: "", message: "", started_at_unix_ms: previewStart,
+  } : undefined);
 
   const [codec, setCodec] = useState<NvencCodec>("hevc");
   const [isSubmittingJob, setIsSubmittingJob] = useState(false);
@@ -771,7 +792,7 @@ export default function WorkbenchPage({
     setRemoteApproval(null);
   }, [privateMode, remoteProfileId, remoteOrigin, translationProfiles, localOnly, subtitleEnabled, sourcePath, batch, isVisible]);
 
-  const missingActiveEngines = useMemo(
+  const activeEngines = useMemo(
     () => {
       const ids = activeStageOrder.map((stage) =>
         selectedEngineIdForStage(stage)
@@ -782,7 +803,7 @@ export default function WorkbenchPage({
       return ids
         .map((id) => enginesById.get(id))
         .filter((engine): engine is EngineCatalogItem =>
-          Boolean(engine && !engine.installed)
+          Boolean(engine)
         );
     },
     [
@@ -1160,8 +1181,25 @@ export default function WorkbenchPage({
       }
     });
 
-  const handleRunPreviewSample = async () => {
-    if (isRunningPreview) return;
+  const missingActiveEngines = installCandidates(activeEngines, "job", enginesLoaded, isTauriRuntime());
+  const [installPrompt, setInstallPrompt] = useState<"job" | "preview" | null>(null);
+  const missingFor = (action: "job" | "preview") => action === "job"
+    ? missingActiveEngines : installCandidates(activeEngines, action, enginesLoaded, isTauriRuntime());
+  const requestedEngines = installPrompt ? missingFor(installPrompt) : [];
+  const promptForInstall = (action: "job" | "preview") => {
+    if (!missingFor(action).length) return false;
+    setPreviewDownloads([]);
+    setInstallPrompt(action);
+    return true;
+  };
+  const installButton = (engine?: EngineCatalogItem) => engine && missingActiveEngines.includes(engine) && (
+    <Button label={t("installInline")} size="sm" variant="secondary"
+      isDisabled={operations.some(op => op.engine_id === engine.id)}
+      onClick={() => onOpenEngineSettings(engine)} />
+  );
+
+  const handleRunPreviewSample = async (confirmed = false) => {
+    if (isRunningPreview || promptForInstall("preview")) return;
     if (hasRunningJob) {
       showToast({
         body: t("busy"),
@@ -1190,15 +1228,27 @@ export default function WorkbenchPage({
       showToast({ body: t("short"), type: "error", uniqueID: "preview-short" });
       return;
     }
+    const stages = buildStages();
+    const downloads = stages.flatMap(stage => {
+      if (isTrialStage(stage)) return [];
+      const engine = enginesById.get(stage.engine_id);
+      return engine && engine.weights_status !== "ready" && (estimatedWeights(engine) ?? 0) >= 1
+        ? [engine] : [];
+    });
+    if (downloads.length && (!confirmed || downloads.some(engine => !previewDownloads.includes(engine)))) {
+      setPreviewDownloads(downloads);
+      return;
+    }
+    setPreviewDownloads([]);
     const generation = probeGeneration.current;
-
-    setIsRunningPreview(true);
+    setPreviewReceived(false);
+    setPreviewStart(Date.now());
     try {
       const result = await runPreviewSample({
         source_path: sourcePath.trim(),
         start_ms: clampedStart,
         end_ms: endMs,
-        stages: buildStages(),
+        stages,
         hardware_tier: hardwareTierInfo?.tier ?? null,
         mask_regions: enabledStages.watermark_removal ? maskRegions : [],
         crop_padding: cropPadding,
@@ -1221,12 +1271,12 @@ export default function WorkbenchPage({
         uniqueID: "preview-run-error",
       });
     } finally {
-      setIsRunningPreview(false);
+      setPreviewStart(null);
     }
   };
 
   const handleSubmitJob = async () => {
-    if (isSubmittingJob || isProbing || !validatePipeline()) return;
+    if (isSubmittingJob || isProbing || promptForInstall("job") || !validatePipeline()) return;
     const paths = batch.length ? batch : [sourcePath.trim()];
     if (paths.some(path => !path || !(sameAsSource ? sourceDirectory(path) : outputDirectory.trim()))) {
       showToast({ body: t("noPath"), type: "error", uniqueID: "job-missing-paths" });
@@ -1691,6 +1741,28 @@ export default function WorkbenchPage({
                           }
                         >
                           <VStack gap={4}>
+                            <Dialog isOpen={isVisible && requestedEngines.length > 0} purpose="form" padding={4}
+                              onOpenChange={open => { if (!open) setInstallPrompt(null); }}>
+                              <VStack gap={3}>
+                                <DialogHeader title={t("installMissing")}
+                                  onOpenChange={open => { if (!open) setInstallPrompt(null); }} />
+                                <Text>{t("installPrompt").replace("{names}", requestedEngines.map(engine => engine.display_name).join(", "))}</Text>
+                                <HStack gap={2} hAlign="end">
+                                  <Button variant="secondary" label={t("cancel")} onClick={() => setInstallPrompt(null)} />
+                                  <Button label={t("installNow")} onClick={() => {
+                                    setInstallPrompt(null);
+                                    onOpenEngineSettings(requestedEngines[0]);
+                                  }} />
+                                </HStack>
+                              </VStack>
+                            </Dialog>
+                            <PreviewDownloadDialog engines={isVisible ? previewDownloads : []}
+                              onClose={() => setPreviewDownloads([])} onConfirm={() => void handleRunPreviewSample(true)} />
+                            {previewProgress && (
+                              <OperationProgress operation={previewProgress}
+                                name={enginesById.get(previewProgress.engine_id ?? "")?.display_name}
+                                cancelling={cancelling.has(previewProgress.operation_id)} onCancelling={onCancelling} />
+                            )}
                             {powerError && <Banner status="warning" title={t("unsupported")} />}
                             <HStack hAlign="between" vAlign="center" gap={3} wrap="wrap">
                               <SegmentedControl
@@ -1737,7 +1809,7 @@ export default function WorkbenchPage({
                                       ? t("busy")
                                       : undefined
                                   }
-                                  onClick={handleRunPreviewSample}
+                                  onClick={() => void handleRunPreviewSample()}
                                 />
                               </HStack>
                             </HStack>
@@ -2137,7 +2209,7 @@ export default function WorkbenchPage({
                                         label={t("goToEngines")}
                                         size="sm"
                                         variant="primary"
-                                        onClick={onOpenEngineSettings}
+                                        onClick={() => onOpenEngineSettings()}
                                       />
                                     }
                                   />
@@ -2248,7 +2320,7 @@ export default function WorkbenchPage({
                                             size="xsm"
                                           />
                                         }
-                                        onClick={onOpenEngineSettings}
+                                        onClick={() => onOpenEngineSettings(missingActiveEngines[0])}
                                       />
                                     )}
                                   </VStack>
@@ -2458,6 +2530,8 @@ export default function WorkbenchPage({
                                             <HStack
                                               hAlign="between"
                                               vAlign="center"
+                                              wrap="wrap"
+                                              gap={1}
                                             >
                                               <Text
                                                 type="supporting"
@@ -2468,6 +2542,7 @@ export default function WorkbenchPage({
                                                   ? t("installed")
                                                   : t("required")}
                                               </Text>
+                                              {installButton(engineItem)}
                                               {engineItem && (
                                                 <Text
                                                   type="supporting"
@@ -2978,7 +3053,7 @@ export default function WorkbenchPage({
                                       icon={
                                         <Icon icon={CpuChipIcon} size="xsm" />
                                       }
-                                      onClick={onOpenEngineSettings}
+                                      onClick={() => onOpenEngineSettings(missingActiveEngines[0])}
                                     />
                                   )}
 
@@ -3038,6 +3113,12 @@ export default function WorkbenchPage({
                                         options={STT_ENGINE_OPTIONS}
                                         size="sm"
                                       />
+                                      {missingActiveEngines.some(engine => engine.id === sttEngineId) && (
+                                        <HStack gap={2} vAlign="center">
+                                          <Text type="supporting">{t("status")} {t("required")}</Text>
+                                          {installButton(enginesById.get(sttEngineId))}
+                                        </HStack>
+                                      )}
                                       <HStack gap={2}>
                                         <StackItem size="fill">
                                           <TextInput
@@ -3117,7 +3198,7 @@ export default function WorkbenchPage({
                                         label={t("manageProfiles")}
                                         size="sm"
                                         variant="secondary"
-                                        onClick={onOpenEngineSettings}
+                                        onClick={() => onOpenEngineSettings("translation_profiles")}
                                       />
                                       {privateMode && remoteProfileId && !localOnly && (
                                         <VStack gap={2}>
@@ -3207,7 +3288,7 @@ export default function WorkbenchPage({
                                       ? t("busy")
                                       : undefined
                                   }
-                                  onClick={handleRunPreviewSample}
+                                  onClick={() => void handleRunPreviewSample()}
                                 />
                               </Stack>
                             </Stack>

@@ -2,8 +2,8 @@ use crate::{
     catalog::EngineCatalog,
     persistence::{MemoryStore, RecoveryReport, SqliteStore, StoreError, StoredStagePlan},
     pipeline::{
-        extract_preview_pairs, PipelineError, PreviewSampleRequest, PreviewSampleResult,
-        PreviewStagesRequest, VideoStageSpec, CHECKPOINT_PARAM,
+        PipelineError, PreviewSampleRequest, PreviewSampleResult, PreviewStagesRequest,
+        VideoStageSpec, CHECKPOINT_PARAM,
     },
     privacy::{OutputContract, PrivateWorkspaces, RecoveryMeta, RecoverySession, RecoveryStage},
     supervisor::{
@@ -560,6 +560,33 @@ impl Scheduler {
         request: PreviewStagesRequest,
         cancel: CancellationToken,
     ) -> Result<PreviewSampleResult, PipelineError> {
+        self.preview(
+            media_tools,
+            request,
+            cancel,
+            None::<fn(&str, Stage, hinomo_core::ipc::ProgressReport)>,
+        )
+        .await
+    }
+
+    pub async fn run_preview_sample_with_control(
+        &self,
+        media_tools: &MediaTools,
+        request: PreviewStagesRequest,
+        cancel: CancellationToken,
+        on_progress: impl FnMut(&str, Stage, hinomo_core::ipc::ProgressReport) + Send,
+    ) -> Result<PreviewSampleResult, PipelineError> {
+        self.preview(media_tools, request, cancel, Some(on_progress))
+            .await
+    }
+
+    async fn preview(
+        &self,
+        media_tools: &MediaTools,
+        request: PreviewStagesRequest,
+        cancel: CancellationToken,
+        mut on_progress: Option<impl FnMut(&str, Stage, hinomo_core::ipc::ProgressReport) + Send>,
+    ) -> Result<PreviewSampleResult, PipelineError> {
         hinomo_core::domain::StageOrder::new(request.stages.iter().map(|s| s.stage).collect())?;
         if request.stages.is_empty() || request.stages.iter().any(|s| !s.stage.is_video()) {
             return Err(PipelineError::InvalidStagePlan(
@@ -606,7 +633,7 @@ impl Scheduler {
                 job_id: preview_id.clone(),
                 stage_id: format!("preview-{index}"),
                 spec: RunSpec {
-                    engine_id: stage.engine_id,
+                    engine_id: stage.engine_id.clone(),
                     attempt: NonZeroU32::MIN,
                     source_media: SourceMedia::new(&after_path)?,
                     output_path: PathBuf::from(format!("preview-{index}.mkv")),
@@ -626,7 +653,27 @@ impl Scheduler {
                 }),
             };
 
-            let raw_report = self.inner.supervisor.execute(attempt, cancel.clone()).await;
+            let raw_report = if let Some(emit) = &mut on_progress {
+                let (tx, mut rx) = broadcast::channel::<IpcEvent>(256);
+                let supervisor = self.inner.supervisor.for_interactive_preview();
+                let execute = supervisor.execute_with_events(attempt, cancel.clone(), Some(tx));
+                let forward = async {
+                    loop {
+                        match rx.recv().await {
+                            Ok(event) => {
+                                if let EventBody::Progress { report } = event.body {
+                                    emit(&stage.engine_id, stage.stage, report);
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                };
+                tokio::join!(execute, forward).0
+            } else {
+                self.inner.supervisor.execute(attempt, cancel.clone()).await
+            };
             let report = match self.inner.accept_preview_attempt(raw_report) {
                 Ok(report) => report,
                 Err(error) => {
@@ -656,14 +703,19 @@ impl Scheduler {
             after_path = artifact.path().to_path_buf();
         }
         drop(lease);
-        let tools = media_tools.clone();
-        let frame_count = request.frame_samples.clamp(1, 5);
-        let extracted = tokio::task::spawn_blocking(move || {
-            extract_preview_pairs(&tools, &source_path, &after_path, range, frame_count)
-        })
-        .await
-        .map_err(|_| PipelineError::TaskJoin)?;
+        let extracted = crate::pipeline::extract_preview_pairs_cancellable(
+            media_tools,
+            &source_path,
+            &after_path,
+            range,
+            request.frame_samples.clamp(1, 5),
+            &cancel,
+        )
+        .await;
         workspace.cleanup()?;
+        if extracted.is_ok() && cancel.is_cancelled() {
+            return Err(PipelineError::Cancelled);
+        }
         extracted
     }
 }

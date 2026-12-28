@@ -14,6 +14,8 @@ import type {
   EnginePaths,
   UpdateReport,
   EngineInstallProgressEvent,
+  OperationSnapshot,
+  PreviewProgressEvent,
   EngineInstallStatus,
   FrameRate,
   FrameResponse,
@@ -611,6 +613,33 @@ export async function deleteTermDictionary(name: string): Promise<boolean> {
     return fallbackDictionaries.length < before;
   }
   return invoke<boolean>("delete_term_dictionary", { name });
+}
+
+export async function listActiveOperations(): Promise<OperationSnapshot[]> {
+  return isTauriRuntime() ? invoke("list_active_operations") : [];
+}
+
+export async function cancelEngineInstall(engineId: string): Promise<void> {
+  if (isTauriRuntime()) await invoke("cancel_engine_install", { engineId });
+}
+
+export async function cancelPreviewSample(): Promise<void> {
+  if (isTauriRuntime()) await invoke("cancel_preview_sample");
+}
+
+export async function clearEngineWeights(engineId: string): Promise<number> {
+  return isTauriRuntime() ? invoke("clear_engine_weights", { engineId }) : 0;
+}
+
+export async function openEngineFolder(engineId: string, target: "runtime" | "weights"): Promise<void> {
+  if (isTauriRuntime()) await invoke("open_engine_folder", { engineId, target });
+}
+
+export async function listenPreviewProgress(
+  handler: (event: PreviewProgressEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<PreviewProgressEvent>("preview-progress", event => handler(event.payload));
 }
 
 export async function subscribeInstallProgress(

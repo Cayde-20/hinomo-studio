@@ -1,3 +1,5 @@
+pub use crate::operations::{EngineInstallProgressEvent, OperationSnapshot, PreviewProgressEvent};
+use crate::operations::{OperationKind, OperationRegistry, OperationState};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use hinomo_core::{
@@ -13,14 +15,14 @@ use hinomo_runtime::{
     catalog::{EngineCatalog, ResourceKind},
     ffmpeg::{detect_ffmpeg_status, install_managed_ffmpeg, FfmpegInstallProgress, FfmpegStatus},
     installer::{
-        EngineInstallStatus, EngineInstaller, GithubUvProvider, InstallPhase, InstallProgress,
-        UvProvider,
+        EngineFolderKind, EngineInstallStatus, EngineInstaller, GithubUvProvider, InstallProgress,
+        UvProvider, WeightsState,
     },
     keyring::{MemorySecretStore, SecretStore},
     persistence::{SqliteStore, StoredTranslationProfile},
     pipeline::{
         attach_subtitle_pipeline, build_subtitle_only_job, build_video_pipeline_job,
-        validate_mask_regions, MosaicKukkiriLtxParams, MosaicKukkiriParams, PreviewSampleRequest,
+        validate_mask_regions, MosaicKukkiriLtxParams, MosaicKukkiriParams, PipelineError,
         PreviewStagesRequest, SttEngineParams, SubtitleJobSpec, UpscaleSeedVr2Params,
         UpscaleTspanParams, VideoPipelineJobSpec, VideoStageSpec, WatermarkDiffuEraserParams,
         WatermarkLamaParams, MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, MOSAIC_KUKKIRI_LTX_ENGINE_ID,
@@ -91,6 +93,10 @@ pub struct FrameResponse {
 #[derive(Debug, Clone, Serialize)]
 pub struct EngineCatalogItem {
     pub paths: Option<hinomo_runtime::installer::PathView>,
+    pub weights_status: WeightsState,
+    pub weights_managed: bool,
+    pub estimated_weights_gb: Option<f64>,
+    pub estimated_runtime_gb: Option<f64>,
     pub weights_ready: bool,
     pub weights_bytes: u64,
     pub weights_path: Option<String>,
@@ -109,13 +115,6 @@ pub struct EngineCatalogItem {
     pub disk_bytes: u64,
     pub venv_path: Option<PathBuf>,
     pub byob_path: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct EngineInstallProgressEvent {
-    pub engine_id: String,
-    pub phase: InstallPhase,
-    pub message: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -732,6 +731,7 @@ enum PowerState {
 }
 
 pub struct AppRuntime {
+    operations: OperationRegistry,
     data_dir: PathBuf,
     engines_dir: PathBuf,
     catalog: EngineCatalog,
@@ -851,6 +851,7 @@ impl AppRuntime {
             data_dir,
             engines_dir,
             catalog,
+            operations: OperationRegistry::default(),
             installer,
             sqlite,
             secrets,
@@ -1211,6 +1212,11 @@ impl AppRuntime {
                     .installer
                     .path_view(&entry.id)
                     .map_err(|e| e.to_string())?,
+                weights_status: weights.weights_status,
+                weights_managed: weights.weights_managed,
+                estimated_weights_gb: weights.estimated_weights_gb,
+                estimated_runtime_gb: (installable && entry.resource_kind == ResourceKind::Gpu)
+                    .then_some(3.0),
                 weights_ready: weights.weights_ready,
                 weights_bytes: weights.weights_bytes,
                 weights_path: weights
@@ -1242,18 +1248,142 @@ impl AppRuntime {
         accepted_license: bool,
         mut on_progress: impl FnMut(InstallProgress) + Send,
     ) -> Result<EngineInstallStatus, String> {
-        let _work = self.begin_protected_work()?;
-        self.installer
-            .install(&engine_id, accepted_license, &mut on_progress)
+        self.install_engine_with_events(engine_id, accepted_license, &mut on_progress, |_| {})
             .await
-            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) async fn install_engine_with_events(
+        &self,
+        engine_id: String,
+        accepted_license: bool,
+        mut on_progress: impl FnMut(InstallProgress) + Send,
+        mut emit: impl FnMut(EngineInstallProgressEvent) + Send,
+    ) -> Result<EngineInstallStatus, String> {
+        let (handle, cancel) = self.operations.start(
+            OperationKind::Install,
+            &engine_id,
+            "preparing_uv",
+            "Preparing installation",
+            None,
+            true,
+        )?;
+        let _work = self.begin_protected_work()?;
+        let id = &handle.initial.operation_id;
+        emit(handle.initial.clone());
+        let result = self
+            .installer
+            .install_cancellable(&engine_id, accepted_license, cancel, |progress| {
+                if let Some(snapshot) = self.operations.update(id, |s| s.apply_install(&progress)) {
+                    emit(snapshot);
+                }
+                on_progress(progress);
+            })
+            .await;
+        let (state, message) = match &result {
+            Ok(_) => (OperationState::Completed, "Installation completed"),
+            Err(hinomo_runtime::installer::InstallerError::Cancelled) => {
+                (OperationState::Cancelled, "Installation cancelled")
+            }
+            Err(_) => (OperationState::Failed, "Installation failed"),
+        };
+        if let Some(snapshot) = self.operations.finish(id, state, message) {
+            emit(snapshot);
+        }
+        result.map_err(|error| error.to_string())
     }
 
     pub fn uninstall_engine(&self, engine_id: &str) -> Result<(), String> {
+        self.uninstall_engine_with_events(engine_id, |_| {})
+    }
+
+    pub(crate) fn uninstall_engine_with_events(
+        &self,
+        engine_id: &str,
+        mut emit: impl FnMut(EngineInstallProgressEvent),
+    ) -> Result<(), String> {
+        let (handle, _) = self.operations.start(
+            OperationKind::Uninstall,
+            engine_id,
+            "uninstalling",
+            "Uninstalling engine",
+            None,
+            false,
+        )?;
         let _work = self.begin_protected_work()?;
+        emit(handle.initial.clone());
+        let result = self.installer.uninstall(engine_id);
+        let (state, message) = if result.is_ok() {
+            (OperationState::Completed, "Uninstall completed")
+        } else {
+            (OperationState::Failed, "Uninstall failed")
+        };
+        if let Some(snapshot) = self
+            .operations
+            .finish(&handle.initial.operation_id, state, message)
+        {
+            emit(snapshot);
+        }
+        result.map_err(|error| error.to_string())
+    }
+
+    pub fn list_active_operations(&self) -> Vec<OperationSnapshot> {
+        self.operations.list_active()
+    }
+
+    pub fn cancel_engine_install(&self, engine_id: String) -> Result<(), String> {
+        self.request_cancel_install(&engine_id).map(drop)
+    }
+
+    pub(crate) fn request_cancel_install(
+        &self,
+        engine_id: &str,
+    ) -> Result<EngineInstallProgressEvent, String> {
+        self.operations.request_cancel_install(engine_id)
+    }
+
+    pub fn cancel_preview_sample(&self) -> Result<(), String> {
+        self.request_cancel_preview().map(drop)
+    }
+
+    pub(crate) fn request_cancel_preview(&self) -> Result<PreviewProgressEvent, String> {
+        self.operations.request_cancel_preview().map(Into::into)
+    }
+
+    pub fn clear_engine_weights(&self, engine_id: String) -> Result<u64, String> {
+        // Starts register their engines before acquiring this same job-start guard.
+        let _guard = self.reserve_job_start()?;
+        if self.operations.uses_engine(&engine_id)
+            || queue_blocks_power(&self.list_jobs()?, &[], false)
+        {
+            return Err("Cannot clear weights during active engine work".into());
+        }
         self.installer
-            .uninstall(engine_id)
-            .map_err(|error| error.to_string())
+            .clear_managed_weights(&engine_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn open_engine_folder(&self, engine_id: String, target: String) -> Result<(), String> {
+        let kind = match target.as_str() {
+            "runtime" => EngineFolderKind::Runtime,
+            "weights" => EngineFolderKind::Weights,
+            _ => return Err("Invalid engine folder target".into()),
+        };
+        let path = self
+            .installer
+            .resolve_engine_folder(&engine_id, kind)
+            .map_err(|e| e.to_string())?;
+        let opener = if cfg!(windows) {
+            "explorer.exe"
+        } else if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        hinomo_core::background_command(opener)
+            .arg(path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn register_byob_engine(
@@ -1625,51 +1755,95 @@ impl AppRuntime {
         &self,
         input: PreviewSampleInput,
     ) -> Result<PreviewSampleResponse, String> {
-        let _work = self.begin_protected_work()?;
-        let source_media =
-            SourceMedia::new(input.source_path).map_err(|error| error.to_string())?;
-        let range =
-            ClipRange::new(input.start_ms, input.end_ms).map_err(|error| error.to_string())?;
-        let sample = PreviewSample::new(range).map_err(|error| error.to_string())?;
-        let media_tools = self.current_media_tools();
-        let result = if input.stages.is_empty() {
-            let command = self.resolve_lama_command()?;
-            self.scheduler
-                .run_preview_sample(
-                    &media_tools,
-                    PreviewSampleRequest {
-                        source_media,
-                        sample,
-                        engine_command: command,
-                        params: WatermarkLamaParams {
-                            mask_regions: input.mask_regions,
-                            crop_padding: input.crop_padding,
-                            dry_run_inpaint: input.dry_run_inpaint,
-                        },
-                        private_mode: PrivateMode(input.private_mode),
-                        frame_samples: input.frame_samples,
-                    },
-                    CancellationToken::new(),
-                )
-                .await
+        self.run_preview_sample_with_progress(input, |_| {}).await
+    }
+
+    pub async fn run_preview_sample_with_progress(
+        &self,
+        input: PreviewSampleInput,
+        mut on_progress: impl FnMut(PreviewProgressEvent) + Send,
+    ) -> Result<PreviewSampleResponse, String> {
+        let source_media = SourceMedia::new(input.source_path).map_err(|e| e.to_string())?;
+        let range = ClipRange::new(input.start_ms, input.end_ms).map_err(|e| e.to_string())?;
+        let sample = PreviewSample::new(range).map_err(|e| e.to_string())?;
+        let legacy = input.stages.is_empty();
+        let stages = if legacy {
+            vec![VideoStageSpec::watermark_lama(
+                self.resolve_lama_command()?,
+                WatermarkLamaParams {
+                    mask_regions: input.mask_regions,
+                    crop_padding: input.crop_padding,
+                    dry_run_inpaint: input.dry_run_inpaint,
+                },
+            )
+            .map_err(|e| e.to_string())?]
         } else {
-            let (_, stages) = self.video_specs(input.stages, input.hardware_tier)?;
-            self.scheduler
-                .run_preview_stages(
-                    &media_tools,
-                    PreviewStagesRequest {
-                        hardware_tier: input.hardware_tier,
-                        source_media,
-                        sample,
-                        stages,
-                        private_mode: PrivateMode(input.private_mode),
-                        frame_samples: input.frame_samples,
-                    },
-                    CancellationToken::new(),
-                )
-                .await
+            self.video_specs(input.stages, input.hardware_tier)?.1
+        };
+        let order: Vec<_> = stages.iter().map(|s| s.stage).collect();
+        let mut overall = 0.0_f64;
+        let engines = stages.iter().map(|stage| stage.engine_id.clone()).collect();
+        let (handle, cancel) = self.operations.start_many(
+            OperationKind::Preview,
+            engines,
+            "preparing",
+            "Preparing preview",
+            None,
+            true,
+        )?;
+        let _work = self.begin_protected_work()?;
+        let id = &handle.initial.operation_id;
+        on_progress(handle.initial.clone().into());
+        let result = self
+            .scheduler
+            .run_preview_sample_with_control(
+                &self.current_media_tools(),
+                PreviewStagesRequest {
+                    hardware_tier: if legacy { None } else { input.hardware_tier },
+                    source_media,
+                    sample,
+                    stages,
+                    private_mode: PrivateMode(input.private_mode),
+                    frame_samples: input.frame_samples,
+                },
+                cancel,
+                |engine, stage, report| {
+                    if let Some(snapshot) = self.operations.update(id, |s| {
+                        s.engine_id = engine.into();
+                        s.current_item = Some(serde_json::json!(stage).as_str().unwrap().into());
+                        s.message = report.message().unwrap_or("Processing preview").into();
+                        if s.message.starts_with("downloading") {
+                            s.phase = "downloading".into();
+                            s.percent = None;
+                            s.progress_scope =
+                                hinomo_runtime::installer::ProgressScope::Indeterminate;
+                        } else {
+                            s.phase = "processing".into();
+                            let index = order
+                                .iter()
+                                .position(|&item| item == stage)
+                                .expect("scheduled preview stage");
+                            let fraction = report.completed() as f64 / report.total().get() as f64;
+                            overall =
+                                overall.max(100.0 * (index as f64 + fraction) / order.len() as f64);
+                            s.percent = Some(overall);
+                            s.progress_scope = hinomo_runtime::installer::ProgressScope::Overall;
+                        }
+                    }) {
+                        on_progress(snapshot.into());
+                    }
+                },
+            )
+            .await;
+        let (state, message) = match &result {
+            Ok(_) => (OperationState::Completed, "Preview completed"),
+            Err(PipelineError::Cancelled) => (OperationState::Cancelled, "Preview cancelled"),
+            Err(_) => (OperationState::Failed, "Preview failed"),
+        };
+        if let Some(snapshot) = self.operations.finish(id, state, message) {
+            on_progress(snapshot.into());
         }
-        .map_err(|error| error.to_string())?;
+        let result = result.map_err(|e| e.to_string())?;
         Ok(PreviewSampleResponse {
             start_ms: result.start_ms,
             end_ms: result.end_ms,
@@ -4909,6 +5083,62 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
     }
 
     #[tokio::test]
+    async fn cancel_during_first_preview_frame_stops_further_extractions() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = test_runtime(dir.path());
+        let source = dir.path().join("clip.mp4");
+        make_test_video(&source, 2);
+        let original = fs::read(&source).unwrap();
+        compile_test_ffprobe(
+            dir.path(),
+            r#"
+use std::{env, fs, io::Write, process::Command, thread, time::Duration};
+fn main() {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.iter().any(|s| s == "image2pipe") {
+        let path = env::current_exe().unwrap().with_extension("calls");
+        let first = !path.exists();
+        fs::OpenOptions::new().append(true).create(true).open(path).unwrap().write_all(b"x").unwrap();
+        if first { thread::sleep(Duration::from_secs(4)); }
+    }
+    std::process::exit(Command::new("ffmpeg").args(args).status().unwrap().code().unwrap_or(1));
+}
+"#,
+        );
+        let wrapper = dir.path().join(format!("slow{}", env::consts::EXE_SUFFIX));
+        fs::rename(
+            dir.path()
+                .join(format!("ffprobe{}", env::consts::EXE_SUFFIX)),
+            &wrapper,
+        )
+        .unwrap();
+        runtime.set_media_tools(MediaTools::new(&wrapper, "ffprobe"));
+        let input = serde_json::from_value(serde_json::json!({
+            "source_path":source,"start_ms":0,"end_ms":1500,"frame_samples":5,
+            "mask_regions":[[0.1,0.1,0.2,0.2]],"dry_run_inpaint":true
+        }))
+        .unwrap();
+        let calls = wrapper.with_extension("calls");
+        let preview = runtime.run_preview_sample(input);
+        tokio::pin!(preview);
+        tokio::select! {
+            result = &mut preview => panic!("no frame extraction: {result:?}"),
+            _ = async { while !calls.exists() { tokio::time::sleep(Duration::from_millis(10)).await; } } => {},
+            _ = tokio::time::sleep(Duration::from_secs(20)) => panic!("frame extraction timed out"),
+        }
+        runtime.cancel_preview_sample().unwrap();
+        let started = std::time::Instant::now();
+        assert!(preview.await.unwrap_err().contains("cancelled"));
+        assert_eq!(fs::read(calls).unwrap(), b"x");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(runtime.list_active_operations().is_empty());
+        assert!(!fs::read_dir(dir.path().join("data/private"))
+            .unwrap()
+            .any(|e| e.unwrap().path().is_dir()));
+        assert_eq!(fs::read(source).unwrap(), original);
+    }
+
+    #[tokio::test]
     async fn preview_applies_clip_once_and_runs_both_stages() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = Arc::new(test_runtime(dir.path()));
@@ -4938,17 +5168,33 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
         };
         assert!(schedule(60).scheduled);
         assert_eq!(rx.recv().await.unwrap(), "countdown");
-        let preview = runtime.run_preview_sample(input);
-        tokio::pin!(preview);
-        tokio::select! {
-            biased;
-            result = &mut preview => panic!("preview finished synchronously: {result:?}"),
-            _ = std::future::ready(()) => {}
-        }
-        assert_eq!(rx.recv().await.unwrap(), "cancelled");
-        assert!(!schedule(0).scheduled);
-        assert_eq!(rx.recv().await.unwrap(), "skipped");
-        let preview = preview.await.unwrap();
+        let mut progress = Vec::new();
+        let preview = {
+            let preview = runtime.run_preview_sample_with_progress(input, |event| {
+                if event.state == OperationState::Running {
+                    if let Some(percent) = event.percent {
+                        progress.push((event.engine_id, percent));
+                    }
+                }
+            });
+            tokio::pin!(preview);
+            tokio::select! {
+                biased;
+                result = &mut preview => panic!("preview finished synchronously: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(rx.recv().await.unwrap(), "cancelled");
+            assert!(!schedule(0).scheduled);
+            assert_eq!(rx.recv().await.unwrap(), "skipped");
+            preview.await.unwrap()
+        };
+        assert!(progress.windows(2).all(|pair| pair[0].1 <= pair[1].1));
+        assert!(progress
+            .iter()
+            .any(|(id, p)| id == WATERMARK_LAMA_ENGINE_ID && *p <= 50.0));
+        assert!(progress
+            .iter()
+            .any(|(id, p)| id == UPSCALE_TSPAN_ENGINE_ID && *p > 50.0));
         assert!(recorder.0.lock().unwrap().is_empty());
         assert_eq!((preview.width, preview.height), (320, 240));
         assert_eq!(preview.frames.len(), 2);

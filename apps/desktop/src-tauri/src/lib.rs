@@ -1,3 +1,4 @@
+pub mod operations;
 pub mod runtime;
 
 pub use hinomo_core as core;
@@ -5,8 +6,8 @@ pub use hinomo_media as media;
 pub use hinomo_runtime as runtime_core;
 
 use crate::runtime::{
-    AppRuntime, EngineCatalogItem, EngineInstallProgressEvent, FrameResponse, HardwareTierResponse,
-    JobSummary, PowerActionStatusResponse, PreviewSampleInput, PreviewSampleResponse,
+    AppRuntime, EngineCatalogItem, FrameResponse, HardwareTierResponse, JobSummary,
+    OperationSnapshot, PowerActionStatusResponse, PreviewSampleInput, PreviewSampleResponse,
     ProbeMediaResponse, RecoverablePrivateSession, SaveTermDictionaryInput,
     SaveTranslationProfileInput, SchedulePowerActionInput, SubmitJobInput, SystemResourcesResponse,
     TermDictionaryView, TranslationProfileView,
@@ -160,30 +161,81 @@ async fn install_engine(
     engine_id: String,
     accepted_license: bool,
 ) -> Result<EngineInstallStatus, String> {
-    let event_engine_id = engine_id.clone();
     state
-        .install_engine(engine_id, accepted_license, move |progress| {
-            let _ = app.emit(
-                "engine-install-progress",
-                EngineInstallProgressEvent {
-                    engine_id: event_engine_id.clone(),
-                    phase: progress.phase,
-                    message: progress.message,
-                },
-            );
-        })
+        .install_engine_with_events(
+            engine_id,
+            accepted_license,
+            |_| {},
+            move |event| {
+                let _ = app.emit("engine-install-progress", event);
+            },
+        )
         .await
 }
 
 #[tauri::command]
 async fn uninstall_engine(
+    app: AppHandle,
     state: State<'_, Arc<AppRuntime>>,
     engine_id: String,
 ) -> Result<(), String> {
     let runtime = state.inner().clone();
-    tokio::task::spawn_blocking(move || runtime.uninstall_engine(&engine_id))
+    tokio::task::spawn_blocking(move || {
+        runtime.uninstall_engine_with_events(&engine_id, |event| {
+            let _ = app.emit("engine-install-progress", event);
+        })
+    })
+    .await
+    .map_err(|_| "engine uninstall task failed".to_string())?
+}
+
+#[tauri::command]
+fn list_active_operations(state: State<'_, Arc<AppRuntime>>) -> Vec<OperationSnapshot> {
+    state.list_active_operations()
+}
+
+#[tauri::command]
+async fn cancel_engine_install(
+    app: AppHandle,
+    state: State<'_, Arc<AppRuntime>>,
+    engine_id: String,
+) -> Result<(), String> {
+    let event = state.request_cancel_install(&engine_id)?;
+    app.emit("engine-install-progress", event)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cancel_preview_sample(
+    app: AppHandle,
+    state: State<'_, Arc<AppRuntime>>,
+) -> Result<(), String> {
+    let event = state.request_cancel_preview()?;
+    app.emit("preview-progress", event)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_engine_weights(
+    state: State<'_, Arc<AppRuntime>>,
+    engine_id: String,
+) -> Result<u64, String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.clear_engine_weights(engine_id))
         .await
-        .map_err(|_| "engine uninstall task failed".to_string())?
+        .map_err(|_| "weight cleanup task failed".to_string())?
+}
+
+#[tauri::command]
+async fn open_engine_folder(
+    state: State<'_, Arc<AppRuntime>>,
+    engine_id: String,
+    target: String,
+) -> Result<(), String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.open_engine_folder(engine_id, target))
+        .await
+        .map_err(|_| "engine folder task failed".to_string())?
 }
 
 #[tauri::command]
@@ -203,10 +255,15 @@ async fn register_byob_engine(
 
 #[tauri::command]
 async fn run_preview_sample(
+    app: AppHandle,
     state: State<'_, Arc<AppRuntime>>,
     request: PreviewSampleInput,
 ) -> Result<PreviewSampleResponse, String> {
-    state.run_preview_sample(request).await
+    state
+        .run_preview_sample_with_progress(request, move |event| {
+            let _ = app.emit("preview-progress", event);
+        })
+        .await
 }
 
 #[tauri::command]
@@ -387,6 +444,11 @@ pub fn run() {
             open_engine_changes,
             install_engine,
             uninstall_engine,
+            list_active_operations,
+            cancel_engine_install,
+            cancel_preview_sample,
+            clear_engine_weights,
+            open_engine_folder,
             register_byob_engine,
             get_system_resources,
             schedule_power_action,
@@ -439,7 +501,7 @@ mod tests {
         let _ = extract_preview_frame(make_state(), PathBuf::new(), 0).await;
         let _ = list_engines(make_state()).await;
         let _ = install_engine(app.clone(), make_state(), String::new(), false).await;
-        let _ = uninstall_engine(make_state(), String::new()).await;
+        let _ = uninstall_engine(app.clone(), make_state(), String::new()).await;
         let _ = register_byob_engine(make_state(), String::new(), PathBuf::new(), false).await;
         let _ = get_system_resources(make_state()).await;
         let _ = schedule_power_action(
@@ -455,7 +517,7 @@ mod tests {
         .await;
         let _ = cancel_power_action(make_state()).await;
         let _ = detect_hardware_tier(make_state()).await;
-        let _ = run_preview_sample(make_state(), preview).await;
+        let _ = run_preview_sample(app.clone(), make_state(), preview).await;
         let _ = submit_job(app.clone(), make_state(), submit).await;
         let _ = list_recoverable_private_sessions(make_state()).await;
         let _ =
