@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a></p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/Version-v1.1.0-2563eb">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v1.2.0-2563eb">
   <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-16804b">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078d4">
   <img alt="GPU" src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-76b900">
@@ -43,6 +43,7 @@ These screenshots show the actual frontend with simulated desktop responses. The
 | Upscaling | Choose an engine and adjust tile size or batch settings. |
 | Subtitles and translation | Transcribe speech, translate subtitle tracks and apply a glossary. A configured local profile can retry failed remote chunks. |
 | Media pipeline | Reorder stages, select a clip and compare a 1–5 second sample. Resume from lossless FFV1 checkpoints and export with NVENC and original audio passthrough. |
+| Engine settings | One-click setup suggests default paths. Choose custom locations, link existing folders and check upstream update alerts. |
 | Private mode | Keep source paths out of persistent history, require per-job approval for remote translation and recover valid sessions anonymously after a crash. |
 | Power control | Optionally sleep or shut down after the queue finishes. The default 60-second countdown is cancellable. |
 | Interface and presets | Switch between English, Korean and Chinese. Use help, tooltips and presets based on VRAM and system RAM. |
@@ -54,7 +55,7 @@ Use Windows 11 x64 with an NVIDIA CUDA GPU and driver and Microsoft Edge WebView
 1. Download the ZIP and its `.sha256` file into the same folder. Run the following in PowerShell and continue only if it prints `True`.
 
 ```powershell
-$zip = 'HinomoStudio-v1.1.0-windows-x64-portable.zip'
+$zip = 'HinomoStudio-v1.2.0-windows-x64-portable.zip'
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 (Get-Content -LiteralPath "$zip.sha256" -Raw).TrimEnd() -ceq "$hash  $zip"
 ```
@@ -147,7 +148,7 @@ Hinomo Studio/
 |       |-- Cargo.toml
 |       |-- src/                 (catalog, installer, keyring, persistence,
 |       |                         pipeline, power, privacy, scheduler,
-|       |                         supervisor, translate)
+|       |                         supervisor, translate, updates)
 |       `-- tests/
 |-- docs/
 |   |-- adr/
@@ -158,7 +159,8 @@ Hinomo Studio/
 |   |-- M0-RISK-MATRIX.md
 |   |-- M6-RELEASE-CHECKLIST.md
 |   |-- RELEASE-NOTES-v1.0.0.md
-|   `-- RELEASE-NOTES-v1.1.0.md
+|   |-- RELEASE-NOTES-v1.1.0.md
+|   `-- RELEASE-NOTES-v1.2.0.md
 |-- engines/
 |   |-- mosaic-kukkiri-kiyo-ltx-v12/
 |   |-- mosaic-kukkiri-kiyo-v4/
@@ -178,6 +180,7 @@ Hinomo Studio/
 |   |-- watermark-lama/
 |   `-- watermark-propainterx/
 |-- scripts/
+|   |-- check-runtime-notices.py
 |   `-- package-portable-zip.ps1
 |-- tests/
 |   `-- fixtures/
@@ -232,9 +235,12 @@ The [catalog](catalog/engines.toml) covers 11 executable adapters, a user-provid
 
 ### Additional engine setup
 
-- **ProPainterX** — Set `HINOMO_PROPAINTERX_DIR` to an external ProPainterX checkout containing `inference_propainter.py`.
-- **SeedVR2 3B and 7B** — Set `HINOMO_SEEDVR2_DIR` to the NumZ checkout so Python can import `inference_cli`.
-- **DiffuEraser** — Specify the model weights directory in the stage settings or place it at `<data_dir>/models/watermark-diffueraser/`. It must contain the Diffusers model files and `model_index.json`.
+- **SeedVR2 3B and 7B** — One-click setup installs the pinned source (Apache-2.0) under `<data_dir>/sources/seedvr2/<commit>/` and verifies the SHA-256 of the weights before saving them to `<data_dir>/models/upscale-seedvr2-3b/` or `<data_dir>/models/upscale-seedvr2-7b/`.
+- **ProPainterX** — After you accept the non-commercial terms (S-Lab License 1.0), setup installs the pinned source under `<data_dir>/sources/propainterx/<commit>/` and verifies the SHA-256 of each of the three weight files before saving them to `<data_dir>/models/watermark-propainterx/`.
+- **Installation paths** — For both engines, use the setup dialog or Engine Settings to change the suggested paths or link existing folders. The source overrides `HINOMO_SEEDVR2_DIR` and `HINOMO_PROPAINTERX_DIR` take precedence over saved UI paths.
+- **DiffuEraser (experimental)** — Supply a compatible Diffusers model folder with `model_index.json` and safetensors weights. Place it at `<data_dir>/models/watermark-diffueraser/` or select it in the GUI.
+- **NVIDIA RTX Video SDK (BYOB, advanced option)** — Register your SDK only if you want to re-encode files with it. Real-time upscaling in players such as MPC-BE requires no SDK setup here.
+- **Upstream update alerts** — Engine Settings checks for new commits in kukkiri, SeedVR2, ProPainterX and FlashVSR+. Open the changelog link or keep the current verified version. Private mode blocks automatic checks and allows manual checks only.
 
 ### Hardware tiers and recommendations
 
@@ -268,6 +274,7 @@ npx.cmd astryx doctor --built dist
 Pop-Location
 $env:HINOMO_PYTHON = (Get-Command python).Source
 python -m unittest discover -s engines/sdk -p "test_watermark_detect.py" -v
+python scripts/check-runtime-notices.py
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
@@ -288,7 +295,7 @@ The Windows 11 test system used an NVIDIA RTX 5070 Ti with 16 GB of VRAM. The re
 
 GUI cancellation during processing, the complete private-mode flow and the power countdown and cancellation have automated coverage only. The ignored `m2_e2e_real_lama` test and Linux CUDA execution remain unverified. Linux compatibility is structural.
 
-[Release notes](docs/RELEASE-NOTES-v1.1.0.md) · [Verification checklist](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA guide](docs/LINUX-CUDA-COMPAT.md)
+[Release notes](docs/RELEASE-NOTES-v1.2.0.md) · [Verification checklist](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA guide](docs/LINUX-CUDA-COMPAT.md)
 
 ## License & Third-Party Notices
 

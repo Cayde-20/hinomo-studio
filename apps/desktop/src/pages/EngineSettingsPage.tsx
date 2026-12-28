@@ -1,7 +1,8 @@
 import { formatFfmpegProgress } from "../lib/i18n";
 import { HelpHint } from "../components/HelpHint";
 import { stageNames, useTranslation } from "../lib/language";
-import { useMemo, useState, type CSSProperties } from "react";
+import { installationCounts, sourceGroup, sourcePresentation, withEngineFolder } from "../lib/engineSettings";
+import { useMemo, useEffect, useState, type CSSProperties } from "react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -49,6 +50,10 @@ import {
   deleteTranslationProfile,
   formatBytes,
   installEngine,
+  checkEngineUpdates,
+  dismissEngineUpdate,
+  openEngineChanges,
+  setAutoCheckUpdates,
   isTauriRuntime,
   pickDirectory,
   registerByobEngine,
@@ -58,6 +63,8 @@ import {
 } from "../lib/tauriBridge";
 import type {
   EngineCatalogItem,
+  EnginePaths,
+  UpdateReport,
   EngineInstallProgressEvent,
   FfmpegInstallProgressEvent,
   FfmpegStatus,
@@ -69,6 +76,16 @@ import type {
 
 const fillViewport: CSSProperties = {
   minHeight: "100%",
+};
+const installForm: CSSProperties = {
+  maxHeight: "calc(75vh - var(--spacing-4) * 2 - var(--spacing-1))",
+  minHeight: 0,
+};
+const installBody: CSSProperties = {
+  flex: "1 1 auto",
+  minHeight: 0,
+  maxHeight: "100%",
+  overflowY: "auto",
 };
 const rowPadding: CSSProperties = {
   paddingBlock: "var(--spacing-4)",
@@ -96,6 +113,7 @@ const CATEGORY_ITEMS: { key: "all" | Stage; icon: typeof CpuChipIcon }[] = [
 ];
 
 interface EngineSettingsPageProps {
+  privateMode: boolean;
   engines: EngineCatalogItem[];
   ffmpegStatus?: FfmpegStatus | null;
   ffmpegProgress?: FfmpegInstallProgressEvent | null;
@@ -107,22 +125,87 @@ interface EngineSettingsPageProps {
   termDictionaries: TermDictionary[];
   installProgress: Record<string, EngineInstallProgressEvent>;
   onRefreshEngines: () => Promise<void>;
+  pathLocks: ReadonlySet<string>;
+  onChangePaths: (id: string, paths: EnginePaths) => Promise<void>;
   onRefreshProfiles: () => Promise<void>;
   onRefreshDictionaries: () => Promise<void>;
   onAppendActivity: (message: string) => void;
 }
 
-const EXTRA_SETUP_ENGINES: Record<
-  string,
-  "extraSetupPropainter" | "extraSetupSeedvr2" | "extraSetupDiffueraser"
-> = {
-  "watermark-propainterx": "extraSetupPropainter",
-  "upscale-seedvr2-3b": "extraSetupSeedvr2",
-  "upscale-seedvr2-7b": "extraSetupSeedvr2",
-  "watermark-diffueraser": "extraSetupDiffueraser",
-};
+function EngineFolders({ engine, busy, changePaths }: {
+  engine: EngineCatalogItem;
+  busy: boolean;
+  changePaths: EngineSettingsPageProps["onChangePaths"];
+}) {
+  const t = useTranslation();
+  const showToast = useToast();
+  const paths = engine.paths;
+  if (!paths) return null;
+  const source = sourcePresentation(paths.source_origin);
+  const choose = async (field: keyof EnginePaths, title?: string) => {
+    if (busy) return;
+    try {
+      const selected = title ? await pickDirectory(title) : null;
+      if (title && !selected) return;
+      await changePaths(engine.id, withEngineFolder(paths.settings, field, selected));
+    } catch (error) {
+      showToast({ body: String(error), uniqueID: "engine-path-error" });
+    }
+  };
+
+  return (
+    <VStack gap={2} style={{ overflowWrap: "anywhere" }}>
+      {paths.default_source_dir && (
+        <>
+          <VStack gap={1}>
+            <Text type="label">{t("sourcePath")} · {t(source.label)}{paths.env_override && " · " + paths.env_override}</Text>
+            <Text type="supporting">{paths.source_dir}</Text>
+            {paths.source_origin !== "managed" && (
+              <Text type="supporting" color="secondary">{t("recommendedPath")} · {paths.default_source_dir}</Text>
+            )}
+            {source.unverified ? (
+              <Banner status="warning" title={t("unverifiedSource")}
+                description={source.locked ? t("sourceWarning") + " " + t("envHelp") : t("sourceWarning")} />
+            ) : engine.id.startsWith("upscale-seedvr2-") && (
+              <Text type="supporting" color="secondary">{t("sourceInfo")}</Text>
+            )}
+          </VStack>
+          {!source.locked && (
+            <HStack gap={2} wrap="wrap">
+              <Button size="sm" variant="secondary" label={t("manageRoot")} isDisabled={busy}
+                onClick={() => void choose("custom_root", t("manageRoot"))} />
+              <Button size="sm" variant="secondary" label={t("linkSource")} isDisabled={busy}
+                onClick={() => void choose("external_source_dir", t("linkSource"))} />
+              {paths.source_origin !== "managed" && (
+                <Button size="sm" variant="ghost" label={t("restoreDefault")} isDisabled={busy}
+                  onClick={() => void choose("custom_root")} />
+              )}
+            </HStack>
+          )}
+        </>
+      )}
+      <VStack gap={1}>
+        <Text type="label">{t("modelFolder")} · {t(paths.settings.custom_model_dir ? "customModel" : "recommendedPath")}</Text>
+        <Text type="supporting">{paths.model_dir}</Text>
+        {paths.settings.custom_model_dir && (
+          <Text type="supporting" color="secondary">{t("recommendedPath")} · {paths.default_model_dir}</Text>
+        )}
+      </VStack>
+      <HStack gap={2} wrap="wrap">
+        <Button size="sm" variant="secondary" label={t("chooseModel")} isDisabled={busy}
+          onClick={() => void choose("custom_model_dir", t("chooseModel"))} />
+        {paths.settings.custom_model_dir && (
+          <Button size="sm" variant="ghost" label={t("restoreDefault")} isDisabled={busy}
+            onClick={() => void choose("custom_model_dir")} />
+        )}
+      </HStack>
+      {paths.error && <Banner status="warning" title={t("reconnect")} description={paths.error} />}
+    </VStack>
+  );
+}
 
 export default function EngineSettingsPage({
+  privateMode,
   engines,
   ffmpegStatus = null,
   ffmpegProgress = null,
@@ -134,6 +217,8 @@ export default function EngineSettingsPage({
   termDictionaries,
   installProgress,
   onRefreshEngines,
+  pathLocks,
+  onChangePaths,
   onRefreshProfiles,
   onRefreshDictionaries,
   onAppendActivity,
@@ -158,9 +243,17 @@ export default function EngineSettingsPage({
     });
   };
 
-  const [licenseDialogEngine, setLicenseDialogEngine] =
-    useState<EngineCatalogItem | null>(null);
-  const [licenseAccepted, setLicenseAccepted] = useState(false);
+  const [licenseDialogId, setLicenseDialogId] = useState<string | null>(null);
+  const licenseDialogEngine = engines.find(engine => engine.id === licenseDialogId) ?? null;
+  const pathsLocked = (id: string) => pathLocks.has(sourceGroup(id));
+  const savingInstallPaths = licenseDialogId !== null && pathsLocked(licenseDialogId);
+  const [acceptedFor, setAcceptedFor] = useState<string | null>(null);
+  const selection = JSON.stringify([licenseDialogId, licenseDialogEngine?.paths]);
+  const licenseAccepted = acceptedFor === selection;
+  const changePaths = (id: string, paths: EnginePaths) => {
+    setAcceptedFor(null);
+    return onChangePaths(id, paths);
+  };
 
   const [expandedByobId, setExpandedByobId] = useState<string | null>(null);
   const [byobPathInput, setByobPathInput] = useState("");
@@ -206,20 +299,44 @@ export default function EngineSettingsPage({
         ? t("dictionary")
         : t(activeCategory === "all" ? "all" : stageNames[activeCategory]);
 
-  const installedCount = useMemo(
-    () => visibleEngines.filter((engine) => engine.installed).length,
-    [visibleEngines]
-  );
+  const counts = installationCounts(visibleEngines);
+  const [report, setReport] = useState<UpdateReport | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [checkFailed, setCheckFailed] = useState(false);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    setChecking(true);
+    checkEngineUpdates(privateMode, false)
+      .then(result => { if (active) setReport(result); })
+      .catch(() => { if (active) setCheckFailed(true); })
+      .finally(() => { if (active) setChecking(false); });
+    return () => { active = false; };
+  }, [privateMode]);
+
+  const updateReport = async (request: Promise<UpdateReport>) => {
+    setChecking(true);
+    try {
+      setReport(await request);
+      setCheckFailed(false);
+    } catch {
+      setCheckFailed(true);
+    } finally {
+      setChecking(false);
+    }
+  };
 
   const handleOpenInstallDialog = (engine: EngineCatalogItem) => {
-    setLicenseDialogEngine(engine);
-    setLicenseAccepted(false);
+    if (pathsLocked(engine.id)) return;
+    setLicenseDialogId(engine.id);
+    setAcceptedFor(null);
   };
 
   const handleConfirmInstall = async () => {
-    if (!licenseDialogEngine || !licenseAccepted) return;
+    if (!licenseDialogEngine || !licenseAccepted || savingInstallPaths || licenseDialogEngine.paths?.error) return;
     const target = licenseDialogEngine;
-    setLicenseDialogEngine(null);
+    setLicenseDialogId(null);
     setEngineBusy(target.id, true);
     try {
       await installEngine(target.id, true);
@@ -583,7 +700,10 @@ export default function EngineSettingsPage({
       <Divider />
       <VStack gap={2} style={sideNavHeading}>
         <Text type="supporting" color="secondary">
-          {t("installed")} · {installedCount} / {visibleEngines.length}
+          {t("installed")} · {counts.installed} / {counts.total}
+        </Text>
+        <Text type="supporting" color="secondary">
+          {t("optionalSdk")} · {counts.registered} / {counts.optional}
         </Text>
         <Button
           label={t("refreshStatus")}
@@ -912,12 +1032,27 @@ export default function EngineSettingsPage({
               {isEngineCategory && (
               <VStack gap={0}>
                 <Divider />
-                <Switch label={t("showPlanned")} value={showPlanned} onChange={setShowPlanned} />
+                <VStack gap={2} style={rowPadding}>
+                  <HStack gap={4} wrap="wrap" vAlign="center">
+                    <Button size="sm" variant="secondary" icon={<Icon icon={ArrowPathIcon} size="xsm" />}
+                      label={t("checkUpdates")} isLoading={checking} isDisabled={!isTauriRuntime() || checking}
+                      onClick={() => void updateReport(checkEngineUpdates(privateMode, true))} />
+                    <Switch label={t("autoCheckUpdates")} value={!privateMode && (report?.auto_check_updates ?? true)}
+                      isDisabled={privateMode || checking || !isTauriRuntime()}
+                      onChange={enabled => void updateReport(setAutoCheckUpdates(enabled))} />
+                    <Switch label={t("showPlanned")} value={showPlanned} onChange={setShowPlanned} />
+                  </HStack>
+                  {privateMode && <Text type="supporting">{t("privateUpdates")}</Text>}
+                  {checkFailed && <Text type="supporting">{t("updateUnavailable")}</Text>}
+                </VStack>
+                <Divider />
                 {filteredEngines.map((engine) => {
                   const isBusy = Boolean(busyEngineIds[engine.id]);
+                  const pathBusy = pathsLocked(engine.id);
                   const progress = installProgress[engine.id];
                   const isByobExpanded = expandedByobId === engine.id;
-                  const extraSetupKey = EXTRA_SETUP_ENGINES[engine.id];
+                  const experimental = engine.id === "watermark-diffueraser";
+                  const update = checkFailed ? undefined : report?.engines[engine.id];
                   return (
                     <VStack key={engine.id} gap={0}>
                       <VStack gap={2} style={rowPadding}>
@@ -929,15 +1064,22 @@ export default function EngineSettingsPage({
                                   {engine.id === "upscale-flashvsr-plus" ? "FlashVSR+" : engine.display_name}
                                 </Text>
                                 {!engine.entrypoint && !engine.byob && <Text>{t("planned")}</Text>}
-                                {engine.installable && !extraSetupKey && (
+                                {engine.installable && !experimental && (
                                   <Text type="label">{t("oneClickBadge")}</Text>
                                 )}
-                                {extraSetupKey && (
+                                {experimental && (
                                   <Text type="label">{t("extraSetupBadge")}</Text>
                                 )}
                                 {engine.non_commercial && <Badge label={t("noncommercial")} variant="warning" />}
-                                {engine.byob && <Text>BYOB <HelpHint topic="byobHint" /></Text>}
+                                {engine.byob && <Text type="label">{t("optionalAdvanced")}</Text>}
                               </HStack>
+                              {engine.byob ? (
+                                <>
+                                  <Text type="label">{t(engine.installed ? "installed" : "optionalUnset")}</Text>
+                                  <Text type="supporting">{t("byobHint")}</Text>
+                                </>
+                              ) : (
+                              <>
                               <Text type="body">
                                 {t("runtime")} · {t(engine.installed ? "installed" : "uninstalled")} · {formatBytes(engine.disk_bytes)}
                               </Text>
@@ -945,12 +1087,14 @@ export default function EngineSettingsPage({
                                 {t("weights")} · {t(engine.weights_ready ? "ready" : engine.weights_bytes > 0 ? "incomplete" : "missing")}
                                 {" · " + formatBytes(engine.weights_bytes)} <HelpHint topic="weightsHint" />
                               </Text>
-                              {extraSetupKey && (
+                              {experimental && (
                                 <Text type="supporting" color="secondary">
-                                  {t(extraSetupKey)}
+                                  {t("extraSetupDiffueraser")}
                                 </Text>
                               )}
                               {engine.weights_note && <Text type="supporting">{engine.weights_note}</Text>}
+                              </>
+                              )}
                               {engine.id === "watermark-propainterx" && <Banner status="warning" title={t("license")} />}
                               <Text type="supporting" color="secondary">
                                 {t(stageNames[engine.stage])} · {t("minVram")}{" "}
@@ -973,8 +1117,8 @@ export default function EngineSettingsPage({
                                 <Button
                                   label={
                                     engine.installed
-                                      ? "Change SDK"
-                                      : "Register SDK"
+                                      ? t("changeSdk")
+                                      : t("registerSdk")
                                   }
                                   size="sm"
                                   variant="secondary"
@@ -1013,6 +1157,7 @@ export default function EngineSettingsPage({
                                 size="sm"
                                 variant="primary"
                                 isLoading={isBusy}
+                                isDisabled={pathBusy}
                                 icon={
                                   <Icon icon={ArrowDownTrayIcon} size="xsm" />
                                 }
@@ -1030,6 +1175,36 @@ export default function EngineSettingsPage({
                           </HStack>
                         </HStack>
 
+                        {engine.paths && <EngineFolders engine={engine} busy={isBusy || pathBusy} changePaths={changePaths} />}
+                        {engine.installed && engine.paths?.source_missing && (
+                          <HStack>
+                            <Button label={t("addSource")} size="sm" variant="primary" isLoading={isBusy} isDisabled={pathBusy}
+                              onClick={() => handleOpenInstallDialog(engine)} />
+                          </HStack>
+                        )}
+                        {update?.status === "unavailable" && <Text type="supporting" color="secondary">{t("updateUnavailable")}</Text>}
+                        {report && !checkFailed && !update && !engine.byob && (
+                          <Text type="supporting" color="secondary">{t("notTracked")}</Text>
+                        )}
+                        {update?.status === "update_available_unverified" && (
+                          <Banner status="info" title={t("upstreamNew")}
+                            description={
+                              <VStack gap={2} style={{ overflowWrap: "anywhere" }}>
+                                <Text type="supporting">
+                                  {t("pinnedRevision")} {update.pinned_rev.slice(0, 10)} → {t("latestRevision")} {update.latest_label}
+                                </Text>
+                                <Text type="supporting">{update.summary}</Text>
+                                <HStack gap={2} wrap="wrap">
+                                  <Button size="sm" variant="secondary" label={t("viewChanges")}
+                                    onClick={() => void openEngineChanges(engine.id, update.latest_rev)
+                                      .catch(error => showToast({ body: String(error), uniqueID: "changes-error" }))} />
+                                  <Button size="sm" variant="ghost" label={t("keepPinned")} isDisabled={checking}
+                                    onClick={() => void updateReport(dismissEngineUpdate(engine.id, update.latest_rev))} />
+                                </HStack>
+                              </VStack>
+                            }
+                          />
+                        )}
                         {isBusy && progress && (
                           <VStack gap={1}>
                             <ProgressBar
@@ -1302,28 +1477,28 @@ export default function EngineSettingsPage({
 
       <Dialog
         isOpen={licenseDialogEngine !== null}
+        width="min(36rem, 100%)"
         onOpenChange={(open) => {
-          if (!open) setLicenseDialogEngine(null);
+          if (!open) setLicenseDialogId(null);
         }}
         purpose="form"
         padding={4}
       >
         {licenseDialogEngine && (
-          <VStack gap={4}>
+          <VStack gap={3} style={installForm}>
             <DialogHeader
               title={t("install") + " · " + licenseDialogEngine.display_name}
               subtitle={`Engine ID: ${licenseDialogEngine.id}`}
               onOpenChange={(open) => {
-                if (!open) setLicenseDialogEngine(null);
+                if (!open) setLicenseDialogId(null);
               }}
             />
-            <VStack gap={2}>
+            <VStack gap={2} style={installBody}>
               <Text type="body">
                 {t("engineLicense")} · {licenseDialogEngine.license}
               </Text>
               <Text type="supporting" color="secondary">
-                Minimum VRAM: {licenseDialogEngine.min_vram_mb} MB. Dependencies
-                will be provisioned into an isolated uv Python environment.
+                {t("minVram")} · {licenseDialogEngine.min_vram_mb} MB
               </Text>
               {licenseDialogEngine.id === "mosaic-kukkiri-kiyo-ltx-v12" && (
                 <Banner
@@ -1332,13 +1507,14 @@ export default function EngineSettingsPage({
                   description="Requires approximately 17 GB of model weights download, 32 GB system RAM recommended, and acceptance of the LTX-2.x Community License."
                 />
               )}
-              {(licenseDialogEngine.id === "upscale-seedvr2-3b" ||
-                licenseDialogEngine.id === "upscale-seedvr2-7b") && (
-                <Banner
-                  status="info"
-                  title="SeedVR2 runtime & weights required"
-                  description="Real inference requires the NumZ SeedVR2 runtime package and local model weights. On 16 GB VRAM, keep VAE decode tile size at 512 or lower."
-                />
+              {licenseDialogEngine.paths && (
+                <>
+                  <Divider />
+                  <Text type="supporting" color="secondary">{t("savedImmediately")}</Text>
+                  <EngineFolders engine={licenseDialogEngine} busy={savingInstallPaths}
+                    changePaths={changePaths} />
+                  <Divider />
+                </>
               )}
               {licenseDialogEngine.id === "watermark-propainterx" ? (
                 <Banner status="warning" title={t("license")} />
@@ -1349,25 +1525,29 @@ export default function EngineSettingsPage({
                   description="This Engine carries a non-commercial license restriction. Verify your usage complies before installing."
                 />
               )}
-              <CheckboxInput
-                label={licenseDialogEngine.id === "watermark-propainterx" ? t("accept") : `I accept the ${licenseDialogEngine.license} license terms`}
-                value={licenseAccepted}
-                onChange={setLicenseAccepted}
-              />
             </VStack>
-            <HStack hAlign="end" gap={2}>
-              <Button
-                label={t("cancel")}
-                variant="ghost"
-                onClick={() => setLicenseDialogEngine(null)}
+            <VStack gap={2} style={{ flexShrink: 0 }}>
+              <Divider />
+              <CheckboxInput
+                label={licenseDialogEngine.id === "watermark-propainterx" ? t("accept") : t("installConsent").replace("{license}", licenseDialogEngine.license)}
+                value={licenseAccepted}
+                isDisabled={savingInstallPaths}
+                onChange={accepted => setAcceptedFor(accepted ? selection : null)}
               />
-              <Button
-                label={t("install")}
-                variant="primary"
-                isDisabled={!licenseAccepted}
-                onClick={handleConfirmInstall}
-              />
-            </HStack>
+              <HStack hAlign="end" gap={2}>
+                <Button
+                  label={t("cancel")}
+                  variant="ghost"
+                  onClick={() => setLicenseDialogId(null)}
+                />
+                <Button
+                  label={t("install")}
+                  variant="primary"
+                  isDisabled={!licenseAccepted || savingInstallPaths || Boolean(licenseDialogEngine.paths?.error)}
+                  onClick={handleConfirmInstall}
+                />
+              </HStack>
+            </VStack>
           </VStack>
         )}
       </Dialog>

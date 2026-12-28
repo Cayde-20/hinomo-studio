@@ -90,6 +90,7 @@ pub struct FrameResponse {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EngineCatalogItem {
+    pub paths: Option<hinomo_runtime::installer::PathView>,
     pub weights_ready: bool,
     pub weights_bytes: u64,
     pub weights_path: Option<String>,
@@ -176,6 +177,8 @@ pub enum VideoStageInput {
     WatermarkRemoval {
         #[serde(default)]
         keep_zones: Vec<[f64; 4]>,
+        #[serde(default = "default_true")]
+        allow_download: bool,
         #[serde(default)]
         auto_detect: Option<serde_json::Value>,
         #[serde(default)]
@@ -1171,6 +1174,20 @@ impl AppRuntime {
         .map_err(|_| "frame extraction task failed".to_string())?
     }
 
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn save_engine_paths(
+        &self,
+        id: &str,
+        paths: hinomo_runtime::installer::EnginePaths,
+    ) -> Result<(), String> {
+        self.installer
+            .save_paths(id, paths)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn list_engines(&self) -> Result<Vec<EngineCatalogItem>, String> {
         let mut items = Vec::with_capacity(self.catalog.entries().len());
         for entry in self.catalog.entries() {
@@ -1190,6 +1207,10 @@ impl AppRuntime {
                 &entry.id,
             );
             items.push(EngineCatalogItem {
+                paths: self
+                    .installer
+                    .path_view(&entry.id)
+                    .map_err(|e| e.to_string())?,
                 weights_ready: weights.weights_ready,
                 weights_bytes: weights.weights_bytes,
                 weights_path: weights
@@ -1672,6 +1693,7 @@ impl AppRuntime {
     ) -> Result<(StageOrder, Vec<VideoStageSpec>), String> {
         let stage_inputs = if input.stages.is_empty() {
             vec![VideoStageInput::WatermarkRemoval {
+                allow_download: true,
                 keep_zones: Default::default(),
                 auto_detect: Default::default(),
                 neighbor_length: Default::default(),
@@ -1706,6 +1728,7 @@ impl AppRuntime {
             match stage_input {
                 VideoStageInput::WatermarkRemoval {
                     keep_zones,
+                    allow_download,
                     auto_detect,
                     neighbor_length,
                     ref_stride,
@@ -1722,6 +1745,18 @@ impl AppRuntime {
                     model_path,
                     dry_run_inpaint,
                 } => {
+                    let model_path = match engine_id.as_str() {
+                        WATERMARK_DIFFUERASER_ENGINE_ID | WATERMARK_PROPAINTERX_ENGINE_ID
+                            if model_path
+                                .as_ref()
+                                .is_none_or(|p| p.to_string_lossy().trim().is_empty()) =>
+                        {
+                            self.installer
+                                .saved_model(&engine_id)
+                                .map_err(|e| e.to_string())?
+                        }
+                        _ => model_path,
+                    };
                     if !keep_zones.is_empty() {
                         validate_mask_regions(&keep_zones).map_err(|e| e.to_string())?;
                     }
@@ -1793,6 +1828,7 @@ impl AppRuntime {
                             let command = self.resolve_engine_command(&engine_id)?;
                             let mut params = mask_params;
                             let options = serde_json::json!({
+                                "allow_download":allow_download,
                                 "neighbor_length": neighbor_length,
                                 "ref_stride": ref_stride,
                                 "subvideo_length": subvideo_length,
@@ -2145,6 +2181,13 @@ impl AppRuntime {
                     }
                     UPSCALE_SEEDVR2_3B_ENGINE_ID | UPSCALE_SEEDVR2_7B_ENGINE_ID => {
                         let command = self.resolve_engine_command(&engine_id)?;
+                        let model_path = match model_path {
+                            Some(p) if !p.as_os_str().is_empty() => Some(p),
+                            _ => self
+                                .installer
+                                .saved_model(&engine_id)
+                                .map_err(|e| e.to_string())?,
+                        };
                         let is_7b = engine_id == UPSCALE_SEEDVR2_7B_ENGINE_ID;
                         let defaults = hardware_tier
                             .map(|tier| recommended_params(&engine_id, tier))
@@ -4695,6 +4738,58 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
     }
 
     #[test]
+    fn saved_models_apply_to_preview_and_job_without_changing_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = test_runtime(dir.path());
+        let saved = dir.path().join("weights");
+        fs::create_dir(&saved).unwrap();
+        for id in [
+            WATERMARK_DIFFUERASER_ENGINE_ID,
+            WATERMARK_PROPAINTERX_ENGINE_ID,
+        ] {
+            runtime.engine_command_overrides.insert(
+                id.into(),
+                EngineCommand {
+                    env: Default::default(),
+                    program: "python".into(),
+                    args: vec![],
+                },
+            );
+            runtime
+                .save_engine_paths(
+                    id,
+                    hinomo_runtime::installer::EnginePaths {
+                        custom_model_dir: Some(saved.clone()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            for explicit in [None, Some(""), Some("stage-model")] {
+                let input: SubmitJobInput = serde_json::from_value(serde_json::json!({
+                    "source_path":"input.mp4","output_directory":"out","stages":[{
+                    "stage":"watermark_removal","engine_id":id,"model_path":explicit,
+                    "allow_download":false,"mask_regions":[[0.1,0.1,0.2,0.2]]
+                    }]
+                }))
+                .unwrap();
+                let (_, preview) = runtime.video_specs(input.stages.clone(), None).unwrap();
+                let (_, job) = runtime.build_stage_specs(&input).unwrap();
+                assert_eq!(preview[0].params, job[0].params);
+                assert_eq!(
+                    job[0].params["model_path"],
+                    explicit
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or(saved.to_str().unwrap())
+                );
+                assert_eq!(job[0].engine_command.program, PathBuf::from("python"));
+                if id == WATERMARK_PROPAINTERX_ENGINE_ID {
+                    assert_eq!(job[0].params["allow_download"], false);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn new_stage_params_and_checkpoint_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let mut runtime = test_runtime(dir.path());
@@ -4941,6 +5036,7 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
                     }),
                     stages: vec![
                         VideoStageInput::WatermarkRemoval {
+                            allow_download: true,
                             keep_zones: Default::default(),
                             auto_detect: Default::default(),
                             neighbor_length: Default::default(),
@@ -5224,6 +5320,7 @@ runpy.run_path({target:?}, run_name="__main__")
                     }),
                     stages: vec![
                         VideoStageInput::WatermarkRemoval {
+                            allow_download: true,
                             keep_zones: Default::default(),
                             auto_detect: Default::default(),
                             neighbor_length: Default::default(),
@@ -5464,6 +5561,7 @@ runpy.run_path({target:?}, run_name="__main__")
                     clip_range: None,
                     stages: vec![
                         VideoStageInput::WatermarkRemoval {
+                            allow_download: true,
                             keep_zones: Default::default(),
                             auto_detect: Default::default(),
                             neighbor_length: Default::default(),
@@ -5787,6 +5885,7 @@ runpy.run_path({target:?}, run_name="__main__")
                         clip_range: None,
                         stages: vec![
                             VideoStageInput::WatermarkRemoval {
+                                allow_download: true,
                                 keep_zones: Default::default(),
                                 auto_detect: Default::default(),
                                 neighbor_length: Default::default(),
@@ -6352,6 +6451,7 @@ runpy.run_path({target:?}, run_name="__main__")
                         end_ms: 5200,
                     }),
                     stages: vec![VideoStageInput::WatermarkRemoval {
+                        allow_download: true,
                         keep_zones: Default::default(),
                         auto_detect: Default::default(),
                         neighbor_length: Default::default(),
@@ -6839,6 +6939,7 @@ runpy.run_path({target:?}, run_name="__main__")
                     }),
                     stages: vec![
                         VideoStageInput::WatermarkRemoval {
+                            allow_download: true,
                             keep_zones: Default::default(),
                             auto_detect: Default::default(),
                             neighbor_length: Default::default(),
@@ -7029,6 +7130,7 @@ runpy.run_path({target:?}, run_name="__main__")
         let (_, specs_3b) = runtime
             .build_stage_specs(&base_input(vec![
                 VideoStageInput::WatermarkRemoval {
+                    allow_download: true,
                     keep_zones: Default::default(),
                     auto_detect: Default::default(),
                     neighbor_length: Default::default(),
@@ -7219,6 +7321,7 @@ runpy.run_path({target:?}, run_name="__main__")
                     }),
                     stages: vec![
                         VideoStageInput::WatermarkRemoval {
+                            allow_download: true,
                             keep_zones: Default::default(),
                             auto_detect: Default::default(),
                             neighbor_length: Default::default(),

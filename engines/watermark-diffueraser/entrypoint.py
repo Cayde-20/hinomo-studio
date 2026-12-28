@@ -206,6 +206,19 @@ def build_dry_run_chunk_inpainter(cv2, numpy, max_img_size, num_steps):
     return inpaint_chunk
 
 
+def validate_model_folder(model_dir):
+    def reject_link(path):
+        if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+            raise EngineFailure("MODEL_MISSING", "linked model paths are unsupported")
+
+    for path in (model_dir, *model_dir.parents):
+        reject_link(path)
+    for path in model_dir.rglob("*"):
+        reject_link(path)
+        if path.suffix.lower() in {".py", ".pyc", ".pyd", ".so", ".dll"}:
+            raise EngineFailure("MODEL_MISSING", "expected a weights-only model directory")
+
+
 def build_diffueraser_chunk_inpainter(request, cv2, numpy):
     try:
         import torch
@@ -236,9 +249,13 @@ def build_diffueraser_chunk_inpainter(request, cv2, numpy):
 
     dtype = torch.float16 if device == "cuda" else torch.float32
     try:
-        pipe = DiffusionPipeline.from_pretrained(str(model_dir), torch_dtype=dtype)
+        validate_model_folder(model_dir)
+        pipe = DiffusionPipeline.from_pretrained(
+            str(model_dir), torch_dtype=dtype, local_files_only=True, trust_remote_code=False,
+            use_safetensors=True,
+        )
         pipe = pipe.to(device)
-    except (MemoryError, torch.cuda.OutOfMemoryError):
+    except (EngineFailure, MemoryError, torch.cuda.OutOfMemoryError):
         raise
     except Exception as error:
         raise EngineFailure(

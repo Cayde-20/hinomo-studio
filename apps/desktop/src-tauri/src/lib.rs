@@ -11,7 +11,11 @@ use crate::runtime::{
     SaveTranslationProfileInput, SchedulePowerActionInput, SubmitJobInput, SystemResourcesResponse,
     TermDictionaryView, TranslationProfileView,
 };
-use hinomo_runtime::{ffmpeg::FfmpegStatus, installer::EngineInstallStatus};
+use hinomo_runtime::{
+    ffmpeg::FfmpegStatus,
+    installer::{EngineInstallStatus, EnginePaths},
+    updates,
+};
 use std::{path::PathBuf, sync::Arc};
 use tauri::{AppHandle, Emitter, State};
 
@@ -80,6 +84,73 @@ async fn list_engines(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<EngineCat
     tokio::task::spawn_blocking(move || runtime.list_engines())
         .await
         .map_err(|_| "engine catalog task failed".to_string())?
+}
+
+#[tauri::command]
+async fn save_engine_paths(
+    state: State<'_, Arc<AppRuntime>>,
+    engine_id: String,
+    paths: EnginePaths,
+) -> Result<(), String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.save_engine_paths(&engine_id, paths))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn set_private_mode(privacy: State<'_, updates::UpdatePrivacy>, private_mode: bool) {
+    privacy.set_private(private_mode);
+}
+
+#[tauri::command]
+async fn check_engine_updates(
+    privacy: State<'_, updates::UpdatePrivacy>,
+    state: State<'_, Arc<AppRuntime>>,
+    private_mode: bool,
+    force_manual: bool,
+) -> Result<updates::Report, String> {
+    updates::check(state.data_dir(), &privacy, private_mode, force_manual)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_auto_check_updates(
+    state: State<'_, Arc<AppRuntime>>,
+    enabled: bool,
+) -> Result<updates::Report, String> {
+    updates::set_auto(state.data_dir(), enabled)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn dismiss_engine_update(
+    state: State<'_, Arc<AppRuntime>>,
+    engine_id: String,
+    latest_rev: String,
+) -> Result<updates::Report, String> {
+    updates::dismiss(state.data_dir(), &engine_id, &latest_rev)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_engine_changes(engine_id: String, latest_rev: String) -> Result<(), String> {
+    let url = updates::change_url(&engine_id, &latest_rev).ok_or("invalid revision")?;
+    let opener = if cfg!(windows) {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    hinomo_core::background_command(opener)
+        .arg(url)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -301,12 +372,19 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(app_runtime)
+        .manage(updates::UpdatePrivacy::default())
         .invoke_handler(tauri::generate_handler![
             get_ffmpeg_status,
             install_ffmpeg,
             probe_media,
             extract_preview_frame,
             list_engines,
+            save_engine_paths,
+            set_private_mode,
+            check_engine_updates,
+            set_auto_check_updates,
+            dismiss_engine_update,
+            open_engine_changes,
             install_engine,
             uninstall_engine,
             register_byob_engine,

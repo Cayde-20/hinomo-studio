@@ -11,6 +11,8 @@ import type {
   PowerActionStatusResponse,
   SchedulePowerActionInput,
   EngineCatalogItem,
+  EnginePaths,
+  UpdateReport,
   EngineInstallProgressEvent,
   EngineInstallStatus,
   FrameRate,
@@ -318,6 +320,24 @@ export async function listEngines(): Promise<EngineCatalogItem[]> {
   }
   return invoke<EngineCatalogItem[]>("list_engines");
 }
+
+export const saveEnginePaths = (engineId: string, paths: EnginePaths) =>
+  invoke<void>("save_engine_paths", { engineId, paths });
+
+export const syncPrivateMode = (privateMode: boolean) =>
+  isTauriRuntime() ? invoke<void>("set_private_mode", { privateMode }) : Promise.resolve();
+
+export const checkEngineUpdates = (privateMode: boolean, forceManual: boolean) =>
+  invoke<UpdateReport>("check_engine_updates", { privateMode, forceManual });
+
+export const setAutoCheckUpdates = (enabled: boolean) =>
+  invoke<UpdateReport>("set_auto_check_updates", { enabled });
+
+export const dismissEngineUpdate = (engineId: string, latestRev: string) =>
+  invoke<UpdateReport>("dismiss_engine_update", { engineId, latestRev });
+
+export const openEngineChanges = (engineId: string, latestRev: string) =>
+  invoke<void>("open_engine_changes", { engineId, latestRev });
 
 export async function installEngine(
   engineId: string,

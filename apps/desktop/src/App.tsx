@@ -7,6 +7,7 @@ import { VStack } from "@astryxdesign/core/Layout";
 import { formatFfmpegProgress, translate, type MessageKey } from "./lib/i18n";
 import { LanguageContext } from "./lib/language";
 import { readPreferences, updatePreferences } from "./lib/preferences";
+import { createEngineCatalog } from "./lib/engineSettings";
 import { createPowerCountdown } from "./lib/powerCountdown";
 import { cancelPowerAction, onPowerCountdown, schedulePowerAction } from "./lib/tauriBridge";
 import type { PowerCountdownEvent } from "./lib/types";
@@ -25,12 +26,14 @@ import {
   installFfmpeg,
   isTauriRuntime,
   listEngines,
+  saveEnginePaths,
   listJobs,
   listTermDictionaries,
   listTranslationProfiles,
   subscribeFfmpegInstallProgress,
   subscribeInstallProgress,
   subscribeJobProgress,
+  syncPrivateMode,
 } from "./lib/tauriBridge";
 import type {
   EngineCatalogItem,
@@ -113,11 +116,18 @@ export default function App() {
     setActivityLog((prev) => [`[${timestamp}] ${message}`, ...prev].slice(0, 60));
   }, []);
 
-  const refreshEngines = useCallback(async () => {
-    const items = await listEngines();
-    setEngines(items);
-    setEnginesLoaded(true);
-  }, []);
+  const changePrivateMode = useCallback((enabled: boolean) => {
+    void syncPrivateMode(enabled).catch(error => appendActivity(String(error)));
+    setPrivateMode(enabled);
+  }, [appendActivity]);
+
+  const [pathLocks, setPathLocks] = useState<ReadonlySet<string>>(new Set());
+  const [{ refresh: refreshEngines, changePaths }] = useState(() =>
+    createEngineCatalog(listEngines, saveEnginePaths, items => {
+      setEngines(items);
+      setEnginesLoaded(true);
+    }, setPathLocks)
+  );
 
   const refreshFfmpeg = useCallback(async () => {
     try {
@@ -385,7 +395,7 @@ export default function App() {
               powerEventsReady={powerEventsReady}
               onSchedulePower={power.schedule}
               activityLog={activityLog}
-              onPrivateModeChange={setPrivateMode}
+              onPrivateModeChange={changePrivateMode}
               onJobSubmitted={handleJobSubmitted}
               onJobResumed={handleJobResumed}
               onRefreshJobs={refreshJobs}
@@ -396,6 +406,7 @@ export default function App() {
           {route === "help" && <HelpPage />}
           {route === "engines" && (
             <EngineSettingsPage
+              privateMode={privateMode}
               engines={engines}
               ffmpegStatus={ffmpegStatus}
               ffmpegProgress={ffmpegProgress}
@@ -407,6 +418,8 @@ export default function App() {
               termDictionaries={termDictionaries}
               installProgress={installProgress}
               onRefreshEngines={refreshEngines}
+              pathLocks={pathLocks}
+              onChangePaths={changePaths}
               onRefreshProfiles={refreshProfiles}
               onRefreshDictionaries={refreshDictionaries}
               onAppendActivity={appendActivity}

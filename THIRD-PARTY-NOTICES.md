@@ -8,12 +8,12 @@ The audit covered the Windows x64 build of `hinomo-desktop` with the `custom-pro
 
 | Scope | Count | Audit findings |
 |---|---:|---|
-| Rust runtime | 196 external crates | Counts distinct package versions, excluding the 4 workspace crates, build-only and development-only dependencies, and procedural macros. |
+| Rust runtime | 204 external crates | Counts distinct package versions, excluding the 4 workspace crates, build-only and development-only dependencies, and procedural macros. |
 | Frontend | 14 independent Vite modules plus `styleq 0.2.1` bundled with `@stylexjs/stylex` and `tslib` bundled with `@tauri-apps/api` | Of the independent modules, 10 use MIT, 2 offer a choice of MIT or Apache-2.0, 1 uses BSD-3-Clause, and 1 uses ISC. `styleq` uses MIT. |
 | Fonts | 8 Figtree WOFF2 files | SIL Open Font License 1.1 |
 | Native Windows components | WebView2 static loader | Covered by a separate notice for the Microsoft SDK component. |
 
-The Rust and npm package declarations list 0 GPL, 0 AGPL, and 0 proprietary licenses. One Rust runtime crate, `option-ext 0.2.0`, uses MPL-2.0, which applies copyleft at the file level. The other 195 Rust crates, the 14 independent npm modules, and `styleq` each offer at least one permissive license. `OR` indicates a choice of licenses. `AND` means all listed terms apply together. These counts reflect package dependencies. The number of symbols retained by the linker is a separate measure.
+The Rust and npm package declarations list 0 GPL, 0 AGPL, and 0 proprietary licenses. One Rust runtime crate, `option-ext 0.2.0`, uses MPL-2.0, which applies copyleft at the file level. The other 203 Rust crates, the 14 independent npm modules, and `styleq` each offer at least one permissive license. `OR` indicates a choice of licenses. `AND` means all listed terms apply together. These counts reflect package dependencies. The number of symbols retained by the linker is a separate measure.
 
 ### Rust
 
@@ -59,7 +59,7 @@ Hinomo Studio provides its own execution adapters for 11 of the 13 catalog entri
 | Engine | Upstream projects and terms of use |
 |---|---|
 | LaMa | [LaMa](https://github.com/advimman/lama) and `simple-lama-inpainting` 0.1.0. The catalog lists Apache-2.0. |
-| ProPainterX | External checkout of [Zarxrax/ProPainterX](https://github.com/Zarxrax/ProPainterX). S-Lab License 1.0. Use requires explicit agreement to the non-commercial use restriction. |
+| ProPainterX | Pinned source or local checkout of [Zarxrax/ProPainterX](https://github.com/Zarxrax/ProPainterX). S-Lab License 1.0. Use requires explicit agreement to the non-commercial use restriction. |
 | DiffuEraser | Apache-2.0. The adapter uses `diffusers` 0.29.2 to load the model from the directory specified by the user. |
 | kukkiri kiyo-v4 | [treehog2/kukkiri](https://github.com/treehog2/kukkiri). GPL-3.0-only AND Apache-2.0. |
 | kukkiri kiyo-ltx-v1.2 | kukkiri and [LTX-2](https://github.com/Lightricks/LTX-2). GPL-3.0-only AND Apache-2.0. The LTX-2.x Community License applies to the weights. |
@@ -79,8 +79,8 @@ The Rust inventory uses consistent ordering and separators for equivalent licens
 
 | License | Count | Crates |
 |---|---:|---|
-| MIT OR Apache-2.0 | 124 | [ahash 0.8.17](https://crates.io/crates/ahash/0.8.17), [anyhow 1.0.105](https://crates.io/crates/anyhow/1.0.105), [atomic-waker 1.1.2](https://crates.io/crates/atomic-waker/1.1.2), [base64 0.22.1](https://crates.io/crates/base64/0.22.1), [base64 0.23.1](https://crates.io/crates/base64/0.23.1), [bitflags 2.13.2](https://crates.io/crates/bitflags/2.13.2), [cfg-if 1.0.5](https://crates.io/crates/cfg-if/1.0.5), [cookie 0.18.4](https://crates.io/crates/cookie/0.18.4), [crossbeam-channel 0.5.17](https://crates.io/crates/crossbeam-channel/0.5.17), [crossbeam-utils 0.8.23](https://crates.io/crates/crossbeam-utils/0.8.23), [ctor 1.0.15](https://crates.io/crates/ctor/1.0.15), [deranged 0.5.9](https://crates.io/crates/deranged/0.5.9), [dirs 7.0.0](https://crates.io/crates/dirs/7.0.0), [dirs-sys 0.5.0](https://crates.io/crates/dirs-sys/0.5.0), [equivalent 1.0.3](https://crates.io/crates/equivalent/1.0.3), [erased-serde 0.4.12](https://crates.io/crates/erased-serde/0.4.12), [fallible-iterator 0.3.0](https://crates.io/crates/fallible-iterator/0.3.0), [fallible-streaming-iterator 0.1.9](https://crates.io/crates/fallible-streaming-iterator/0.1.9), [fnv 1.0.7](https://crates.io/crates/fnv/1.0.7), [form_urlencoded 1.2.3](https://crates.io/crates/form_urlencoded/1.2.3), [fs2 0.4.3](https://crates.io/crates/fs2/0.4.3), [futures-channel 0.3.34](https://crates.io/crates/futures-channel/0.3.34), [futures-core 0.3.34](https://crates.io/crates/futures-core/0.3.34), [futures-sink 0.3.34](https://crates.io/crates/futures-sink/0.3.34), [futures-task 0.3.34](https://crates.io/crates/futures-task/0.3.34), [futures-util 0.3.34](https://crates.io/crates/futures-util/0.3.34), [getrandom 0.2.17](https://crates.io/crates/getrandom/0.2.17), [getrandom 0.3.4](https://crates.io/crates/getrandom/0.3.4), [getrandom 0.4.4](https://crates.io/crates/getrandom/0.4.4), [glob 0.3.4](https://crates.io/crates/glob/0.3.4), [hashbrown 0.14.5](https://crates.io/crates/hashbrown/0.14.5), [hashbrown 0.17.2](https://crates.io/crates/hashbrown/0.17.2), [hashlink 0.9.1](https://crates.io/crates/hashlink/0.9.1), [http 1.6.0](https://crates.io/crates/http/1.6.0), [httparse 1.10.1](https://crates.io/crates/httparse/1.10.1), [idna 1.1.0](https://crates.io/crates/idna/1.1.0), [idna_adapter 1.2.2](https://crates.io/crates/idna_adapter/1.2.2), [indexmap 2.15.0](https://crates.io/crates/indexmap/2.15.0), [ipnet 2.12.3](https://crates.io/crates/ipnet/2.12.3), [itoa 1.0.19](https://crates.io/crates/itoa/1.0.19), [json-patch 5.0.0](https://crates.io/crates/json-patch/5.0.0), [jsonptr 0.8.2](https://crates.io/crates/jsonptr/0.8.2), [keyboard-types 0.8.3](https://crates.io/crates/keyboard-types/0.8.3), [keyring 3.6.3](https://crates.io/crates/keyring/3.6.3), [libc 0.2.192](https://crates.io/crates/libc/0.2.192), [lock_api 0.4.14](https://crates.io/crates/lock_api/0.4.14), [log 0.4.35](https://crates.io/crates/log/0.4.35), [mime 0.3.18](https://crates.io/crates/mime/0.3.18), [muda 0.22.3](https://crates.io/crates/muda/0.22.3), [num-conv 0.2.2](https://crates.io/crates/num-conv/0.2.2), [once_cell 1.21.4](https://crates.io/crates/once_cell/1.21.4), [parking_lot 0.12.5](https://crates.io/crates/parking_lot/0.12.5), [parking_lot_core 0.9.12](https://crates.io/crates/parking_lot_core/0.9.12), [percent-encoding 2.3.2](https://crates.io/crates/percent-encoding/2.3.2), [pin-project-lite 0.2.19](https://crates.io/crates/pin-project-lite/0.2.19), [powerfmt 0.2.1](https://crates.io/crates/powerfmt/0.2.1), [regex 1.13.2](https://crates.io/crates/regex/1.13.2), [regex-automata 0.4.19](https://crates.io/crates/regex-automata/0.4.19), [regex-syntax 0.8.12](https://crates.io/crates/regex-syntax/0.8.12), [reqwest 0.12.28](https://crates.io/crates/reqwest/0.12.28), [rustls-pki-types 1.16.0](https://crates.io/crates/rustls-pki-types/1.16.0), [scopeguard 1.2.0](https://crates.io/crates/scopeguard/1.2.0), [semver 1.0.28](https://crates.io/crates/semver/1.0.28), [serde 1.0.230](https://crates.io/crates/serde/1.0.230), [serde-untagged 0.1.9](https://crates.io/crates/serde-untagged/0.1.9), [serde_core 1.0.230](https://crates.io/crates/serde_core/1.0.230), [serde_json 1.0.157](https://crates.io/crates/serde_json/1.0.157), [serde_spanned 0.6.9](https://crates.io/crates/serde_spanned/0.6.9), [serde_spanned 1.1.3](https://crates.io/crates/serde_spanned/1.1.3), [serde_urlencoded 0.7.1](https://crates.io/crates/serde_urlencoded/0.7.1), [serde_with 3.25.0](https://crates.io/crates/serde_with/3.25.0), [serialize-to-javascript 0.1.2](https://crates.io/crates/serialize-to-javascript/0.1.2), [siphasher 1.0.6](https://crates.io/crates/siphasher/1.0.6), [smallvec 1.16.7](https://crates.io/crates/smallvec/1.16.7), [socket2 0.6.7](https://crates.io/crates/socket2/0.6.7), [stable_deref_trait 1.2.1](https://crates.io/crates/stable_deref_trait/1.2.1), [tauri 2.13.1](https://crates.io/crates/tauri/2.13.1), [tauri-plugin-dialog 2.9.0](https://crates.io/crates/tauri-plugin-dialog/2.9.0), [tauri-plugin-fs 2.8.0](https://crates.io/crates/tauri-plugin-fs/2.8.0), [tauri-runtime 2.13.1](https://crates.io/crates/tauri-runtime/2.13.1), [tauri-runtime-wry 2.14.0](https://crates.io/crates/tauri-runtime-wry/2.14.0), [tauri-utils 2.11.1](https://crates.io/crates/tauri-utils/2.11.1), [thiserror 2.0.21](https://crates.io/crates/thiserror/2.0.21), [time 0.3.55](https://crates.io/crates/time/0.3.55), [time-core 0.1.9](https://crates.io/crates/time-core/0.1.9), [tokio-rustls 0.26.6](https://crates.io/crates/tokio-rustls/0.26.6), [toml 0.8.23](https://crates.io/crates/toml/0.8.23), [toml 1.2.3+spec-1.1.0](https://crates.io/crates/toml/1.2.3+spec-1.1.0), [toml_datetime 0.6.11](https://crates.io/crates/toml_datetime/0.6.11), [toml_datetime 1.1.3+spec-1.1.0](https://crates.io/crates/toml_datetime/1.1.3+spec-1.1.0), [toml_edit 0.22.27](https://crates.io/crates/toml_edit/0.22.27), [toml_parser 1.1.7+spec-1.1.0](https://crates.io/crates/toml_parser/1.1.7+spec-1.1.0), [toml_write 0.1.2](https://crates.io/crates/toml_write/0.1.2), [toml_writer 1.2.0+spec-1.1.0](https://crates.io/crates/toml_writer/1.2.0+spec-1.1.0), [typeid 1.0.3](https://crates.io/crates/typeid/1.0.3), [unicode-segmentation 1.14.0](https://crates.io/crates/unicode-segmentation/1.14.0), [url 2.5.9](https://crates.io/crates/url/2.5.9), [utf8_iter 1.1.0](https://crates.io/crates/utf8_iter/1.1.0), [utf_types 1.0.0](https://crates.io/crates/utf_types/1.0.0), [uuid 1.30.0](https://crates.io/crates/uuid/1.30.0), [web-time 1.1.0](https://crates.io/crates/web-time/1.1.0), [winapi 0.3.9](https://crates.io/crates/winapi/0.3.9), [window-vibrancy 0.8.1](https://crates.io/crates/window-vibrancy/0.8.1), [windows 0.62.2](https://crates.io/crates/windows/0.62.2), [windows-collections 0.3.2](https://crates.io/crates/windows-collections/0.3.2), [windows-core 0.62.2](https://crates.io/crates/windows-core/0.62.2), [windows-future 0.3.2](https://crates.io/crates/windows-future/0.3.2), [windows-link 0.2.1](https://crates.io/crates/windows-link/0.2.1), [windows-link 0.101.0](https://crates.io/crates/windows-link/0.101.0), [windows-numerics 0.3.1](https://crates.io/crates/windows-numerics/0.3.1), [windows-result 0.4.1](https://crates.io/crates/windows-result/0.4.1), [windows-strings 0.5.1](https://crates.io/crates/windows-strings/0.5.1), [windows-sys 0.59.0](https://crates.io/crates/windows-sys/0.59.0), [windows-sys 0.60.2](https://crates.io/crates/windows-sys/0.60.2), [windows-sys 0.61.2](https://crates.io/crates/windows-sys/0.61.2), [windows-sys 0.101.0](https://crates.io/crates/windows-sys/0.101.0), [windows-targets 0.52.6](https://crates.io/crates/windows-targets/0.52.6), [windows-targets 0.53.5](https://crates.io/crates/windows-targets/0.53.5), [windows-threading 0.2.1](https://crates.io/crates/windows-threading/0.2.1), [windows-version 0.1.7](https://crates.io/crates/windows-version/0.1.7), [windows_x86_64_msvc 0.52.6](https://crates.io/crates/windows_x86_64_msvc/0.52.6), [windows_x86_64_msvc 0.53.1](https://crates.io/crates/windows_x86_64_msvc/0.53.1), [wry 0.58.2](https://crates.io/crates/wry/0.58.2), [zeroize 1.9.2](https://crates.io/crates/zeroize/1.9.2) |
-| MIT | 32 | [bytes 1.12.2](https://crates.io/crates/bytes/1.12.2), [cfb 0.14.0](https://crates.io/crates/cfb/0.14.0), [http-body 1.1.0](https://crates.io/crates/http-body/1.1.0), [http-body-util 0.1.5](https://crates.io/crates/http-body-util/0.1.5), [hyper 1.13.1](https://crates.io/crates/hyper/1.13.1), [hyper-util 0.1.22](https://crates.io/crates/hyper-util/0.1.22), [infer 0.22.0](https://crates.io/crates/infer/0.22.0), [libsqlite3-sys 0.30.1](https://crates.io/crates/libsqlite3-sys/0.30.1), [mio 1.2.6](https://crates.io/crates/mio/1.2.6), [phf 0.14.0](https://crates.io/crates/phf/0.14.0), [phf_shared 0.14.0](https://crates.io/crates/phf_shared/0.14.0), [plist 1.11.0](https://crates.io/crates/plist/1.11.0), [quick-xml 0.42.0](https://crates.io/crates/quick-xml/0.42.0), [rfd 0.18.0](https://crates.io/crates/rfd/0.18.0), [rusqlite 0.32.1](https://crates.io/crates/rusqlite/0.32.1), [slab 0.4.12](https://crates.io/crates/slab/0.4.12), [tokio 1.55.0](https://crates.io/crates/tokio/1.55.0), [tokio-util 0.7.20](https://crates.io/crates/tokio-util/0.7.20), [tower 0.5.3](https://crates.io/crates/tower/0.5.3), [tower-http 0.6.11](https://crates.io/crates/tower-http/0.6.11), [tower-layer 0.3.3](https://crates.io/crates/tower-layer/0.3.3), [tower-service 0.3.3](https://crates.io/crates/tower-service/0.3.3), [tracing 0.1.45](https://crates.io/crates/tracing/0.1.45), [tracing-core 0.1.37](https://crates.io/crates/tracing-core/0.1.37), [try-lock 0.2.5](https://crates.io/crates/try-lock/0.2.5), [urlpattern 0.6.0](https://crates.io/crates/urlpattern/0.6.0), [want 0.3.2](https://crates.io/crates/want/0.3.2), [webview2-com 0.39.1](https://crates.io/crates/webview2-com/0.39.1), [webview2-com-sys 0.39.1](https://crates.io/crates/webview2-com-sys/0.39.1), [winnow 0.7.15](https://crates.io/crates/winnow/0.7.15), [winnow 1.0.5](https://crates.io/crates/winnow/1.0.5), [zmij 1.0.23](https://crates.io/crates/zmij/1.0.23) |
+| MIT OR Apache-2.0 | 129 | [ahash 0.8.17](https://crates.io/crates/ahash/0.8.17), [anyhow 1.0.105](https://crates.io/crates/anyhow/1.0.105), [atomic-waker 1.1.2](https://crates.io/crates/atomic-waker/1.1.2), [base64 0.22.1](https://crates.io/crates/base64/0.22.1), [base64 0.23.1](https://crates.io/crates/base64/0.23.1), [bitflags 2.13.2](https://crates.io/crates/bitflags/2.13.2), [cfg-if 1.0.5](https://crates.io/crates/cfg-if/1.0.5), [cookie 0.18.4](https://crates.io/crates/cookie/0.18.4), [crc32fast 1.5.6](https://crates.io/crates/crc32fast/1.5.6), [crossbeam-channel 0.5.17](https://crates.io/crates/crossbeam-channel/0.5.17), [crossbeam-utils 0.8.23](https://crates.io/crates/crossbeam-utils/0.8.23), [ctor 1.0.15](https://crates.io/crates/ctor/1.0.15), [deranged 0.5.9](https://crates.io/crates/deranged/0.5.9), [dirs 7.0.0](https://crates.io/crates/dirs/7.0.0), [dirs-sys 0.5.0](https://crates.io/crates/dirs-sys/0.5.0), [equivalent 1.0.3](https://crates.io/crates/equivalent/1.0.3), [erased-serde 0.4.12](https://crates.io/crates/erased-serde/0.4.12), [fallible-iterator 0.3.0](https://crates.io/crates/fallible-iterator/0.3.0), [fallible-streaming-iterator 0.1.9](https://crates.io/crates/fallible-streaming-iterator/0.1.9), [fastrand 2.5.0](https://crates.io/crates/fastrand/2.5.0), [flate2 1.1.11](https://crates.io/crates/flate2/1.1.11), [fnv 1.0.7](https://crates.io/crates/fnv/1.0.7), [form_urlencoded 1.2.3](https://crates.io/crates/form_urlencoded/1.2.3), [fs2 0.4.3](https://crates.io/crates/fs2/0.4.3), [futures-channel 0.3.34](https://crates.io/crates/futures-channel/0.3.34), [futures-core 0.3.34](https://crates.io/crates/futures-core/0.3.34), [futures-sink 0.3.34](https://crates.io/crates/futures-sink/0.3.34), [futures-task 0.3.34](https://crates.io/crates/futures-task/0.3.34), [futures-util 0.3.34](https://crates.io/crates/futures-util/0.3.34), [getrandom 0.2.17](https://crates.io/crates/getrandom/0.2.17), [getrandom 0.3.4](https://crates.io/crates/getrandom/0.3.4), [getrandom 0.4.4](https://crates.io/crates/getrandom/0.4.4), [glob 0.3.4](https://crates.io/crates/glob/0.3.4), [hashbrown 0.14.5](https://crates.io/crates/hashbrown/0.14.5), [hashbrown 0.17.2](https://crates.io/crates/hashbrown/0.17.2), [hashlink 0.9.1](https://crates.io/crates/hashlink/0.9.1), [http 1.6.0](https://crates.io/crates/http/1.6.0), [httparse 1.10.1](https://crates.io/crates/httparse/1.10.1), [idna 1.1.0](https://crates.io/crates/idna/1.1.0), [idna_adapter 1.2.2](https://crates.io/crates/idna_adapter/1.2.2), [indexmap 2.15.0](https://crates.io/crates/indexmap/2.15.0), [ipnet 2.12.3](https://crates.io/crates/ipnet/2.12.3), [itoa 1.0.19](https://crates.io/crates/itoa/1.0.19), [json-patch 5.0.0](https://crates.io/crates/json-patch/5.0.0), [jsonptr 0.8.2](https://crates.io/crates/jsonptr/0.8.2), [keyboard-types 0.8.3](https://crates.io/crates/keyboard-types/0.8.3), [keyring 3.6.3](https://crates.io/crates/keyring/3.6.3), [libc 0.2.192](https://crates.io/crates/libc/0.2.192), [lock_api 0.4.14](https://crates.io/crates/lock_api/0.4.14), [log 0.4.35](https://crates.io/crates/log/0.4.35), [mime 0.3.18](https://crates.io/crates/mime/0.3.18), [muda 0.22.3](https://crates.io/crates/muda/0.22.3), [num-conv 0.2.2](https://crates.io/crates/num-conv/0.2.2), [once_cell 1.21.4](https://crates.io/crates/once_cell/1.21.4), [parking_lot 0.12.5](https://crates.io/crates/parking_lot/0.12.5), [parking_lot_core 0.9.12](https://crates.io/crates/parking_lot_core/0.9.12), [percent-encoding 2.3.2](https://crates.io/crates/percent-encoding/2.3.2), [pin-project-lite 0.2.19](https://crates.io/crates/pin-project-lite/0.2.19), [powerfmt 0.2.1](https://crates.io/crates/powerfmt/0.2.1), [regex 1.13.2](https://crates.io/crates/regex/1.13.2), [regex-automata 0.4.19](https://crates.io/crates/regex-automata/0.4.19), [regex-syntax 0.8.12](https://crates.io/crates/regex-syntax/0.8.12), [reqwest 0.12.28](https://crates.io/crates/reqwest/0.12.28), [rustls-pki-types 1.16.0](https://crates.io/crates/rustls-pki-types/1.16.0), [scopeguard 1.2.0](https://crates.io/crates/scopeguard/1.2.0), [semver 1.0.28](https://crates.io/crates/semver/1.0.28), [serde 1.0.230](https://crates.io/crates/serde/1.0.230), [serde-untagged 0.1.9](https://crates.io/crates/serde-untagged/0.1.9), [serde_core 1.0.230](https://crates.io/crates/serde_core/1.0.230), [serde_json 1.0.157](https://crates.io/crates/serde_json/1.0.157), [serde_spanned 0.6.9](https://crates.io/crates/serde_spanned/0.6.9), [serde_spanned 1.1.3](https://crates.io/crates/serde_spanned/1.1.3), [serde_urlencoded 0.7.1](https://crates.io/crates/serde_urlencoded/0.7.1), [serde_with 3.25.0](https://crates.io/crates/serde_with/3.25.0), [serialize-to-javascript 0.1.2](https://crates.io/crates/serialize-to-javascript/0.1.2), [siphasher 1.0.6](https://crates.io/crates/siphasher/1.0.6), [smallvec 1.16.7](https://crates.io/crates/smallvec/1.16.7), [socket2 0.6.7](https://crates.io/crates/socket2/0.6.7), [stable_deref_trait 1.2.1](https://crates.io/crates/stable_deref_trait/1.2.1), [tauri 2.13.1](https://crates.io/crates/tauri/2.13.1), [tauri-plugin-dialog 2.9.0](https://crates.io/crates/tauri-plugin-dialog/2.9.0), [tauri-plugin-fs 2.8.0](https://crates.io/crates/tauri-plugin-fs/2.8.0), [tauri-runtime 2.13.1](https://crates.io/crates/tauri-runtime/2.13.1), [tauri-runtime-wry 2.14.0](https://crates.io/crates/tauri-runtime-wry/2.14.0), [tauri-utils 2.11.1](https://crates.io/crates/tauri-utils/2.11.1), [tempfile 3.27.0](https://crates.io/crates/tempfile/3.27.0), [thiserror 2.0.21](https://crates.io/crates/thiserror/2.0.21), [time 0.3.55](https://crates.io/crates/time/0.3.55), [time-core 0.1.9](https://crates.io/crates/time-core/0.1.9), [tokio-rustls 0.26.6](https://crates.io/crates/tokio-rustls/0.26.6), [toml 0.8.23](https://crates.io/crates/toml/0.8.23), [toml 1.2.3+spec-1.1.0](https://crates.io/crates/toml/1.2.3+spec-1.1.0), [toml_datetime 0.6.11](https://crates.io/crates/toml_datetime/0.6.11), [toml_datetime 1.1.3+spec-1.1.0](https://crates.io/crates/toml_datetime/1.1.3+spec-1.1.0), [toml_edit 0.22.27](https://crates.io/crates/toml_edit/0.22.27), [toml_parser 1.1.7+spec-1.1.0](https://crates.io/crates/toml_parser/1.1.7+spec-1.1.0), [toml_write 0.1.2](https://crates.io/crates/toml_write/0.1.2), [toml_writer 1.2.0+spec-1.1.0](https://crates.io/crates/toml_writer/1.2.0+spec-1.1.0), [typed-path 0.13.0](https://crates.io/crates/typed-path/0.13.0), [typeid 1.0.3](https://crates.io/crates/typeid/1.0.3), [unicode-segmentation 1.14.0](https://crates.io/crates/unicode-segmentation/1.14.0), [url 2.5.9](https://crates.io/crates/url/2.5.9), [utf8_iter 1.1.0](https://crates.io/crates/utf8_iter/1.1.0), [utf_types 1.0.0](https://crates.io/crates/utf_types/1.0.0), [uuid 1.30.0](https://crates.io/crates/uuid/1.30.0), [web-time 1.1.0](https://crates.io/crates/web-time/1.1.0), [winapi 0.3.9](https://crates.io/crates/winapi/0.3.9), [window-vibrancy 0.8.1](https://crates.io/crates/window-vibrancy/0.8.1), [windows 0.62.2](https://crates.io/crates/windows/0.62.2), [windows-collections 0.3.2](https://crates.io/crates/windows-collections/0.3.2), [windows-core 0.62.2](https://crates.io/crates/windows-core/0.62.2), [windows-future 0.3.2](https://crates.io/crates/windows-future/0.3.2), [windows-link 0.2.1](https://crates.io/crates/windows-link/0.2.1), [windows-link 0.101.0](https://crates.io/crates/windows-link/0.101.0), [windows-numerics 0.3.1](https://crates.io/crates/windows-numerics/0.3.1), [windows-result 0.4.1](https://crates.io/crates/windows-result/0.4.1), [windows-strings 0.5.1](https://crates.io/crates/windows-strings/0.5.1), [windows-sys 0.59.0](https://crates.io/crates/windows-sys/0.59.0), [windows-sys 0.60.2](https://crates.io/crates/windows-sys/0.60.2), [windows-sys 0.61.2](https://crates.io/crates/windows-sys/0.61.2), [windows-sys 0.101.0](https://crates.io/crates/windows-sys/0.101.0), [windows-targets 0.52.6](https://crates.io/crates/windows-targets/0.52.6), [windows-targets 0.53.5](https://crates.io/crates/windows-targets/0.53.5), [windows-threading 0.2.1](https://crates.io/crates/windows-threading/0.2.1), [windows-version 0.1.7](https://crates.io/crates/windows-version/0.1.7), [windows_x86_64_msvc 0.52.6](https://crates.io/crates/windows_x86_64_msvc/0.52.6), [windows_x86_64_msvc 0.53.1](https://crates.io/crates/windows_x86_64_msvc/0.53.1), [wry 0.58.2](https://crates.io/crates/wry/0.58.2), [zeroize 1.9.2](https://crates.io/crates/zeroize/1.9.2) |
+| MIT | 33 | [bytes 1.12.2](https://crates.io/crates/bytes/1.12.2), [cfb 0.14.0](https://crates.io/crates/cfb/0.14.0), [http-body 1.1.0](https://crates.io/crates/http-body/1.1.0), [http-body-util 0.1.5](https://crates.io/crates/http-body-util/0.1.5), [hyper 1.13.1](https://crates.io/crates/hyper/1.13.1), [hyper-util 0.1.22](https://crates.io/crates/hyper-util/0.1.22), [infer 0.22.0](https://crates.io/crates/infer/0.22.0), [libsqlite3-sys 0.30.1](https://crates.io/crates/libsqlite3-sys/0.30.1), [mio 1.2.6](https://crates.io/crates/mio/1.2.6), [phf 0.14.0](https://crates.io/crates/phf/0.14.0), [phf_shared 0.14.0](https://crates.io/crates/phf_shared/0.14.0), [plist 1.11.0](https://crates.io/crates/plist/1.11.0), [quick-xml 0.42.0](https://crates.io/crates/quick-xml/0.42.0), [rfd 0.18.0](https://crates.io/crates/rfd/0.18.0), [rusqlite 0.32.1](https://crates.io/crates/rusqlite/0.32.1), [slab 0.4.12](https://crates.io/crates/slab/0.4.12), [tokio 1.55.0](https://crates.io/crates/tokio/1.55.0), [tokio-util 0.7.20](https://crates.io/crates/tokio-util/0.7.20), [tower 0.5.3](https://crates.io/crates/tower/0.5.3), [tower-http 0.6.11](https://crates.io/crates/tower-http/0.6.11), [tower-layer 0.3.3](https://crates.io/crates/tower-layer/0.3.3), [tower-service 0.3.3](https://crates.io/crates/tower-service/0.3.3), [tracing 0.1.45](https://crates.io/crates/tracing/0.1.45), [tracing-core 0.1.37](https://crates.io/crates/tracing-core/0.1.37), [try-lock 0.2.5](https://crates.io/crates/try-lock/0.2.5), [urlpattern 0.6.0](https://crates.io/crates/urlpattern/0.6.0), [want 0.3.2](https://crates.io/crates/want/0.3.2), [webview2-com 0.39.1](https://crates.io/crates/webview2-com/0.39.1), [webview2-com-sys 0.39.1](https://crates.io/crates/webview2-com-sys/0.39.1), [winnow 0.7.15](https://crates.io/crates/winnow/0.7.15), [winnow 1.0.5](https://crates.io/crates/winnow/1.0.5), [zip 9.10.0](https://crates.io/crates/zip/9.10.0), [zmij 1.0.23](https://crates.io/crates/zmij/1.0.23) |
 | Unicode-3.0 | 15 | [icu_collections 2.4.0](https://crates.io/crates/icu_collections/2.4.0), [icu_locale_core 2.4.0](https://crates.io/crates/icu_locale_core/2.4.0), [icu_normalizer 2.4.0](https://crates.io/crates/icu_normalizer/2.4.0), [icu_normalizer_data 2.4.0](https://crates.io/crates/icu_normalizer_data/2.4.0), [icu_properties 2.4.0](https://crates.io/crates/icu_properties/2.4.0), [icu_properties_data 2.4.0](https://crates.io/crates/icu_properties_data/2.4.0), [icu_provider 2.4.0](https://crates.io/crates/icu_provider/2.4.0), [litemap 0.8.3](https://crates.io/crates/litemap/0.8.3), [potential_utf 0.1.6](https://crates.io/crates/potential_utf/0.1.6), [tinystr 0.8.5](https://crates.io/crates/tinystr/0.8.5), [writeable 0.6.4](https://crates.io/crates/writeable/0.6.4), [yoke 0.8.4](https://crates.io/crates/yoke/0.8.4), [zerofrom 0.1.8](https://crates.io/crates/zerofrom/0.1.8), [zerotrie 0.2.5](https://crates.io/crates/zerotrie/0.2.5), [zerovec 0.11.9](https://crates.io/crates/zerovec/0.11.9) |
 | Unlicense OR MIT | 6 | [aho-corasick 1.1.5](https://crates.io/crates/aho-corasick/1.1.5), [byteorder 1.5.1](https://crates.io/crates/byteorder/1.5.1), [memchr 2.8.4](https://crates.io/crates/memchr/2.8.4), [same-file 1.0.6](https://crates.io/crates/same-file/1.0.6), [walkdir 2.5.1](https://crates.io/crates/walkdir/2.5.1), [winapi-util 0.1.11](https://crates.io/crates/winapi-util/0.1.11) |
 | BSD-3-Clause | 3 | [alloc-no-stdlib 3.0.0](https://crates.io/crates/alloc-no-stdlib/3.0.0), [alloc-stdlib 0.3.0](https://crates.io/crates/alloc-stdlib/0.3.0), [subtle 2.6.1](https://crates.io/crates/subtle/2.6.1) |
@@ -93,10 +93,13 @@ The Rust inventory uses consistent ordering and separators for equivalent licens
 | BSD-2-Clause OR MIT OR Apache-2.0 | 1 | [zerocopy 0.8.66](https://crates.io/crates/zerocopy/0.8.66) |
 | BSD-3-Clause AND MIT | 1 | [brotli 9.1.6](https://crates.io/crates/brotli/9.1.6) |
 | BSD-3-Clause/MIT | 1 | [brotli-decompressor 6.4.2](https://crates.io/crates/brotli-decompressor/6.4.2) |
-| CC0-1.0 OR MIT-0 OR Apache-2.0 | 1 | [dunce 1.0.5](https://crates.io/crates/dunce/1.0.5) |
+| CC0-1.0 OR MIT-0 OR Apache-2.0 | 2 | [constant_time_eq 0.6.2](https://crates.io/crates/constant_time_eq/0.6.2), [dunce 1.0.5](https://crates.io/crates/dunce/1.0.5) |
 | CDLA-Permissive-2.0 | 1 | [webpki-roots 1.0.12](https://crates.io/crates/webpki-roots/1.0.12) |
 | MIT OR Apache-2.0 OR Zlib | 1 | [raw-window-handle 0.6.2](https://crates.io/crates/raw-window-handle/0.6.2) |
 | MPL-2.0 | 1 | [option-ext 0.2.0](https://crates.io/crates/option-ext/0.2.0) |
+| Zlib | 1 | [zlib-rs 0.6.10](https://crates.io/crates/zlib-rs/0.6.10) |
+
+For archive handling and temporary files, Hinomo Studio uses MIT for zip, crc32fast, flate2 and tempfile, Apache-2.0 for fastrand and typed-path, CC0-1.0 for constant_time_eq, and Zlib for zlib-rs.
 
 ## License texts and attributions
 
@@ -147,6 +150,157 @@ PERFORMANCE OF THIS SOFTWARE.
 Apache-2.0: [LICENSE](LICENSE). Identical license texts are listed once. The following notices are reproduced from the installed dependency distributions.
 
 Additional upstream license references: [alloc-stdlib](https://crates.io/crates/alloc-stdlib/0.3.0), [webview2-rs](https://github.com/wravery/webview2-rs), [StyleX](https://github.com/meta/stylex/blob/main/LICENSE), [Tauri](https://github.com/tauri-apps/tauri).
+
+<details>
+<summary>crc32fast 1.5.6</summary>
+
+~~~~text
+MIT License
+
+Copyright (c) 2018 Sam Rijs, Alex Crichton and contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+~~~~
+
+</details>
+
+<details>
+<summary>flate2 1.1.11</summary>
+
+~~~~text
+Copyright (c) 2014-2026 Alex Crichton
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+~~~~
+
+</details>
+
+<details>
+<summary>tempfile 3.27.0</summary>
+
+~~~~text
+Copyright (c) 2015 Steven Allen
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+~~~~
+
+</details>
+
+<details>
+<summary>zip 9.10.0</summary>
+
+~~~~text
+The MIT License (MIT)
+
+Copyright (c) 2014 Mathijs van de Nes
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+~~~~
+
+</details>
+
+<details>
+<summary>zlib-rs 0.6.10</summary>
+
+~~~~text
+(C) 2024 Trifecta Tech Foundation
+
+This software is provided 'as-is', without any express or implied
+warranty. In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+
+3. This notice may not be removed or altered from any source distribution.
+~~~~
+
+</details>
 
 <details>
 <summary>@formatjs/fast-memoize, @formatjs/icu-messageformat-parser, @formatjs/icu-skeleton-parser</summary>
@@ -1410,7 +1564,7 @@ have been licensed under extremely permissive terms.
 </details>
 
 <details>
-<summary>dunce</summary>
+<summary>constant_time_eq, dunce</summary>
 
 ~~~~text
 Creative Commons Legal Code

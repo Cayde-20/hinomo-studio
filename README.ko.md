@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a></p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/Version-v1.1.0-2563eb">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v1.2.0-2563eb">
   <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-16804b">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078d4">
   <img alt="GPU" src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-76b900">
@@ -43,6 +43,7 @@
 | 업스케일링 | 엔진을 선택한 뒤 타일 크기나 배치 설정을 조절해 주세요. |
 | 자막 생성·번역 | 음성을 자막으로 변환하고 자막 트랙을 번역할 수 있습니다. 용어 사전도 적용할 수 있으며, 원격 번역에 실패한 구간은 설정해 둔 로컬 프로필로 다시 시도할 수 있습니다. |
 | 영상 처리 | 처리 단계의 순서와 구간을 정하고 1–5초 샘플을 비교해 보세요. 무손실 FFV1 체크포인트에서 작업을 재개할 수 있습니다. 영상은 NVENC로 인코딩하고 원본 오디오는 그대로 복사합니다. |
+| 엔진 설정 | 원클릭 설치 시 기본 경로를 추천합니다. 설치 위치를 바꾸거나 기존 폴더를 연결하고 업스트림 업데이트 알림을 확인할 수 있습니다. |
 | 프라이빗 모드 | 작업 이력에 원본 경로를 저장하지 않으며, 원격 번역은 작업마다 승인을 받습니다. 비정상 종료 후에도 유효한 세션을 익명으로 복구할 수 있습니다. |
 | 완료 후 전원 제어 | 대기열의 모든 작업이 끝나면 절전 모드로 전환하거나 시스템을 종료하도록 예약할 수 있습니다. 카운트다운은 기본 60초이며 그동안 예약을 취소할 수 있습니다. |
 | UI와 프리셋 | 영어·한국어·중국어로 화면 언어를 바꿀 수 있습니다. 도움말과 툴팁을 참고하고 VRAM과 시스템 RAM에 맞는 프리셋을 선택해 주세요. |
@@ -54,7 +55,7 @@ Windows 11 x64, NVIDIA CUDA GPU와 드라이버, Microsoft Edge WebView2 Runtime
 1. ZIP과 `.sha256` 파일을 같은 폴더에 내려받아 주세요. 해당 폴더에서 다음 명령을 실행하고 결과가 `True`인지 확인해 주세요.
 
 ```powershell
-$zip = 'HinomoStudio-v1.1.0-windows-x64-portable.zip'
+$zip = 'HinomoStudio-v1.2.0-windows-x64-portable.zip'
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 (Get-Content -LiteralPath "$zip.sha256" -Raw).TrimEnd() -ceq "$hash  $zip"
 ```
@@ -147,7 +148,7 @@ Hinomo Studio/
 |       |-- Cargo.toml
 |       |-- src/                 (catalog, installer, keyring, persistence,
 |       |                         pipeline, power, privacy, scheduler,
-|       |                         supervisor, translate)
+|       |                         supervisor, translate, updates)
 |       `-- tests/
 |-- docs/
 |   |-- adr/
@@ -158,7 +159,8 @@ Hinomo Studio/
 |   |-- M0-RISK-MATRIX.md
 |   |-- M6-RELEASE-CHECKLIST.md
 |   |-- RELEASE-NOTES-v1.0.0.md
-|   `-- RELEASE-NOTES-v1.1.0.md
+|   |-- RELEASE-NOTES-v1.1.0.md
+|   `-- RELEASE-NOTES-v1.2.0.md
 |-- engines/
 |   |-- mosaic-kukkiri-kiyo-ltx-v12/
 |   |-- mosaic-kukkiri-kiyo-v4/
@@ -178,6 +180,7 @@ Hinomo Studio/
 |   |-- watermark-lama/
 |   `-- watermark-propainterx/
 |-- scripts/
+|   |-- check-runtime-notices.py
 |   `-- package-portable-zip.ps1
 |-- tests/
 |   `-- fixtures/
@@ -232,9 +235,12 @@ Hinomo Studio/
 
 ### 엔진별 추가 준비
 
-- **ProPainterX** — `inference_propainter.py`가 있는 외부 ProPainterX 체크아웃 경로를 `HINOMO_PROPAINTERX_DIR`에 지정해 주세요.
-- **SeedVR2 3B·7B** — Python에서 NumZ의 `inference_cli`를 불러올 수 있도록 `HINOMO_SEEDVR2_DIR`에 NumZ 체크아웃 경로를 지정해 주세요.
-- **DiffuEraser** — 단계 설정에서 모델 가중치 디렉터리를 지정하거나 `<data_dir>/models/watermark-diffueraser/`에 가중치를 넣어 주세요. 해당 디렉터리에는 Diffusers 모델 파일과 `model_index.json`이 필요합니다.
+- **SeedVR2 3B·7B** — 원클릭 설치 시 고정 커밋의 소스(Apache-2.0)를 `<data_dir>/sources/seedvr2/<commit>/`에 설치하고 SHA-256을 검증한 가중치를 `<data_dir>/models/upscale-seedvr2-3b/` 또는 `<data_dir>/models/upscale-seedvr2-7b/`에 저장합니다.
+- **ProPainterX** — 비상업용 조건(S-Lab License 1.0)에 동의하면 고정 커밋의 소스를 `<data_dir>/sources/propainterx/<commit>/`에 설치하고 가중치 3종의 SHA-256을 검증해 `<data_dir>/models/watermark-propainterx/`에 저장합니다.
+- **설치 위치** — 두 엔진 모두 설치 창이나 엔진 설정에서 기본 추천 경로를 변경하거나 기존 폴더를 연결할 수 있습니다. 소스 경로는 각각 `HINOMO_SEEDVR2_DIR`과 `HINOMO_PROPAINTERX_DIR` 환경변수가 UI에 저장한 경로보다 우선합니다.
+- **DiffuEraser (실험적)** — 호환 Diffusers 모델을 직접 준비해 주세요. `model_index.json`과 safetensors 가중치를 포함한 폴더를 `<data_dir>/models/watermark-diffueraser/`에 두거나 GUI에서 모델 폴더를 선택합니다.
+- **NVIDIA RTX Video SDK (BYOB, 고급 옵션)** — MPC-BE 등에서 실시간 업스케일링으로 재생할 때는 필요 없습니다. 파일을 재인코딩할 때만 선택적으로 등록해 주세요.
+- **업스트림 업데이트 알림** — 엔진 설정에서 kukkiri, SeedVR2, ProPainterX, FlashVSR+의 새 커밋을 확인하고 변경 내역 링크를 열거나 현재 검증 버전을 유지할 수 있습니다. 프라이빗 모드에서는 자동 조회를 차단하고 수동 조회만 허용합니다.
 
 ### 하드웨어 등급과 추천 설정
 
@@ -268,6 +274,7 @@ npx.cmd astryx doctor --built dist
 Pop-Location
 $env:HINOMO_PYTHON = (Get-Command python).Source
 python -m unittest discover -s engines/sdk -p "test_watermark_detect.py" -v
+python scripts/check-runtime-notices.py
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
@@ -288,7 +295,7 @@ Windows 11과 NVIDIA RTX 5070 Ti(16 GB) 환경에서 콘솔 창 없이 앱을 �
 
 실행 중 GUI에서 작업 취소, 프라이빗 모드의 전체 흐름, 전원 제어 카운트다운과 취소는 자동화 검사만 진행했습니다. 검사에서 제외한 `m2_e2e_real_lama`와 Linux CUDA 실행은 실제 환경에서 아직 확인하지 못했습니다. Linux와의 구조적 호환성은 유지하고 있습니다.
 
-[릴리스 노트](docs/RELEASE-NOTES-v1.1.0.md) · [검증 체크리스트](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA 가이드](docs/LINUX-CUDA-COMPAT.md)
+[릴리스 노트](docs/RELEASE-NOTES-v1.2.0.md) · [검증 체크리스트](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA 가이드](docs/LINUX-CUDA-COMPAT.md)
 
 ## 라이선스 및 제3자 고지
 

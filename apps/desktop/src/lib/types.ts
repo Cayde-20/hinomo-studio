@@ -81,6 +81,7 @@ export type VideoStageInput =
       max_img_size?: number;
       num_inference_steps?: number;
       model_path?: string | null;
+      allow_download?: boolean;
       dry_run_inpaint: boolean;
     }
   | {
@@ -148,7 +149,40 @@ export interface FrameResponse {
   data_url: string;
 }
 
+export interface EnginePaths {
+  custom_root: string | null;
+  external_source_dir: string | null;
+  custom_model_dir: string | null;
+}
+
+export interface EnginePathView {
+  settings: EnginePaths;
+  source_dir: string | null;
+  default_source_dir: string | null;
+  model_dir: string;
+  default_model_dir: string;
+  source_origin: "managed" | "custom_root" | "external" | "env";
+  env_override: string | null;
+  source_missing: boolean;
+  error: string | null;
+}
+
+export interface EngineUpdate {
+  status: "unavailable" | "up_to_date" | "dismissed" | "update_available_unverified";
+  pinned_rev: string;
+  latest_rev: string;
+  latest_label: string;
+  summary: string;
+  release_url: string;
+}
+
+export interface UpdateReport {
+  auto_check_updates: boolean;
+  engines: Record<string, EngineUpdate>;
+}
+
 export interface EngineCatalogItem {
+  paths?: EnginePathView | null;
   id: string;
   stage: Stage;
   display_name: string;

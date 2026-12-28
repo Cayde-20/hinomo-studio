@@ -190,7 +190,18 @@ def build_dry_run_batch_upscaler(request, cv2, numpy):
 WEIGHT_SETS = json.loads(Path(__file__).with_name("upscale_weights.json").read_text(encoding="utf8"))
 
 
+def check_download_root(root):
+    model = checked_path(root).resolve()
+    for key in ("HINOMO_SEEDVR2_DIR", "HINOMO_MANAGED_SEEDVR2_DIR",
+                "HINOMO_PROPAINTERX_DIR", "HINOMO_MANAGED_PROPAINTERX_DIR"):
+        if key in os.environ:
+            source = checked_path(Path(os.environ[key])).resolve()
+            if model.is_relative_to(source) or source.is_relative_to(model):
+                raise EngineFailure("INVALID_INPUT", f"model folder overlaps {key}: {model}")
+
+
 def download_weight(target, url, expected, session):
+    check_download_root(target.parent)
     target.parent.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
     temporary = None
@@ -205,6 +216,8 @@ def download_weight(target, url, expected, session):
                     out.write(chunk)
         if digest.hexdigest() != expected:
             raise EngineFailure("MODEL_MISSING", f"SHA-256 mismatch for {target.name}")
+        check_download_root(target.parent)
+        checked_path(target)
         temporary.replace(target)
     finally:
         if temporary is not None:
@@ -221,13 +234,14 @@ def prepare_weights(session, engine_id, request, weights):
     )
     try:
         for name, (url, expected) in weights.items():
-            target = root / name
+            target = checked_path(root / name) if request["model_path"] is None else root / name
             if target.is_file():
                 with target.open("rb") as local:
                     if hashlib.file_digest(local, "sha256").hexdigest() == expected:
                         continue
             if not can_download:
                 raise EngineFailure("MODEL_MISSING", f"missing or invalid model weight: {name}")
+            check_download_root(root)
             session.progress(0, 1, f"downloading {name}")
             download_weight(target, url, expected, session)
             if session.cancelled.is_set():
@@ -237,7 +251,41 @@ def prepare_weights(session, engine_id, request, weights):
     return root.resolve()
 
 
+def checked_path(path):
+    if not path.is_absolute() or ".." in path.parts or any(
+        part.is_symlink() or getattr(part, "is_junction", lambda: False)()
+        for part in (path, *path.parents)
+    ):
+        raise EngineFailure("INVALID_INPUT", "unsafe or linked engine path")
+    return path
+
+
+def source_script(name, revision, entry, legacy=None):
+    default = resolve_default_model_dir(name).parents[1] / "sources" / name / revision
+    for key in (f"HINOMO_{name.upper()}_DIR", f"HINOMO_MANAGED_{name.upper()}_DIR"):
+        if key in os.environ:
+            root = Path(os.environ[key])
+            break
+    else:
+        key = name
+        root = legacy if legacy and not default.exists() else default
+    try:
+        script = checked_path(root / entry)
+        if script.is_file() and script.resolve().parent == root.resolve():
+            return script.resolve()
+    except (OSError, EngineFailure):
+        pass
+    raise EngineFailure("UNSUPPORTED", f"invalid {key}: expected {entry} in {root}")
+
+
+def seed_script():
+    return source_script("seedvr2", "f7362118d67db1045f4374428a0f5c814c7d0b7a", "inference_cli.py")
+
+
 def prepare_seedvr2(session, variant, request):
+    if ("HINOMO_SEEDVR2_DIR" in os.environ or "HINOMO_MANAGED_SEEDVR2_DIR" in os.environ
+            or (request["allow_download"] and not request["private_mode"] and os.getenv("HINOMO_OFFLINE") != "1")):
+        seed_script()
     precision = "fp8" if request["precision"] == "fp8" else "fp16"
     required = WEIGHT_SETS[f"seed-{variant}-{precision}"]
     dit = next(name for name in required if name.startswith("seedvr2_"))
@@ -252,12 +300,13 @@ def prepare_seedvr2(session, variant, request):
 def build_seedvr2_batch_upscaler(request, modules, model):
     _, cv2, numpy = modules
     model_dir, dit = model
-    checkout = os.environ.get("HINOMO_SEEDVR2_DIR")
-    if checkout:
-        sys.path.insert(0, str(Path(checkout).resolve()))
+    script = seed_script()
+    sys.path.insert(0, str(script.parent))
     try:
         import torch
         import inference_cli
+        if Path(inference_cli.__file__).resolve() != script:
+            raise EngineFailure("UNSUPPORTED", "unexpected SeedVR2 module")
     except ImportError as error:
         raise EngineFailure("UNSUPPORTED", f"missing NumZ runtime dependency: {error.name}") from error
 

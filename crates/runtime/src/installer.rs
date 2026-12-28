@@ -1,3 +1,4 @@
+pub(crate) mod sources;
 use crate::{
     catalog::{CatalogEntry, EngineCatalog},
     supervisor::{is_link, EngineCommand},
@@ -5,6 +6,7 @@ use crate::{
 use async_trait::async_trait;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
+pub use sources::{EnginePaths, PathView};
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
@@ -48,13 +50,19 @@ pub enum InstallerError {
     Busy,
     #[error("path is not an installer-owned directory")]
     PathEscape,
+    #[error("Source and model folders overlap: {0} and {1}")]
+    PathOverlap(PathBuf, PathBuf),
     #[error("Engine source is unusable: {0}")]
     EngineSourceMissing(&'static str),
     #[error("Engine has no entrypoint")]
     EntrypointMissing,
     #[error("no uv release is published for this platform")]
     UnsupportedPlatform,
-    #[error("uv download failed: {0}")]
+    #[error("Invalid {0} source folder: {1}")]
+    InvalidOverride(&'static str, PathBuf),
+    #[error("Pinned source is not installed")]
+    SourceMissing,
+    #[error("download failed: {0}")]
     Download(String),
     #[error("uv {step} failed (exit {code:?}): {stderr_tail}")]
     UvFailed {
@@ -99,14 +107,64 @@ pub struct InstallProgress {
     pub message: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct InstallMarker {
+    #[serde(default = "schema_version")]
+    schema_version: u32,
+    #[serde(default)]
+    pinned_rev: Option<String>,
+    #[serde(default)]
+    active_source_rev: Option<String>,
+    #[serde(default)]
+    previous_source_rev: Option<String>,
+    #[serde(default = "managed_origin")]
+    source_origin: String,
+    #[serde(default = "unknown")]
+    verification_status: String,
+    #[serde(default)]
+    environment_fingerprint: Option<String>,
     engine_id: String,
     version: String,
     installed_at_unix_secs: u64,
     python_relative: String,
     python_absolute: PathBuf,
     accepted_license: bool,
+}
+
+fn schema_version() -> u32 {
+    2
+}
+fn managed_origin() -> String {
+    "managed".into()
+}
+fn unknown() -> String {
+    "unknown".into()
+}
+
+impl InstallMarker {
+    fn set_source(&mut self, view: Option<&PathView>) {
+        self.schema_version = schema_version();
+        self.pinned_rev = crate::updates::pinned(&self.engine_id).map(str::to_owned);
+        self.source_origin = view.map_or("managed", |v| v.source_origin).into();
+        let verified = view.is_some_and(PathView::managed);
+        let active = if verified || view.is_none() {
+            self.pinned_rev.clone()
+        } else {
+            None
+        };
+        if self.active_source_rev != active && self.active_source_rev.is_some() {
+            self.previous_source_rev = self.active_source_rev.take();
+        }
+        self.active_source_rev = active;
+        self.verification_status = if verified {
+            "verified"
+        } else if view.is_some() {
+            "unverified"
+        } else {
+            "unknown"
+        }
+        .into();
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -414,13 +472,25 @@ fn project_version(pyproject: &Path) -> Result<String, InstallerError> {
         ))
 }
 
-fn write_json_atomically<T: Serialize>(path: &Path, value: &T) -> Result<(), InstallerError> {
-    let staging = path.with_extension("json.tmp");
-    fs::write(&staging, serde_json::to_vec_pretty(value)?)?;
-    fs::rename(&staging, path).inspect_err(|_| {
-        let _ = fs::remove_file(&staging);
-    })?;
+pub(crate) fn write_json_atomically<T: Serialize>(
+    path: &Path,
+    value: &T,
+) -> Result<(), InstallerError> {
+    stage_json(path, value)?
+        .persist(path)
+        .map_err(|e| e.error)?;
     Ok(())
+}
+
+pub(crate) fn stage_json<T: Serialize>(
+    path: &Path,
+    value: &T,
+) -> Result<tempfile::NamedTempFile, InstallerError> {
+    let mut staging =
+        tempfile::NamedTempFile::new_in(path.parent().ok_or(InstallerError::PathEscape)?)?;
+    serde_json::to_writer_pretty(&mut staging, value)?;
+    staging.as_file().sync_all()?;
+    Ok(staging)
 }
 
 fn read_regular_file(path: &Path) -> Option<Vec<u8>> {
@@ -687,12 +757,61 @@ fn upscale_status(root: &Path, variants: &[&str], manifest: &serde_json::Value) 
     best
 }
 
+fn diffueraser_weights(root: &Path) -> Option<u64> {
+    sources::no_links(root).ok()?;
+    if !root.join("model_index.json").is_file() {
+        return None;
+    }
+    let mut pending = vec![root.to_owned()];
+    let mut bytes = 0u64;
+    while let Some(dir) = pending.pop() {
+        for item in fs::read_dir(dir).ok()? {
+            let path = item.ok()?.path();
+            let metadata = fs::symlink_metadata(&path).ok()?;
+            if is_link(&metadata) {
+                return None;
+            }
+            let extension = path
+                .extension()
+                .and_then(OsStr::to_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if matches!(extension.as_str(), "py" | "pyc" | "pyd" | "so" | "dll") {
+                return None;
+            }
+            if metadata.is_dir() {
+                pending.push(path);
+            } else if metadata.is_file() && extension == "safetensors" {
+                bytes = bytes.saturating_add(metadata.len());
+            }
+        }
+    }
+    (bytes >= 1024).then_some(bytes)
+}
+
 pub fn local_weights_status(data_dir: &Path, engine_id: &str) -> WeightsStatus {
     engine_weights_status(data_dir, Path::new("engines"), engine_id)
 }
 
 pub fn engine_weights_status(data_dir: &Path, engines: &Path, engine_id: &str) -> WeightsStatus {
-    let root = data_dir.join("models").join(engine_id);
+    let view = if matches!(
+        engine_id,
+        "watermark-propainterx"
+            | "watermark-diffueraser"
+            | "upscale-seedvr2-3b"
+            | "upscale-seedvr2-7b"
+    ) {
+        match sources::paths(data_dir, engines, engine_id) {
+            Ok(view) => Some(view),
+            Err(_) => return missing_weights("Invalid engine paths"),
+        }
+    } else {
+        None
+    };
+    let root = view
+        .as_ref()
+        .map(|v| v.model_dir.clone())
+        .unwrap_or_else(|| data_dir.join("models").join(engine_id));
     let variants: &[&str] = match engine_id {
         "upscale-flashvsr-plus" => &["flash-turbo", "flash-base"],
         "upscale-seedvr2-3b" => &["seed-3b-fp8", "seed-3b-fp16"],
@@ -723,10 +842,18 @@ pub fn engine_weights_status(data_dir: &Path, engines: &Path, engine_id: &str) -
     }
     match engine_id {
         "watermark-propainterx" => {
-            let checkout = std::env::var_os("HINOMO_PROPAINTERX_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| engines.join(engine_id).join("ProPainterX"));
-            return propainter_weights(&checkout);
+            let view = view.unwrap();
+            let status = propainter_weights(&root);
+            if status.weights_ready || view.settings.custom_model_dir.is_some() {
+                return status;
+            }
+            let checkout = view.source_dir.unwrap();
+            let local = propainter_weights(&checkout.join("weights"));
+            return if local.weights_ready || status.weights_bytes == 0 {
+                local
+            } else {
+                status
+            };
         }
         "watermark-lama" => {
             if let Some(torch) = std::env::var_os("TORCH_HOME")
@@ -741,8 +868,7 @@ pub fn engine_weights_status(data_dir: &Path, engines: &Path, engine_id: &str) -
             }
         }
         "watermark-diffueraser" => {
-            let bytes = model_bytes(&root, 6);
-            if root.join("model_index.json").is_file() && bytes >= 1024 {
+            if let Some(bytes) = diffueraser_weights(&root) {
                 return WeightsStatus {
                     weights_ready: true,
                     weights_bytes: bytes,
@@ -769,19 +895,14 @@ pub fn engine_weights_status(data_dir: &Path, engines: &Path, engine_id: &str) -
     missing_weights("No complete local model detected")
 }
 
-fn propainter_weights(checkout: &Path) -> WeightsStatus {
-    let mut root = checkout.join("weights");
-    if root.join("weights").is_dir() {
-        root = root.join("weights");
-    }
-    check_weight_set(
-        &root,
-        &[
-            ("ProPainter.pth", None),
-            ("raft-things.pth", None),
-            ("recurrent_flow_completion.pth", None),
-        ],
-        "ProPainterX",
+fn propainter_weights(root: &Path) -> WeightsStatus {
+    let manifest = serde_json::from_str(include_str!("../../../engines/sdk/upscale_weights.json"))
+        .expect("embedded weight manifest");
+    let nested = root.join("weights");
+    upscale_status(
+        if nested.is_dir() { &nested } else { root },
+        &["watermark-propainterx"],
+        &manifest,
     )
 }
 
@@ -789,6 +910,7 @@ pub struct EngineInstaller {
     data_root: PathBuf,
     engines_root: PathBuf,
     catalog: EngineCatalog,
+    source_provider: Arc<dyn sources::SourceProvider>,
     uv_provider: Arc<dyn UvProvider>,
 }
 
@@ -803,6 +925,7 @@ impl EngineInstaller {
             data_root: data_root.into(),
             engines_root: engines_root.into(),
             catalog,
+            source_provider: Arc::new(sources::GithubSource),
             uv_provider,
         }
     }
@@ -827,6 +950,7 @@ impl EngineInstaller {
     }
 
     fn verify_owned(&self, directory: &Path) -> Result<(), InstallerError> {
+        sources::no_links(directory)?;
         let envs = self.envs_root();
         let envs_metadata = fs::symlink_metadata(&envs)?;
         if is_link(&envs_metadata) || !envs_metadata.is_dir() {
@@ -849,6 +973,7 @@ impl EngineInstaller {
         match fs::symlink_metadata(directory) {
             Ok(_) => {
                 self.verify_owned(directory)?;
+                self.protect_external(directory)?;
                 fs::remove_dir_all(directory)?;
                 Ok(())
             }
@@ -858,6 +983,7 @@ impl EngineInstaller {
     }
 
     fn lock_engine(&self, engine_id: &str) -> Result<File, InstallerError> {
+        sources::no_links(&self.data_root)?;
         if let Ok(metadata) = fs::symlink_metadata(&self.data_root) {
             if is_link(&metadata) || !metadata.is_dir() {
                 return Err(InstallerError::PathEscape);
@@ -1044,6 +1170,12 @@ impl EngineInstaller {
         }
         let version = project_version(&pyproject)?;
         let _lock = self.lock_engine(&entry.id)?;
+        let _shared = if engine_id.starts_with("upscale-seedvr2-") {
+            Some(self.lock_engine("seedvr2")?)
+        } else {
+            None
+        };
+        let view = self.prepare_source(engine_id).await?;
         let envs = self.envs_root();
         if is_link(&fs::symlink_metadata(&envs)?) {
             return Err(InstallerError::PathEscape);
@@ -1052,6 +1184,14 @@ impl EngineInstaller {
         if fs::symlink_metadata(&directory).is_ok() {
             self.verify_owned(&directory)?;
             if self.is_installed(&directory, &entry.id) {
+                if let Some(view) = view {
+                    let mut marker = self
+                        .load_marker(&directory, engine_id)
+                        .ok_or(InstallerError::NotInstalled)?;
+                    marker.set_source(Some(&view));
+                    write_json_atomically(&directory.join(MARKER_FILE), &marker)?;
+                    return self.status(engine_id);
+                }
                 return Err(InstallerError::AlreadyInstalled);
             }
             self.remove_owned_directory(&directory)?;
@@ -1064,7 +1204,14 @@ impl EngineInstaller {
         let uv = self.ensure_uv().await?;
         fs::create_dir(&directory)?;
         let provisioned = self
-            .provision(entry, &uv, &source, &directory, &version, &mut on_progress)
+            .provision(
+                entry,
+                &uv,
+                &source,
+                &directory,
+                (&version, view.as_ref()),
+                &mut on_progress,
+            )
             .await;
         match provisioned {
             Ok(()) => self.status(&entry.id),
@@ -1083,7 +1230,7 @@ impl EngineInstaller {
         uv: &Path,
         source: &Path,
         directory: &Path,
-        version: &str,
+        (version, view): (&str, Option<&PathView>),
         on_progress: &mut (impl FnMut(InstallProgress) + Send),
     ) -> Result<(), InstallerError> {
         let venv = directory.join(VENV_DIR);
@@ -1191,17 +1338,30 @@ impl EngineInstaller {
         if cfg!(windows) && is_kukkiri_engine(&entry.id) {
             apply_kukkiri_windows_cuda_runtime_dll(&venv)?;
         }
-        write_json_atomically(
-            &directory.join(MARKER_FILE),
-            &InstallMarker {
-                engine_id: entry.id.clone(),
-                version: version.to_owned(),
-                installed_at_unix_secs: unix_seconds(),
-                python_relative: relative_python().to_owned(),
-                python_absolute: python,
-                accepted_license: true,
-            },
-        )
+        let mut marker = InstallMarker {
+            schema_version: schema_version(),
+            pinned_rev: None,
+            active_source_rev: None,
+            previous_source_rev: None,
+            verification_status: unknown(),
+            source_origin: managed_origin(),
+            environment_fingerprint: Some(sha256_hex(&serde_json::to_vec(&(
+                ENGINE_PYTHON,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                &entry.pytorch_index,
+                fs::read(source.join("pyproject.toml"))?,
+                read_regular_file(&source.join("uv.lock")),
+            ))?)),
+            engine_id: entry.id.clone(),
+            version: version.to_owned(),
+            installed_at_unix_secs: unix_seconds(),
+            python_relative: relative_python().to_owned(),
+            python_absolute: python,
+            accepted_license: true,
+        };
+        marker.set_source(view);
+        write_json_atomically(&directory.join(MARKER_FILE), &marker)
     }
 
     pub fn uninstall(&self, engine_id: &str) -> Result<(), InstallerError> {
@@ -1261,11 +1421,16 @@ impl EngineInstaller {
         if !entrypoint.is_file() {
             return Err(InstallerError::EntrypointMissing);
         }
-        Ok(EngineCommand {
+        let mut command = EngineCommand {
             env: Default::default(),
             program: venv_python(&directory.join(VENV_DIR)),
             args: vec![entrypoint.into_os_string()],
-        })
+        };
+        sources::no_links(&directory.join(VENV_DIR))?;
+        #[cfg(windows)]
+        sources::no_links(&command.program)?;
+        self.source_env(engine_id, &mut command)?;
+        Ok(command)
     }
 }
 
@@ -1569,6 +1734,11 @@ else:
 
         let marker: serde_json::Value =
             serde_json::from_slice(&fs::read(directory.join(MARKER_FILE)).unwrap()).unwrap();
+        assert_eq!(marker["schema_version"], 2);
+        assert_eq!(
+            marker["environment_fingerprint"].as_str().unwrap().len(),
+            64
+        );
         assert_eq!(marker["engine_id"], id);
         assert_eq!(marker["version"], "1.2.3");
         assert_eq!(marker["accepted_license"], true);
@@ -1774,6 +1944,334 @@ else:
         assert_eq!(status.weights_bytes, 8192);
     }
 
+    struct MockArchive {
+        root: PathBuf,
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl sources::SourceProvider for MockArchive {
+        async fn fetch(&self, _: &str, rev: &str) -> Result<Vec<u8>, InstallerError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(fs::read(self.root.join(format!("{rev}.zip")))?)
+        }
+    }
+
+    #[tokio::test]
+    async fn original_archives() {
+        let Some(dir) = std::env::var_os("HINOMO_TEST_ARCHIVES") else {
+            return;
+        };
+        let root = PathBuf::from(dir);
+        assert!(propainter_weights(&root).weights_ready);
+        let mut fixture = fixture(false);
+        let installer = &mut fixture.installer;
+        let provider = Arc::new(MockArchive {
+            root,
+            calls: AtomicUsize::new(0),
+        });
+        installer.source_provider = provider.clone();
+        let custom = fixture.root.path().join("custom");
+        fs::create_dir(&custom).unwrap();
+        installer
+            .save_paths(
+                "upscale-seedvr2-3b",
+                EnginePaths {
+                    custom_root: Some(custom.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        for (id, rev, name) in [
+            ("watermark-propainterx", sources::PRO_REV, "propainterx"),
+            ("upscale-seedvr2-3b", sources::SEED_REV, "seedvr2"),
+            ("upscale-seedvr2-7b", sources::SEED_REV, "seedvr2"),
+        ] {
+            let adapter = installer.engines_root.join(id);
+            fs::create_dir(&adapter).unwrap();
+            for file in ["pyproject.toml", "entrypoint.py"] {
+                fs::copy(
+                    installer.engines_root.join("watermark-lama").join(file),
+                    adapter.join(file),
+                )
+                .unwrap();
+            }
+            assert!(matches!(
+                installer.install(id, false, |_| {}).await,
+                Err(InstallerError::LicenseNotAccepted)
+            ));
+            installer.install(id, true, |_| {}).await.unwrap();
+            let view = installer.path_view(id).unwrap().unwrap();
+            let base = if name == "seedvr2" {
+                custom.as_path()
+            } else {
+                installer.data_dir()
+            };
+            assert_eq!(
+                view.source_dir.unwrap(),
+                base.join("sources").join(name).join(rev)
+            );
+            let marker = installer
+                .load_marker(&installer.envs_root().join(id), id)
+                .unwrap();
+            assert_eq!(marker.pinned_rev.as_deref(), Some(rev));
+            assert_eq!(marker.active_source_rev.as_deref(), Some(rev));
+            assert_eq!(marker.verification_status, "verified");
+            let cmd = installer.resolve_engine_command(id).unwrap();
+            sources::verify_launch(&cmd).unwrap();
+            if name == "propainterx" {
+                assert_eq!(cmd.env[OsStr::new("HINOMO_PROPAINTERX_ACCEPTED")], "1");
+                assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+            }
+        }
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        let id = "upscale-seedvr2-3b";
+        let external = fixture.root.path().join("connected");
+        fs::create_dir(&external).unwrap();
+        fs::write(external.join("inference_cli.py"), "fixture").unwrap();
+        installer
+            .save_paths(
+                id,
+                EnginePaths {
+                    external_source_dir: Some(external),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        installer.resolve_engine_command(id).unwrap();
+        let marker = installer
+            .load_marker(&installer.envs_root().join(id), id)
+            .unwrap();
+        assert_eq!(
+            marker.previous_source_rev.as_deref(),
+            Some(sources::SEED_REV)
+        );
+        assert_eq!(marker.active_source_rev, None);
+        assert_eq!(marker.verification_status, "unverified");
+    }
+
+    #[tokio::test]
+    async fn legacy_venv_and_external_checkout_survive_source_setup() {
+        let f = fixture(false);
+        let id = "watermark-propainterx";
+        let installer = &f.installer;
+        assert!(matches!(
+            installer.install(id, false, |_| {}).await,
+            Err(InstallerError::LicenseNotAccepted)
+        ));
+        assert!(!installer.data_dir().join("sources").exists());
+        let external = f.root.path().join("external");
+        fs::create_dir(&external).unwrap();
+        fs::write(external.join("inference_propainter.py"), "trusted").unwrap();
+        installer
+            .save_paths(
+                id,
+                EnginePaths {
+                    external_source_dir: Some(external.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let local = installer.engines_root.join(id);
+        fs::create_dir_all(&local).unwrap();
+        fs::copy(
+            installer.engines_root.join("watermark-lama/pyproject.toml"),
+            local.join("pyproject.toml"),
+        )
+        .unwrap();
+        fs::write(local.join("entrypoint.py"), "").unwrap();
+        let env = installer.envs_root().join(id);
+        let python = venv_python(&env.join(VENV_DIR));
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        fs::write(&python, b"existing").unwrap();
+        let marker = env.join(MARKER_FILE);
+        write_json_atomically(
+            &marker,
+            &serde_json::json!({
+                "engine_id":id,"version":"1","installed_at_unix_secs":1,
+                "python_relative":"python","python_absolute":python,"accepted_license":true
+            }),
+        )
+        .unwrap();
+        assert!(installer.status(id).unwrap().installed);
+        assert_eq!(
+            installer.load_marker(&env, id).unwrap().verification_status,
+            "unknown"
+        );
+        if std::env::var_os("HINOMO_PROPAINTERX_DIR").is_some() {
+            return;
+        }
+        installer.install(id, true, |_| {}).await.unwrap();
+        let updated = installer.load_marker(&env, id).unwrap();
+        assert_eq!(updated.schema_version, 2);
+        assert_eq!(updated.source_origin, "external");
+        assert_eq!(updated.verification_status, "unverified");
+        assert_eq!(fs::read(&python).unwrap(), b"existing");
+        installer.uninstall(id).unwrap();
+        assert!(external.join("inference_propainter.py").exists());
+        fs::rename(&external, f.root.path().join("detached")).unwrap();
+        let view = installer.path_view(id).unwrap().unwrap();
+        assert!(view.error.is_some());
+        assert_eq!(view.settings.external_source_dir, Some(external));
+    }
+
+    #[tokio::test]
+    async fn overlap_rejected_on_save_and_launch() {
+        let f = fixture(false);
+        let installer = &f.installer;
+        let id = "upscale-seedvr2-3b";
+        let data = installer.data_dir();
+        let model = data.join("models/upscale-seedvr2-7b");
+        fs::create_dir_all(model.join("checkout")).unwrap();
+        let weight = model.join("user.safetensors");
+        fs::write(&weight, b"original-user-weight").unwrap();
+        for path in [model.clone(), model.join("checkout"), data.join("models")] {
+            fs::write(path.join("inference_cli.py"), "").unwrap();
+            let selection = EnginePaths {
+                external_source_dir: Some(path),
+                ..Default::default()
+            };
+            let err = installer.save_paths(id, selection.clone()).unwrap_err();
+            assert!(err.to_string().contains("overlap"));
+            fs::create_dir_all(data.join("state")).unwrap();
+            write_json_atomically(
+                &data.join("state/engine-paths.json"),
+                &serde_json::json!({"seedvr2":selection}),
+            )
+            .unwrap();
+            let mut cmd = EngineCommand {
+                env: Default::default(),
+                program: "python".into(),
+                args: vec![],
+            };
+            assert!(installer
+                .source_env(id, &mut cmd)
+                .unwrap_err()
+                .to_string()
+                .contains("overlap"));
+            assert!(installer
+                .prepare_source(id)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("overlap"));
+            assert_eq!(fs::read(&weight).unwrap(), b"original-user-weight");
+        }
+        let external = data.join("external");
+        fs::create_dir_all(external.join("models")).unwrap();
+        fs::write(external.join("inference_cli.py"), "").unwrap();
+        installer
+            .save_paths(
+                id,
+                EnginePaths {
+                    external_source_dir: Some(external.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let bad = EnginePaths {
+            custom_model_dir: Some(external.join("models")),
+            ..Default::default()
+        };
+        assert!(installer
+            .save_paths("watermark-propainterx", bad)
+            .unwrap_err()
+            .to_string()
+            .contains("overlap"));
+    }
+
+    #[test]
+    fn diffueraser_ready_only_for_safetensors_without_code() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "watermark-diffueraser";
+        let dir = root.path().join("models").join(id);
+        fs::create_dir_all(dir.join("unet")).unwrap();
+        fs::write(dir.join("model_index.json"), "{}").unwrap();
+        fs::write(dir.join("model.bin"), vec![0; 2048]).unwrap();
+        assert!(!local_weights_status(root.path(), id).weights_ready);
+        fs::write(dir.join("unet/model.safetensors"), vec![0; 2048]).unwrap();
+        assert!(local_weights_status(root.path(), id).weights_ready);
+        fs::write(dir.join("unet/pipeline.PY"), "").unwrap();
+        assert!(!local_weights_status(root.path(), id).weights_ready);
+    }
+
+    #[tokio::test]
+    async fn legacy_source_matches_install_view_and_can_return_to_default() {
+        if std::env::var_os("HINOMO_PROPAINTERX_DIR").is_some() {
+            return;
+        }
+        let f = fixture(false);
+        let installer = &f.installer;
+        let id = "watermark-propainterx";
+        let legacy = installer.engines_root.join(id).join("ProPainterX");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("inference_propainter.py"), "").unwrap();
+        let view = installer.path_view(id).unwrap().unwrap();
+        assert_eq!(view.source_origin, "external");
+        assert_eq!(view.source_dir.as_deref(), Some(legacy.as_path()));
+        assert_eq!(
+            installer
+                .prepare_source(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .source_dir,
+            view.source_dir
+        );
+        installer.save_paths(id, EnginePaths::default()).unwrap();
+        assert!(installer.path_view(id).unwrap().unwrap().source_missing);
+        assert!(legacy.is_dir());
+    }
+
+    #[test]
+    fn seed_sources_share_a_root_but_not_custom_models() {
+        let f = fixture(false);
+        let installer = &f.installer;
+        let id = "upscale-seedvr2-3b";
+        let other = "upscale-seedvr2-7b";
+        let data = installer.data_dir();
+        let models = data.join("own-models");
+        fs::create_dir(&models).unwrap();
+        installer
+            .save_paths(
+                id,
+                EnginePaths {
+                    custom_root: Some(data.into()),
+                    custom_model_dir: Some(models.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(installer.saved_model(id).unwrap(), Some(models));
+        assert_eq!(installer.saved_model(other).unwrap(), None);
+        assert_eq!(
+            installer
+                .path_view(other)
+                .unwrap()
+                .unwrap()
+                .settings
+                .custom_root
+                .as_deref(),
+            Some(data)
+        );
+    }
+
+    #[test]
+    fn source_junction_is_rejected() {
+        let f = fixture(false);
+        let data = f.root.path().join("portable");
+        fs::create_dir(&data).unwrap();
+        make_directory_link(&data.join("sources"), f.root.path());
+        let mut installer = f.installer;
+        installer.data_root = data.join("engines-env");
+        let view = installer.path_view("upscale-seedvr2-7b").unwrap().unwrap();
+        assert!(view.error.is_some());
+        assert!(matches!(
+            sources::state_file(&data.join("sources"), "x"),
+            Err(InstallerError::PathEscape)
+        ));
+        assert!(view.default_source_dir.unwrap().starts_with(&data));
+    }
+
     #[test]
     fn propainter_checkout_requires_all_three_weights() {
         let dir = tempfile::tempdir().unwrap();
@@ -1788,7 +2286,8 @@ else:
             fs::write(weights.join(name), vec![1; 2048]).unwrap();
         }
         let status = propainter_weights(dir.path());
-        assert!(status.weights_ready);
+        assert!(!status.weights_ready);
+        assert!(status.weights_note.contains("invalid checksum"));
         assert_eq!(status.weights_path, Some(weights));
     }
 

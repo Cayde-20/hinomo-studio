@@ -10,6 +10,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk"))
 import hinomo_ipc
 
+import hashlib
+import shutil
 import math
 import os
 import subprocess
@@ -17,10 +19,12 @@ import tempfile
 from fractions import Fraction
 from itertools import islice
 
+import seedvr2_runner as sdk
 import watermark_detect as wm
 from watermark_detect import EngineFailure, require
 
-WEIGHTS = ("ProPainter.pth", "raft-things.pth", "recurrent_flow_completion.pth")
+WEIGHTS = sdk.WEIGHT_SETS["watermark-propainterx"]
+BASE_URL = "https://github.com/sczhou/ProPainter/releases/download/v0.1.0/"
 CODECS = {".mkv": "ffv1", ".mp4": "libx264rgb"}
 
 
@@ -43,22 +47,46 @@ def parse_request(spec):
         p.get("auto_detect", {"enabled": False}), has_manual_mask=bool(p["static"])
     )
     require(p["static"] or p["cfg"]["enabled"], "mask_regions or auto_detect")
-    p["offline"] = spec["private_mode"] or not p["allow_download"]
+    p["offline"] = spec["private_mode"] or not p["allow_download"] or os.getenv("HINOMO_OFFLINE") == "1"
     return source, output, p
 
 
-def prepare_model(p):
-    root = Path(os.getenv("HINOMO_PROPAINTERX_DIR", Path(__file__).parent / "ProPainterX")).resolve()
-    weights = Path(p.get("model_path", root / "weights")).resolve()
-    if (weights / "weights").is_dir():
-        weights /= "weights"
-    if p["offline"] or "model_path" in p:
-        if not all((weights / name).is_file() and (weights / name).stat().st_size >= 1024 for name in WEIGHTS):
-            raise EngineFailure("MODEL_MISSING", "ProPainterX RAFT weights missing")
-    script = root / "inference_propainter.py"
-    if not script.is_file():
-        raise EngineFailure("UNSUPPORTED", "set HINOMO_PROPAINTERX_DIR to a ProPainterX checkout")
-    return script, weights
+def valid_weight(path, expected):
+    if not sdk.checked_path(path).is_file():
+        return False
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest() == expected
+
+
+def prepare_model(session, p):
+    try:
+        custom = p.get("model_path")
+        root = Path(custom) if custom else sdk.resolve_default_model_dir("watermark-propainterx")
+        if (root / "weights").is_dir():
+            root /= "weights"
+        missing = [name for name, digest in WEIGHTS.items() if not valid_weight(root / name, digest)]
+        if missing and custom and "HINOMO_PROPAINTERX_DIR" not in os.environ:
+            raise EngineFailure("MODEL_MISSING", f"missing or invalid RAFT weight: {missing[0]}")
+        script = sdk.source_script("propainterx", "2db605d5e84c879ef2e7c69f4908d90795ee9b97",
+                                   "inference_propainter.py", Path(__file__).parent / "ProPainterX")
+        if missing and not custom:
+            local = script.parent / "weights"
+            if (local / "weights").is_dir():
+                local /= "weights"
+            if all(valid_weight(local / name, digest) for name, digest in WEIGHTS.items()):
+                return script, local
+        if missing and (p["offline"] or custom or root.resolve().is_relative_to(script.parent)
+                        or os.getenv("HINOMO_PROPAINTERX_ACCEPTED") != "1"):
+            raise EngineFailure("MODEL_MISSING", f"missing or invalid RAFT weight: {missing[0]}")
+        for name in missing:
+            session.progress(0, 1, f"downloading {name}")
+            sdk.download_weight(root / name, BASE_URL + name, WEIGHTS[name], session)
+            check_cancel(session)
+        return script, root
+    except sdk.EngineFailure as exc:
+        raise EngineFailure(exc.code, str(exc)) from exc
+    except OSError as exc:
+        raise EngineFailure("MODEL_MISSING", f"weight preparation failed: {type(exc).__name__}") from exc
 
 
 class Cancelled(Exception):
@@ -119,16 +147,15 @@ def inpaint(session, batch, p, model, directory):
         frames.mkdir()
         masks.mkdir()
         # The upstream CLI looks up weights relative to cwd and downloads missing files.
-        cwd = script.parent
-        if p["offline"] or "model_path" in p:
-            import shutil
-            cwd = work
-            (work / "weights").mkdir()
-            for name in WEIGHTS:
-                try:
-                    os.link(weights / name, work / "weights" / name)
-                except OSError:
-                    shutil.copyfile(weights / name, work / "weights" / name)
+        (work / "weights").mkdir()
+        for name, expected in WEIGHTS.items():
+            target = work / "weights" / name
+            try:
+                os.link(weights / name, target)
+            except OSError:
+                shutil.copyfile(weights / name, target)
+            if not valid_weight(target, expected):
+                raise EngineFailure("MODEL_MISSING", f"invalid staged weight: {name}")
         for index in range(max(2, len(batch))):
             check_cancel(session)
             rgb, mask = batch[min(index, len(batch)-1)]
@@ -148,7 +175,7 @@ def inpaint(session, batch, p, model, directory):
             args.extend(["--" + key, str(p[key])])
         if not p["fp16"]:
             args.append("--no-fp16")
-        run_cli(session, args, cwd, p["offline"])
+        run_cli(session, args, work, True)
         for index, (rgb, mask) in enumerate(batch):
             result = cv2.imread(str(work / "out" / "input" / "frames" / f"{index:04}.png"))
             if result is None or result.shape != image.shape:
@@ -248,9 +275,9 @@ def main():
     session.emit("ready")
     try:
         source, output, p = parse_request(spec)
-        model = None if p["dry_run_inpaint"] else prepare_model(p)
+        model = None if p["dry_run_inpaint"] else prepare_model(session, p)
         detector = wm.make_detector(p["cfg"], private_mode=spec["private_mode"],
-                                    allow_download=p["allow_download"])
+                                    allow_download=not p["offline"] and os.getenv("HINOMO_PROPAINTERX_ACCEPTED") == "1")
         output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
             staged = Path(tmp) / output.name

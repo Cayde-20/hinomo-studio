@@ -386,6 +386,7 @@ impl Supervisor {
             attempt_id: attempt_id.clone(),
             sequence: NonZeroU64::MIN,
         };
+        crate::installer::sources::verify_launch(&request.command).map_err(io::Error::other)?;
         let mut command = request.command.to_process();
         command
             .current_dir(&work)

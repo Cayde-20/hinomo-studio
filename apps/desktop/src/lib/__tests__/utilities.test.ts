@@ -5,6 +5,7 @@ import type { SystemResourcesInfo } from "../types.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { createEngineCatalog, installationCounts, sourceGroup, sourcePresentation, withEngineFolder } from "../engineSettings.ts";
 import { translations, translate } from "../i18n.ts";
 import { clampTimecode, parseTimecode, formatTimecode } from "../timecode.ts";
 import {
@@ -284,4 +285,109 @@ test("a late power response cannot revive an already cancelled countdown", async
   power.receive({ action: "sleep", status: "cancelled", remaining_seconds: 0, message: null });
   await pending;
   assert.deepEqual(displayed, [null]);
+});
+
+test("Optional SDK counts stay separate, including when registered", () => {
+  for (const registered of [false, true]) {
+    assert.deepEqual(installationCounts([
+      { installed: true, byob: false },
+      { installed: false, byob: false },
+      { installed: registered, byob: true },
+    ]), { installed: 1, total: 2, registered: Number(registered), optional: 1 });
+  }
+});
+
+test("Changing source ownership preserves the independently chosen model folder", () => {
+  const original = { custom_root: "install", external_source_dir: null, custom_model_dir: "models" };
+  const connected = withEngineFolder(original, "external_source_dir", "checkout");
+  assert.equal(connected.custom_root, null);
+  assert.equal(connected.external_source_dir, "checkout");
+  assert.deepEqual(withEngineFolder(connected, "custom_root", "install"), original);
+  assert.equal(withEngineFolder(connected, "custom_model_dir", null).external_source_dir, "checkout");
+  assert.equal(withEngineFolder(connected, "custom_root", null).external_source_dir, null);
+});
+
+test("Engine setup and update notices distinguish optional and unverified features", () => {
+  for (const language of ["en", "ko", "zh-CN"] as const) {
+    assert.ok(translate(language, "byobHint").includes("MPC-BE"));
+    assert.ok(translate(language, "extraSetupDiffueraser").includes("model_index.json"));
+    assert.ok(translate(language, "updateUnavailable") !== translate(language, "upstreamNew"));
+    assert.ok(translate(language, "oneClickBadge") !== translate(language, "extraSetupBadge"));
+  }
+  assert.equal(translate("ko", "keepPinned"), "현재 검증 버전 유지");
+  assert.equal(translate("ko", "optionalUnset"), "선택 기능 · 미설정");
+});
+
+test("Private mode is synchronized by the app even when engine settings are unmounted", () => {
+  const app = readFileSync(new URL("../../App.tsx", import.meta.url), "utf8");
+  const bridge = readFileSync(new URL("../tauriBridge.ts", import.meta.url), "utf8");
+  const page = readFileSync(new URL("../../pages/EngineSettingsPage.tsx", import.meta.url), "utf8");
+  assert.ok(app.includes("onPrivateModeChange={changePrivateMode}"));
+  assert.ok(app.includes("syncPrivateMode(enabled)"));
+  assert.ok(bridge.includes('invoke<void>("set_private_mode", { privateMode })'));
+  assert.ok(page.includes("checkEngineUpdates(privateMode, false)"));
+  assert.ok(page.includes("checkEngineUpdates(privateMode, true)"));
+});
+
+test("Install dialog and cards show the effective source and lock environment overrides", () => {
+  assert.deepEqual(sourcePresentation("env"), { label: "envSource", unverified: true, locked: true });
+  assert.deepEqual(sourcePresentation("external"), { label: "existingSource", unverified: true, locked: false });
+  for (const origin of ["managed", "custom_root"] as const) {
+    assert.equal(sourcePresentation(origin).unverified, false);
+  }
+  for (const language of ["en", "ko", "zh-CN"] as const) {
+    assert.ok(translate(language, "envSource") !== translate(language, "recommendedPath"));
+    assert.ok(translate(language, "unverifiedSource") !== translate(language, "sourceInfo"));
+  }
+  assert.equal(translate("ko", "unverifiedSource"), "외부 소스 · 미검증");
+  const page = readFileSync(new URL("../../pages/EngineSettingsPage.tsx", import.meta.url), "utf8");
+  assert.ok(page.includes("<EngineFolders engine={licenseDialogEngine}"));
+  assert.ok(page.includes("<EngineFolders engine={engine}"));
+});
+
+test("SeedVR2 installation stays locked until the saved paths reach the catalog", async () => {
+  const seed = "upscale-seedvr2-3b";
+  const sibling = "upscale-seedvr2-7b";
+  const paths = { external_source_dir: "checkout", custom_root: null, custom_model_dir: null };
+  let locks: ReadonlySet<string> = new Set();
+  let displayed = "managed";
+  let saves = 0;
+  const loads: Array<(items: string[]) => void> = [];
+  const catalog = createEngineCatalog<string>(
+    () => new Promise(resolve => loads.push(resolve)),
+    async () => { saves++; },
+    items => { displayed = items[0]; },
+    groups => { locks = groups; },
+  );
+  const old = catalog.refresh();
+  const pending = catalog.changePaths(seed, paths);
+  await Promise.resolve();
+  assert.equal(saves, 1);
+  assert.equal(loads.length, 2);
+  assert.ok(locks.has(sourceGroup(seed)) && locks.has(sourceGroup(sibling)));
+  assert.ok(!locks.has(sourceGroup("watermark-propainterx")));
+  await catalog.changePaths(sibling, paths);
+  assert.equal(saves, 1);
+  loads[1](["external"]);
+  await pending;
+  assert.equal(locks.size, 0);
+  loads[0](["managed"]);
+  await old;
+  assert.equal(displayed, "external");
+});
+
+test("A failed catalog refresh keeps installation blocked until a successful retry", async () => {
+  let locks: ReadonlySet<string> = new Set();
+  let fail = true;
+  const catalog = createEngineCatalog(
+    async () => { if (fail) throw new Error("unavailable"); return []; },
+    async () => {}, () => {}, groups => { locks = groups; },
+  );
+  const id = "watermark-propainterx";
+  await catalog.changePaths(id, { custom_root: "new", external_source_dir: null, custom_model_dir: null })
+    .catch(error => assert.equal(error.message, "unavailable"));
+  assert.ok(locks.has(id));
+  fail = false;
+  await catalog.refresh();
+  assert.equal(locks.size, 0);
 });

@@ -200,15 +200,119 @@ class WatermarkTests(unittest.TestCase):
 
 
 class ProPainterAdapterTests(unittest.TestCase):
-    def test_cli_mask_and_compositing(self):
-        import cv2
+    def setUp(self):
+        import hashlib
         path = Path(__file__).resolve().parents[1] / "watermark-propainterx" / "entrypoint.py"
         spec = importlib.util.spec_from_file_location("propainterx", path)
         engine = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, {"hinomo_ipc": Mock()}), patch.object(sys, "path", sys.path.copy()):
             spec.loader.exec_module(engine)
 
+        self.engine = engine
+        self.path = path
+        hashes = {name: hashlib.sha256(b"fixture").hexdigest() for name in engine.WEIGHTS}
+        self.enterContext(patch.object(engine, "WEIGHTS", hashes))
+
+    def test_diffueraser_rejects_executable_models_without_importing_them(self):
+        path = self.path.parents[1] / "watermark-diffueraser" / "entrypoint.py"
+        spec = importlib.util.spec_from_file_location("diffueraser", path)
+        adapter = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"hinomo_ipc": Mock()}), patch.object(sys, "path", sys.path.copy()):
+            spec.loader.exec_module(adapter)
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp)
+            (model / "model_index.json").write_text("{}")
+            adapter.validate_model_folder(model)
+            (model / "pipeline.py").write_text("raise AssertionError()")
+            with self.assertRaises(adapter.EngineFailure):
+                adapter.validate_model_folder(model)
+
+    def test_seed_source_override_never_falls_back(self):
+        import os
+        sdk = self.engine.sdk
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"HINOMO_DATA_DIR": tmp}):
+            os.environ.pop("HINOMO_SEEDVR2_DIR", None)
+            os.environ.pop("HINOMO_MANAGED_SEEDVR2_DIR", None)
+            root = Path(tmp)
+            script = root / "sources/seedvr2/f7362118d67db1045f4374428a0f5c814c7d0b7a/inference_cli.py"
+            script.parent.mkdir(parents=True)
+            script.touch()
+            self.assertEqual(sdk.seed_script(), script.resolve())
+            os.environ["HINOMO_MANAGED_SEEDVR2_DIR"] = tmp
+            (root / script.name).touch()
+            self.assertEqual(sdk.seed_script(), (root / script.name).resolve())
+            os.environ["HINOMO_SEEDVR2_DIR"] = str(root / "missing")
+            with self.assertRaisesRegex(sdk.EngineFailure, "HINOMO_SEEDVR2_DIR"):
+                sdk.seed_script()
+
+    def test_auto_download_preserves_overlapping_source_weights(self):
+        import hashlib
+        import io
+        import os
+        sdk = self.engine.sdk
+        engine_id = "upscale-seedvr2-3b"
+        request = dict(model_path=None, allow_download=True, private_mode=False)
+        data = b"replacement"
+        session = Mock(cancelled=threading.Event())
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"HINOMO_DATA_DIR": tmp,
+                "HINOMO_OFFLINE": "0"}), patch("urllib.request.urlopen", return_value=io.BytesIO(data)) as fetch:
+            root = sdk.resolve_default_model_dir(engine_id)
+            (root / "src").mkdir(parents=True)
+            weight = root / "seed.safetensors"
+            weight.write_bytes(b"original-user-weight")
+            manifest = {weight.name: ("https://example.invalid/", hashlib.sha256(data).hexdigest())}
+            for key in ("HINOMO_SEEDVR2_DIR", "HINOMO_MANAGED_SEEDVR2_DIR", "HINOMO_PROPAINTERX_DIR"):
+                for source in (root, root.parent, root / "src"):
+                    with self.subTest(key=key, source=source), patch.dict(os.environ, {key: str(source)}):
+                        with self.assertRaisesRegex(sdk.EngineFailure, "overlap"):
+                            sdk.prepare_weights(session, engine_id, request, manifest)
+                        self.assertEqual(weight.read_bytes(), b"original-user-weight")
+            fetch.assert_not_called()
+            self.assertFalse(list(root.glob("*.part")))
+
+    def test_verified_download_and_offline(self):
+        import io
+        import os
+        engine = self.engine
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "HINOMO_DATA_DIR": tmp, "HINOMO_PROPAINTERX_DIR": tmp, "HINOMO_PROPAINTERX_ACCEPTED": "0"
+        }), patch("urllib.request.urlopen", side_effect=lambda *a, **kw: io.BytesIO(b"fixture")) as fetch:
+            root = Path(tmp)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            os.environ["HINOMO_PROPAINTERX_DIR"] = str(checkout)
+            (checkout / "inference_propainter.py").touch()
+            session = Mock(cancelled=threading.Event())
+            with self.assertRaises(engine.EngineFailure):
+                engine.prepare_model(session, dict(offline=False))
+            os.environ["HINOMO_PROPAINTERX_ACCEPTED"] = "1"
+            with self.assertRaises(engine.EngineFailure):
+                engine.prepare_model(session, dict(offline=True))
+            fetch.assert_not_called()
+            _, weights = engine.prepare_model(session, dict(offline=False))
+            self.assertEqual(fetch.call_count, 3)
+            fetch.side_effect = AssertionError("unexpected network")
+            self.assertEqual(engine.prepare_model(session, dict(offline=True))[1], weights)
+            (weights / "ProPainter.pth").write_bytes(b"bad")
+            with self.assertRaises(engine.EngineFailure):
+                engine.prepare_model(session, dict(offline=True))
+            fetch.side_effect = lambda *a, **kw: io.BytesIO(b"wrong")
+            with self.assertRaises(engine.EngineFailure):
+                engine.prepare_model(session, dict(offline=False))
+            self.assertEqual((weights / "ProPainter.pth").read_bytes(), b"bad")
+            self.assertFalse(list(weights.glob("*.part")))
+            os.environ["HINOMO_MANAGED_PROPAINTERX_DIR"] = str(checkout)
+            os.environ["HINOMO_PROPAINTERX_DIR"] = ""
+            with self.assertRaisesRegex(engine.EngineFailure, "HINOMO_PROPAINTERX_DIR"):
+                engine.prepare_model(session, dict(offline=True))
+
+    def test_cli_mask_and_compositing(self):
+        import cv2
+        engine, path = self.engine, self.path
+
         def simulate(session, args, cwd, offline):
+            self.assertEqual(args[args.index("--flow_model")+1], "raft")
+            self.assertEqual({p.name for p in (cwd / "weights").iterdir()}, set(engine.WEIGHTS))
             self.assertTrue(offline)
             self.assertIn("--no-fp16", args)
             self.assertEqual(args[args.index("--mask_dilation")+1], "0")
