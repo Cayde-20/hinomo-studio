@@ -13,6 +13,9 @@ use std::{
 };
 use thiserror::Error;
 
+pub mod verify;
+pub use verify::{DeepVerifyOptions, DeepVerifyReport, VerificationCheck, VerificationStatus};
+
 #[derive(Debug, Error)]
 pub enum MediaError {
     #[error("invalid ffprobe JSON: {0}")]

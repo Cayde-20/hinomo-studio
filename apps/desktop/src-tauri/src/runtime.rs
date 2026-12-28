@@ -3169,11 +3169,7 @@ mod tests {
 
     #[tokio::test]
     async fn probe_and_frame_extraction_return_png_data_url_without_disk_cache() {
-        if std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .is_err()
-        {
+        if !ffmpeg_available() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -3231,16 +3227,32 @@ mod tests {
             .unwrap_or_else(|| "python".into())
     }
 
+    fn test_dependency(command: &mut std::process::Command, requirement: &str) -> bool {
+        if command.output().is_ok_and(|output| output.status.success()) {
+            return true;
+        }
+        if env::var("HINOMO_STRICT_TESTS").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        {
+            panic!("HINOMO_STRICT_TESTS: missing {requirement}");
+        }
+        eprintln!("SKIP: missing {requirement}");
+        false
+    }
+
+    fn ffmpeg_available() -> bool {
+        test_dependency(
+            std::process::Command::new("ffmpeg").arg("-version"),
+            "ffmpeg",
+        )
+    }
+
     fn lama_deps_available() -> bool {
-        let py_ok = std::process::Command::new(python_for_tests())
-            .args(["-c", "import av, cv2, numpy"])
-            .output()
-            .is_ok_and(|output| output.status.success());
-        let ff_ok = std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .is_ok_and(|output| output.status.success());
-        py_ok && ff_ok
+        ffmpeg_available()
+            && test_dependency(
+                std::process::Command::new(python_for_tests())
+                    .args(["-c", "import av, cv2, numpy"]),
+                "HINOMO_PYTHON with av, cv2, numpy",
+            )
     }
 
     fn make_test_video(path: &Path, seconds: u32) {

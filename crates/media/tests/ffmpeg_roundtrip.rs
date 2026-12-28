@@ -34,6 +34,22 @@ fn available(executable: &str) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+fn roundtrip_available() -> bool {
+    for tool in ["ffmpeg", "ffprobe"] {
+        if !available(tool) {
+            let reason = format!("{tool} -version failed; check PATH for {tool}");
+            if std::env::var("HINOMO_STRICT_TESTS")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            {
+                panic!("HINOMO_STRICT_TESTS: {reason}");
+            }
+            eprintln!("SKIP: {reason}");
+            return false;
+        }
+    }
+    true
+}
+
 fn audio_hash(path: &Path) -> Vec<u8> {
     let output = Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
@@ -53,8 +69,7 @@ fn audio_hash(path: &Path) -> Vec<u8> {
 
 #[test]
 fn ffv1_checkpoint_and_nvenc_output_preserve_the_audio_packets() {
-    if !available("ffmpeg") || !available("ffprobe") {
-        eprintln!("SKIP: ffmpeg and ffprobe are required for the hardware roundtrip");
+    if !roundtrip_available() {
         return;
     }
     let dir = TestDirectory::new();
@@ -130,8 +145,7 @@ fn ffv1_checkpoint_and_nvenc_output_preserve_the_audio_packets() {
 
 #[test]
 fn probe_frame_extraction_and_clip_range_audio_mux_work_end_to_end() {
-    if !available("ffmpeg") || !available("ffprobe") {
-        eprintln!("SKIP: ffmpeg and ffprobe are required for the hardware roundtrip");
+    if !roundtrip_available() {
         return;
     }
     let dir = TestDirectory::new();
@@ -215,8 +229,7 @@ fn probe_frame_extraction_and_clip_range_audio_mux_work_end_to_end() {
 
 #[test]
 fn soft_mux_srt_into_mp4_and_mkv_preserves_audio_and_subtitle_streams() {
-    if !available("ffmpeg") || !available("ffprobe") {
-        eprintln!("SKIP: ffmpeg and ffprobe are required for the hardware roundtrip");
+    if !roundtrip_available() {
         return;
     }
     let dir = TestDirectory::new();

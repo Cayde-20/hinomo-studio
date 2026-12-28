@@ -41,11 +41,8 @@ fn supervisor() -> Supervisor {
     )
 }
 
-fn python() -> PathBuf {
-    std::env::var_os("HINOMO_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "python".into())
-}
+mod video_dependencies;
+use video_dependencies::python;
 
 fn repository_path(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -72,14 +69,7 @@ fn run_tool(arguments: &[&str]) -> std::process::Output {
 }
 
 fn video_dependencies_available() -> bool {
-    let available = Command::new(python())
-        .args(["-c", "import av, cv2, numpy"])
-        .output()
-        .is_ok_and(|output| output.status.success());
-    if !available {
-        eprintln!("SKIP: set HINOMO_PYTHON to an interpreter with av, opencv and numpy");
-    }
-    available
+    video_dependencies::available(false)
 }
 
 fn make_source(directory: &Path, frames: u32) -> PathBuf {

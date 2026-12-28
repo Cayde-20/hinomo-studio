@@ -30,6 +30,17 @@ def serve(mode_override=None):
     if mode not in MODES:
         session.error("UNSUPPORTED", "unknown fixture mode")
         return 2
+    if params.get("partial_output"):
+        with output.open("xb") as artifact:
+            artifact.write(b"partial")
+            artifact.flush()
+            print(spec["source_media"], file=sys.stderr, flush=True)
+            session.progress(1, 2, message=str(spec["source_media"]))
+            if mode == "crash":
+                os._exit(17)
+            session.cancelled.wait(10)
+            session.emit("cancelled")
+            return 0
     if mode == "crash":
         if params.get("truncated_ndjson"):
             from hinomo_ipc import _event_stream
@@ -109,6 +120,10 @@ def serve(mode_override=None):
     with output.open("xb") as artifact:
         artifact.write(Path(spec["source_media"]).read_bytes() if params.get("copy_source") else b"hinomo mock artifact\n")
     session.result(output)
+    if params.get("duplicate_result"):
+        session.result(output)
+    if params.get("late_stale_result"):
+        session.emit("result", attempt_id="retired-attempt", artifact_path="stale-artifact.mkv")
     return 17 if params.get("exit_after_result") else 0
 
 

@@ -61,11 +61,8 @@ impl TranslationTransport for UnusedTransport {
     }
 }
 
-fn python() -> PathBuf {
-    std::env::var_os("HINOMO_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "python".into())
-}
+mod video_dependencies;
+use video_dependencies::python;
 
 fn repository_path(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -84,18 +81,7 @@ fn engine_cmd(relative: &str) -> EngineCommand {
 }
 
 fn dependencies_available() -> bool {
-    let py_ok = Command::new(python())
-        .args(["-c", "import av, cv2, numpy"])
-        .output()
-        .is_ok_and(|output| output.status.success());
-    let ffmpeg_ok = Command::new("ffmpeg")
-        .arg("-version")
-        .output()
-        .is_ok_and(|output| output.status.success());
-    if !py_ok || !ffmpeg_ok {
-        eprintln!("SKIP: requires ffmpeg and HINOMO_PYTHON with av, cv2, numpy");
-    }
-    py_ok && ffmpeg_ok
+    video_dependencies::available(true)
 }
 
 /// Generates a 320x240 @ 24fps 3s MP4 with a bright white watermark rectangle at ROI [0.6, 0.7, 0.25, 0.15]

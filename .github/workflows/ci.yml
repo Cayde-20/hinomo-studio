@@ -1,0 +1,227 @@
+name: Hinomo CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      run_portable_zip:
+        description: Build and verify the Windows portable ZIP
+        type: boolean
+        default: false
+      run_gpu_e2e:
+        description: Run NVENC and real LaMa CUDA E2E on the self-hosted GPU runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  # Astryx and the packaging script require the generated theme's original LF bytes.
+  GIT_CONFIG_COUNT: '1'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+  CARGO_TERM_COLOR: never
+
+jobs:
+  verify-core:
+    runs-on: windows-latest
+    env:
+      HINOMO_STRICT_TESTS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install and verify Python test dependencies
+        run: |
+          python -m pip install av opencv-python-headless numpy
+          python -c "import av, cv2, numpy, importlib.util; assert importlib.util.find_spec('kukkiri') is None"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (Test-Path Env:HINOMO_PROPAINTERX_DIR) { throw 'Unexpected ProPainterX source override' }
+          $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+          "HINOMO_PYTHON=$python" >> $env:GITHUB_ENV
+      - name: Ensure FFmpeg and FFprobe are on PATH
+        run: |
+          if (!(Get-Command ffmpeg.exe -ErrorAction SilentlyContinue) -or
+              !(Get-Command ffprobe.exe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            $bin = Join-Path $env:ChocolateyInstall 'bin'
+            $env:PATH = "$bin;$env:PATH"
+            $bin >> $env:GITHUB_PATH
+          }
+          foreach ($tool in 'ffmpeg.exe', 'ffprobe.exe') {
+            $exe = (Get-Command $tool -CommandType Application | Select-Object -First 1).Source
+            Write-Host $exe
+            & $exe -version
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Frontend tests
+        working-directory: apps/desktop
+        run: npm test
+      - name: Frontend build
+        working-directory: apps/desktop
+        run: npm run build
+      - name: Astryx doctor
+        working-directory: apps/desktop
+        run: npx astryx doctor --built dist
+      - name: Watermark SDK tests
+        run: python -m unittest discover -s engines/sdk -p "test_watermark_detect.py" -v
+      - name: Mock engine IPC smoke test
+        run: python tests/fixtures/mock_engine.py
+      - name: Runtime license notices
+        run: python scripts/check-runtime-notices.py
+      - name: Generate all default media fixtures
+        run: python -B scripts/generate-test-fixtures.py --output-dir "$env:RUNNER_TEMP/fixtures"
+      - name: Prepare original_archives inputs
+        run: |
+          $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/archives"
+          $sources = @{
+            'Zarxrax/ProPainterX' = '2db605d5e84c879ef2e7c69f4908d90795ee9b97'
+            'numz/ComfyUI-SeedVR2_VideoUpscaler' = 'f7362118d67db1045f4374428a0f5c814c7d0b7a'
+          }
+          foreach ($repo in $sources.Keys) {
+            $rev = $sources[$repo]
+            Invoke-WebRequest "https://github.com/$repo/archive/$rev.zip" -OutFile "$dir/$rev.zip"
+          }
+          $weights = (Get-Content engines/sdk/upscale_weights.json -Raw | ConvertFrom-Json).'watermark-propainterx'
+          foreach ($weight in $weights.PSObject.Properties) {
+            $file = $weight.Name
+            Invoke-WebRequest "https://github.com/sczhou/ProPainter/releases/download/v0.1.0/$file" -OutFile "$dir/$file"
+          }
+          "HINOMO_TEST_ARCHIVES=$dir" >> $env:GITHUB_ENV
+      - name: Rust GPU-free tests and summary
+        run: |
+          if (!$env:HINOMO_TEST_ARCHIVES) { throw 'original_archives requires source fixtures' }
+          $log = Join-Path $env:RUNNER_TEMP 'cargo-test.log'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $nvenc = @(& ./scripts/run-gpu-verification.ps1 -ListNvencTests)
+          $listed = @(cargo test --workspace --locked -- --list | Where-Object { $_ -cmatch ': test$' })
+          if ($LASTEXITCODE -or !$listed.Count) { throw 'Cannot enumerate Rust tests' }
+          $names = @($listed -creplace ': test$', '')
+          $deferred = @($names | Where-Object { $_ -cin $nvenc })
+          if (Compare-Object $nvenc $deferred -CaseSensitive) { throw 'Stale NVENC test list' }
+          $lama = 'm2_wave3_real_lama_cuda_vertical_e2e'
+          if (@($names -ceq $lama).Count -ne 1) { throw 'Expected exactly one real LaMa test in the workspace list' }
+          $expected = @($names | Where-Object { $_ -cnotin $nvenc -and $_ -cne $lama })
+          $skip = foreach ($name in $nvenc) { '--skip'; $name }
+          cargo test --workspace --locked -- --exact --show-output @skip 2>&1 | Tee-Object -FilePath $log
+          $testExit = $LASTEXITCODE
+          $executed = [Collections.Generic.List[string]]::new()
+          $lamaIgnored = $false
+          $passed = $failed = $ignored = $filtered = $skips = 0
+          foreach ($line in Get-Content -LiteralPath $log) {
+            if ($line -cmatch '^test (.+) \.\.\. ok$') { $executed.Add($Matches[1]) }
+            if ($line -cmatch "^test $lama \.\.\. ignored(,|$)") { $lamaIgnored = $true }
+            if ($line -match 'SKIP:|Skipping fixture tests:') { $skips++ }
+            if ($line -match '^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out;') {
+              $passed += [int]$Matches[1]
+              $failed += [int]$Matches[2]
+              $ignored += [int]$Matches[3]
+              $filtered += [int]$Matches[4]
+            }
+          }
+          @(
+            '### Rust GPU-free tests'
+            "Listed $($names.Count), expected GPU-free passes $($expected.Count)"
+            ''
+            '| Passed | Failed | Ignored (LaMa CUDA) | Deferred | SKIP messages | Cargo exit |'
+            '| ---: | ---: | ---: | ---: | ---: | ---: |'
+            "| $passed | $failed | $ignored | $filtered | $skips | $testExit |"
+            '### Deferred (NVENC hardware required)'
+            foreach ($name in $nvenc) { "- $name" }
+          ) >> $env:GITHUB_STEP_SUMMARY
+          if ($testExit -ne 0) { exit $testExit }
+          if ($skips -or $failed -or !$lamaIgnored -or $ignored -ne 1 -or $filtered -ne $nvenc.Count -or
+              $names.Count -ne ($passed + $failed + $ignored + $filtered) -or
+              $passed -ne $expected.Count -or $executed.Count -ne $passed -or
+              (Compare-Object $expected $executed.ToArray() -CaseSensitive)) {
+            throw "Incomplete Rust test run: expected $($expected.Count), passed $passed, observed $($executed.Count)"
+          }
+      - name: Workspace release build
+        run: cargo build --workspace --release --locked
+      - name: Desktop release build with custom protocol
+        run: cargo build -p hinomo-desktop --release --locked --features custom-protocol
+
+  verify-portable-zip:
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_portable_zip)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+      - name: Build and verify portable ZIP
+        run: powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hinomo-windows-x64-portable
+          if-no-files-found: error
+          path: |
+            dist/release/HinomoStudio-v*-windows-x64-portable.zip
+            dist/release/HinomoStudio-v*-windows-x64-portable.zip.sha256
+
+  verify-real-gpu:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_gpu_e2e
+    runs-on: [self-hosted, windows, gpu]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare isolated video test dependencies
+        shell: powershell
+        run: |
+          python -m venv "$env:RUNNER_TEMP/video-tests"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $python = "$env:RUNNER_TEMP/video-tests/Scripts/python.exe"
+          & $python -m pip install av opencv-python-headless numpy
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "HINOMO_PYTHON=$python" >> $env:GITHUB_ENV
+      - name: NVENC hardware tests
+        shell: powershell
+        run: ./scripts/run-gpu-verification.ps1 -RunNvencSuite
+      - name: Real LaMa CUDA E2E
+        shell: powershell
+        run: ./scripts/run-gpu-verification.ps1 -RunRealLama
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gpu-verification
+          if-no-files-found: error
+          path: |
+            dist/verification/verification-*.json
+            dist/verification/verification-*.md

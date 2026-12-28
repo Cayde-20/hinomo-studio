@@ -211,12 +211,15 @@ async fn m1_hang_cancel_kills_child_and_grandchild() {
     })
     .await
     .unwrap();
-    let pids: Vec<u32> = message
-        .split(';')
-        .map(|part| part.split_once('=').unwrap().1.parse().unwrap())
-        .collect();
-    assert_eq!(pids.len(), 2);
-    assert!(pids.iter().all(|pid| running(*pid)));
+    let (child, grandchild) = message.split_once(';').unwrap();
+    let child: u32 = child.strip_prefix("child_pid=").unwrap().parse().unwrap();
+    let grandchild: u32 = grandchild
+        .strip_prefix("grandchild_pid=")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(child, grandchild);
+    assert!(running(child) && running(grandchild));
     cancel.cancel();
     let report = time::timeout(Duration::from_secs(8), worker)
         .await
@@ -225,9 +228,10 @@ async fn m1_hang_cancel_kills_child_and_grandchild() {
         .unwrap();
     assert_eq!(report.disposition, AttemptDisposition::Cancelled);
     assert!(report.tree_terminated);
+    assert!(!running(child), "remaining child PID {child}");
     assert!(
-        pids.iter().all(|pid| !running(*pid)),
-        "remaining processes: {pids:?}"
+        !running(grandchild),
+        "remaining grandchild PID {grandchild}"
     );
 }
 
@@ -260,6 +264,15 @@ async fn m1_crash_and_bad_artifact_reject_completion() {
             "{options}: {report:?}"
         );
         assert!(report.tree_terminated);
+        if options["exit_after_result"] == true {
+            let EventBody::Result { artifact_path } = &report.events.last().unwrap().body else {
+                panic!("expected a result before the nonzero exit");
+            };
+            assert_eq!(fs::read(artifact_path).unwrap(), b"hinomo mock artifact\n");
+            assert!(matches!(report.disposition, AttemptDisposition::Failed {
+                ref message, ..
+            } if message == "Stage completion gate rejected the attempt"));
+        }
         assert_eq!(
             fs::read(root.path().join("synthetic-source.mp4")).unwrap(),
             b"fixture source"

@@ -779,8 +779,9 @@ fn m3b_persistence_crud_for_term_dictionary_and_translation_profile() {
     );
 }
 
+// v1.4.0 may replace the current combined-job resume policy.
 #[tokio::test]
-async fn m3b_major1_video_plus_subtitle_job_is_not_resumable_and_preserves_checkpoint() {
+async fn characterization_current_behavior_video_plus_subtitle_resume_preserves_checkpoint() {
     assert_deps();
     let root = tempfile::tempdir().unwrap();
     let source = make_av_video_source(root.path(), "major1_resume.mp4", 3);
