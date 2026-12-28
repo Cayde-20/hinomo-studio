@@ -52,8 +52,8 @@ jobs:
           python-version: '3.12'
       - name: Install and verify Python test dependencies
         run: |
-          python -m pip install av opencv-python-headless numpy
-          python -c "import av, cv2, numpy, importlib.util; assert importlib.util.find_spec('kukkiri') is None"
+          python -m pip install av opencv-python-headless numpy pillow
+          python -c "import av, cv2, numpy, PIL, importlib.util; assert importlib.util.find_spec('kukkiri') is None"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (Test-Path Env:HINOMO_PROPAINTERX_DIR) { throw 'Unexpected ProPainterX source override' }
           $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
