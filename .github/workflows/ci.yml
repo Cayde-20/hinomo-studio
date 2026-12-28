@@ -77,7 +77,7 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
           if ($install -or $useRealBin) {
-            $realBin = Get-ChildItem "$env:ChocolateyInstall\lib\ffmpeg*" -Recurse -File -Filter ffmpeg.exe |
+            $realBin = Get-ChildItem -LiteralPath $(if (Test-Path -LiteralPath (Join-Path $env:ChocolateyInstall 'lib\ffmpeg') -PathType Container) { Join-Path $env:ChocolateyInstall 'lib\ffmpeg' } else { Join-Path $env:ChocolateyInstall 'lib' }) -Recurse -File -Filter ffmpeg.exe |
               Where-Object {
                 $probe = Get-Item (Join-Path $_.DirectoryName 'ffprobe.exe') -ErrorAction SilentlyContinue
                 $_.Length -gt 1MB -and $probe.Length -gt 1MB
