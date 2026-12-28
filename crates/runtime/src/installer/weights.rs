@@ -783,8 +783,10 @@ mod tests {
         assert_eq!(
             installer
                 .resolve_engine_folder(LTX, EngineFolderKind::Weights)
+                .unwrap()
+                .canonicalize()
                 .unwrap(),
-            repo
+            repo.canonicalize().unwrap()
         );
         let lock = installer.lock_engine(LTX).unwrap();
         assert!(matches!(
@@ -861,8 +863,10 @@ mod tests {
         assert_eq!(
             installer
                 .resolve_engine_folder(id, EngineFolderKind::Weights)
+                .unwrap()
+                .canonicalize()
                 .unwrap(),
-            external
+            external.canonicalize().unwrap()
         );
         assert!(matches!(
             installer.clear_managed_weights(id),

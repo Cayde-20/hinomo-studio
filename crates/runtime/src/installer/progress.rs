@@ -581,8 +581,10 @@ time.sleep(30)
         assert_eq!(
             installer
                 .resolve_engine_folder(id, EngineFolderKind::Runtime)
+                .unwrap()
+                .canonicalize()
                 .unwrap(),
-            dir
+            dir.canonicalize().unwrap()
         );
         let marker = fs::read(dir.join(MARKER_FILE)).unwrap();
         let token = CancellationToken::new();
