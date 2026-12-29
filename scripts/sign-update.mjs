@@ -24,7 +24,7 @@ function signPackage() {
   const bytes = Buffer.from(JSON.stringify({
     manifest_version: 1, product_id: "hinomo-studio", platform: "windows-x64-portable",
     version, tag: "v" + version, key_id, published_at: new Date().toISOString(),
-    min_updater_version: "1.2.3", zip_filename: basename(archive), zip_size: zip.length,
+    min_updater_version: "1.3.0", zip_filename: basename(archive), zip_size: zip.length,
     zip_sha256: digest(zip), files,
   }, null, 2) + "\n");
   const path = join(dirname(archive), "update-manifest.json");
