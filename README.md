@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a></p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/Version-v1.2.0-2563eb">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v1.2.2-2563eb">
   <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-16804b">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078d4">
   <img alt="GPU" src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-76b900">
@@ -55,7 +55,7 @@ Use Windows 11 x64 with an NVIDIA CUDA GPU and driver and Microsoft Edge WebView
 1. Download the ZIP and its `.sha256` file into the same folder. Run the following in PowerShell and continue only if it prints `True`.
 
 ```powershell
-$zip = 'HinomoStudio-v1.2.0-windows-x64-portable.zip'
+$zip = 'HinomoStudio-v1.2.2-windows-x64-portable.zip'
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 (Get-Content -LiteralPath "$zip.sha256" -Raw).TrimEnd() -ceq "$hash  $zip"
 ```
@@ -160,13 +160,15 @@ Hinomo Studio/
 |   |-- M6-RELEASE-CHECKLIST.md
 |   |-- RELEASE-NOTES-v1.0.0.md
 |   |-- RELEASE-NOTES-v1.1.0.md
-|   `-- RELEASE-NOTES-v1.2.0.md
+|   `-- RELEASE-NOTES-v1.2.2.md
 |-- engines/
 |   |-- mosaic-kukkiri-kiyo-ltx-v12/
 |   |-- mosaic-kukkiri-kiyo-v4/
 |   |-- sdk/
+|   |   |-- cli_progress.py
 |   |   |-- hinomo_ipc.py
 |   |   |-- seedvr2_runner.py
+|   |   |-- test_cli_progress.py
 |   |   |-- test_watermark_detect.py
 |   |   |-- upscale_weights.json
 |   |   `-- watermark_detect.py
@@ -268,13 +270,14 @@ Use Git, Rust/Cargo with the MSVC toolchain, Node.js and npm on Windows. Activat
 ```powershell
 Push-Location apps/desktop
 npm.cmd ci
-node --experimental-strip-types --test src/lib/__tests__/*.test.ts
+npm.cmd test
 npm.cmd run build
 npx.cmd astryx doctor --built dist
 Pop-Location
 $env:HINOMO_PYTHON = (Get-Command python).Source
-python -m unittest discover -s engines/sdk -p "test_watermark_detect.py" -v
-python scripts/check-runtime-notices.py
+python -B -m unittest discover -s engines/sdk -p "test_*.py" -v
+python -B scripts/check-runtime-notices.py
+$env:HINOMO_STRICT_TESTS = "1"
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
@@ -287,15 +290,15 @@ Build the ZIP from the repository root. The [packaging script](scripts/package-p
 powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 ```
 
-The script remaps build paths, scans for local paths and account names, checks the 33-file allowlist, extracts the archive and verifies SHA-256.
+The script remaps build paths, scans for local paths and account names, checks the 34-file allowlist, extracts the archive and verifies SHA-256.
 
 ## Verification Scope & Platform Support
 
-The Windows 11 test system used an NVIDIA RTX 5070 Ti with 16 GB of VRAM. The recorded GUI checks covered standalone startup without a console window, language switching, help and tooltips, GPU detection and presets, engine visibility and license prompts, media loading and Split Compare, and a short export with audio playback.
+The automated suite covers 40 Node tests (`npm test`), 32 Python SDK tests (`test_*.py`) and 284 Windows Rust tests. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` runs 261 Rust tests without a GPU. The optional `verify-portable-zip` job checks the release archive. The optional `verify-real-gpu` job runs 22 NVENC tests and one LaMa CUDA end-to-end test.
 
-GUI cancellation during processing, the complete private-mode flow and the power countdown and cancellation have automated coverage only. The ignored `m2_e2e_real_lama` test and Linux CUDA execution remain unverified. Linux compatibility is structural.
+In the [CI run for base commit 93d72db](https://github.com/Cayde-20/hinomo-studio/actions/runs/52308920599), `verify-core` passed and both optional jobs were skipped. Local v1.2.2 verification passed 283 Rust tests and ignored the real-model test. Manual GUI interaction, the actual download of roughly 17 GB of LTX-2.5 weights and Linux CUDA execution remain unverified for this package.
 
-[Release notes](docs/RELEASE-NOTES-v1.2.0.md) · [Verification checklist](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA guide](docs/LINUX-CUDA-COMPAT.md)
+[Release notes](docs/RELEASE-NOTES-v1.2.2.md) · [Verification checklist](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA guide](docs/LINUX-CUDA-COMPAT.md)
 
 ## License & Third-Party Notices
 
