@@ -13,7 +13,7 @@ The audit covered the Windows x64 build of `hinomo-desktop` with the `custom-pro
 | Fonts | 8 Figtree WOFF2 files | SIL Open Font License 1.1 |
 | Native Windows components | WebView2 static loader | Covered by a separate notice for the Microsoft SDK component. |
 
-The Rust and npm package declarations list 0 GPL, 0 AGPL, and 0 proprietary licenses. One Rust runtime crate, `option-ext 0.2.0`, uses MPL-2.0, which applies copyleft at the file level. The other 203 Rust crates, the 14 independent npm modules, and `styleq` each offer at least one permissive license. `OR` indicates a choice of licenses. `AND` means all listed terms apply together. These counts reflect package dependencies. The number of symbols retained by the linker is a separate measure.
+The Rust and npm package declarations list 0 GPL, 0 AGPL, and 0 proprietary licenses. One Rust runtime crate, `option-ext 0.2.0`, uses MPL-2.0, which applies copyleft at the file level. The other 214 Rust crates, the 14 independent npm modules, and `styleq` each offer at least one permissive license. `OR` indicates a choice of licenses. `AND` means all listed terms apply together. These counts reflect package dependencies. The number of symbols retained by the linker is a separate measure.
 
 ### Rust
 
