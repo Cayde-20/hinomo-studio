@@ -274,6 +274,7 @@ fn windows_health_commit_rollback_partial_and_hung_child() {
             Transaction::load(&root, &home).unwrap().unwrap().phase,
             expected
         );
+        assert_eq!(root.join(transaction::MARKER).exists(), mode == "hang");
         assert_eq!(dir.join("backup").exists(), mode == "hang");
         if expected == Phase::RolledBack {
             assert_eq!(
@@ -663,6 +664,7 @@ fn pending_health_requires_helper_target_and_commit() {
         tx.tag = format!("v{CURRENT}");
         tx.new = tx.old.clone();
         tx.old = vec![entry(EXE, b"older executable")];
+        tx.transition(Phase::Applying).unwrap();
         tx.transition(Phase::PendingHealth).unwrap();
         directory(&tx.dir()).unwrap();
         let helper = tx.dir().join(EXE);
@@ -682,4 +684,161 @@ fn pending_health_requires_helper_target_and_commit() {
             String::from_utf8_lossy(&result.stderr)
         );
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn moved_install_blocks_incomplete_updates_and_accepts_verified_completion() {
+    use Phase::*;
+    let exe = std::env::current_exe().unwrap();
+    let user = ["portable.txt", "data/jobs", "extra.txt", "engines/local.py"];
+    if let Ok(expected) = std::env::var("HINOMO_TEST_MOVED") {
+        let root = exe.parent().unwrap();
+        let start = startup();
+        let confirmation = health();
+        if expected == "blocked" {
+            assert!(
+                matches!(start, Err(Recovery)),
+                "startup {start:?}, health {confirmation:?}"
+            );
+            assert_eq!(confirmation, Err(Recovery));
+        } else {
+            assert!(start.unwrap().is_some());
+            confirmation.unwrap();
+        }
+        for name in user {
+            assert_eq!(fs::read(root.join(name)).unwrap(), b"user");
+        }
+        return;
+    }
+    for phase in [Applying, RecoveryRequired, Committed, RolledBack] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("install");
+        let local = tmp.path().join("local");
+        let home = local
+            .join("HinomoStudioUpdater")
+            .join(hash(root.as_os_str().as_encoded_bytes()));
+        for (path, _, _) in OWNED {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(path);
+            create(&root.join(path), &fs::read(source).unwrap()).unwrap();
+        }
+        for name in user {
+            create(&root.join(name), b"user").unwrap();
+        }
+        let app = root.join(EXE);
+        fs::copy(&exe, &app).unwrap();
+        let owned = inventory(&app).unwrap();
+        assert_eq!(owned.len(), 34);
+        let mut tx = Transaction::begin(&root, &home, TAG, owned.clone()).unwrap();
+        tx.new = owned.clone();
+        for e in tx
+            .new
+            .iter_mut()
+            .filter(|e| e.path.starts_with("engines/"))
+            .take(11)
+        {
+            *e = entry(&e.path, b"replacement");
+        }
+        tx.transition(Applying).unwrap();
+        let replacement = hash(b"replacement");
+        for e in tx.new.iter().filter(|e| e.sha256 == replacement) {
+            tx.changed.push(e.path.clone());
+            tx.save().unwrap();
+            fs::write(root.join(&e.path), b"replacement").unwrap();
+        }
+        assert_eq!(tx.changed.len(), 11);
+        match phase {
+            Applying => {}
+            RecoveryRequired => tx.transition(RecoveryRequired).unwrap(),
+            Committed => {
+                tx.transition(PendingHealth).unwrap();
+                tx.transition(Committed).unwrap();
+            }
+            RolledBack => {
+                for e in &owned {
+                    if tx.changed.contains(&e.path) {
+                        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+                            .join("../..")
+                            .join(&e.path);
+                        fs::copy(source, root.join(&e.path)).unwrap();
+                    }
+                }
+                tx.transition(RolledBack).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let moved = tmp.path().join("renamed");
+        fs::rename(&root, &moved).unwrap();
+        let blocked = matches!(phase, Applying | RecoveryRequired);
+        let result=Command::new(moved.join(EXE)).current_dir(&moved)
+            .args(["--exact","portable::tests::moved_install_blocks_incomplete_updates_and_accepts_verified_completion","--nocapture"])
+            .env("LOCALAPPDATA",&local).env("HINOMO_TEST_MOVED",if blocked{"blocked"}else{"ready"})
+            .output().unwrap();
+        assert!(
+            result.status.success(),
+            "{phase:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(moved.join(transaction::MARKER).exists(), blocked);
+        for name in user {
+            assert_eq!(fs::read(moved.join(name)).unwrap(), b"user");
+        }
+    }
+}
+
+#[test]
+fn pending_marker_must_match_the_journal_and_never_replace_user_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("install");
+    let home = tmp.path().join("journal");
+    let marker = root.join(transaction::MARKER);
+    create(&root.join(EXE), b"desktop").unwrap();
+    let mut tx = Transaction::begin(&root, &home, TAG, vec![entry(EXE, b"desktop")]).unwrap();
+    tx.new = tx.old.clone();
+    create(&marker, b"user").unwrap();
+    assert!(tx.transition(Phase::Applying).is_err());
+    assert_eq!(fs::read(&marker).unwrap(), b"user");
+    assert!(matches!(
+        ordinary_start(&root, &home, &keys()),
+        Err(Recovery)
+    ));
+    fs::remove_file(&marker).unwrap();
+    tx.transition(Phase::Applying).unwrap();
+    tx.transition(Phase::PendingHealth).unwrap();
+    let valid = fs::read(&marker).unwrap();
+    for field in ["transaction_id", "target_tag", "updater_home_id"] {
+        let mut data: serde_json::Value = serde_json::from_slice(&valid).unwrap();
+        data[field] = "mismatch".into();
+        let bytes = serde_json::to_vec(&data).unwrap();
+        fs::write(&marker, &bytes).unwrap();
+        assert!(matches!(
+            ordinary_start(&root, &home, &keys()),
+            Err(Recovery)
+        ));
+        assert!(matches!(
+            Transaction::load_for_start(&root, &home),
+            Err(Recovery)
+        ));
+        assert_eq!(tx.transition(Phase::Committed), Err(Recovery));
+        assert_eq!(fs::read(&marker).unwrap(), bytes);
+    }
+    fs::write(&marker, b"{").unwrap();
+    assert!(matches!(
+        ordinary_start(&root, &home, &keys()),
+        Err(Recovery)
+    ));
+    fs::remove_file(&marker).unwrap();
+    assert!(matches!(
+        Transaction::load_for_start(&root, &home),
+        Err(Recovery)
+    ));
+    fs::write(&marker, valid).unwrap();
+    fs::write(root.join(EXE), b"modified").unwrap();
+    assert_eq!(tx.transition(Phase::Committed), Err(Conflict));
+    assert!(marker.is_file());
+    fs::write(root.join(EXE), b"desktop").unwrap();
+    tx.transition(Phase::Committed).unwrap();
+    assert!(!marker.exists());
 }

@@ -363,13 +363,20 @@ fn health_id() -> Result<Option<String>> {
 
 pub fn startup() -> Result<Option<fs::File>> {
     let exe = std::env::current_exe()?;
-    if exe.file_name().is_none_or(|n| n != EXE) {
+    let parent = exe.parent().ok_or(Recovery)?;
+    if exe.file_name().is_none_or(|n| n != EXE)
+        || parent.ends_with("target/debug")
+        || parent.ends_with("target/release")
+    {
+        if inspect(&parent.join(transaction::MARKER))
+            .map_err(|_| Recovery)?
+            .is_some()
+        {
+            return Err(Recovery);
+        }
         return Ok(None);
     }
-    let (root, home) = match locations(&exe) {
-        Err(Manual) => return Ok(None),
-        r => r?,
-    };
+    let (root, home) = locations(&exe)?;
     if let Some(id) = health_id()? {
         pending_target(&root, &home, &id, CURRENT)?;
         return Ok(None);
@@ -393,7 +400,7 @@ fn ordinary_start(
     trusted: &BTreeMap<String, String>,
 ) -> Result<fs::File> {
     let lease = lock(home, "running.lock", true)?;
-    let Some(tx) = Transaction::load(root, home).map_err(|_| Recovery)? else {
+    let Some(tx) = Transaction::load_for_start(root, home)? else {
         return Ok(lease);
     };
     match tx.phase {
@@ -403,9 +410,7 @@ fn ordinary_start(
             drop(lease);
             let _update = lock(home, "update.lock", false)?;
             let exclusive = lock(home, "running.lock", false)?;
-            let mut current = Transaction::load(root, home)
-                .map_err(|_| Recovery)?
-                .ok_or(Recovery)?;
+            let mut current = Transaction::load_for_start(root, home)?.ok_or(Recovery)?;
             if current.id != tx.id || current.phase != tx.phase {
                 return Err(Recovery);
             }
@@ -419,6 +424,7 @@ fn ordinary_start(
         Phase::Committed | Phase::RolledBack => {
             let owned = inventory(&root.join(EXE))?;
             ownership(root, &owned, &[]).map_err(|_| Recovery)?;
+            tx.clear_completed_marker()?;
             Ok(lease)
         }
         _ => Ok(lease),
@@ -426,7 +432,7 @@ fn ordinary_start(
 }
 
 fn pending_target(root: &Path, home: &Path, id: &str, current: &str) -> Result<Transaction> {
-    let tx = Transaction::load(root, home)?.ok_or(Recovery)?;
+    let tx = Transaction::load_for_start(root, home)?.ok_or(Recovery)?;
     if tx.phase != Phase::PendingHealth
         || tx.id != id
         || tx.tag != format!("v{current}")
@@ -482,11 +488,11 @@ fn confirm_target(root: &Path, home: &Path, id: &str, current: &str) -> Result<(
     for _ in 0..200 {
         match lock(home, "running.lock", true) {
             Ok(lease) => {
-                if !Transaction::load(root, home)?
-                    .is_some_and(|state| state.phase == Phase::Committed && state.id == tx.id)
-                {
+                let state = Transaction::load_for_start(root, home)?.ok_or(Recovery)?;
+                if state.phase != Phase::Committed || state.id != tx.id {
                     return Err(Recovery);
                 }
+                state.clear_completed_marker()?;
                 static LEASE: std::sync::OnceLock<fs::File> = std::sync::OnceLock::new();
                 let _ = LEASE.set(lease);
                 retire_helper(&tx);

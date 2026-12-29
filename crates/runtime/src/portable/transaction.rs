@@ -16,6 +16,28 @@ pub(super) enum Phase {
 }
 use Phase::*;
 
+pub(super) const MARKER: &str = ".hinomo-update-pending.json";
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct PendingMarker {
+    transaction_id: String,
+    target_tag: String,
+    updater_home_id: String,
+}
+
+impl PendingMarker {
+    fn read(root: &Path) -> Result<Option<Self>> {
+        let path = root.join(MARKER);
+        if inspect(&path).map_err(|_| Recovery)?.is_none() {
+            return Ok(None);
+        }
+        serde_json::from_slice(&read(&path, 4096).map_err(|_| Recovery)?)
+            .map(Some)
+            .map_err(|_| Recovery)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Transaction {
@@ -48,6 +70,57 @@ fn replace(path: &Path, bytes: &[u8], exists: bool) -> Result<()> {
 }
 
 impl Transaction {
+    fn marker(&self) -> Result<PendingMarker> {
+        Ok(PendingMarker {
+            transaction_id: self.id.clone(),
+            target_tag: self.tag.clone(),
+            updater_home_id: self
+                .home
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or(Recovery)?
+                .into(),
+        })
+    }
+    fn require_marker(&self) -> Result<()> {
+        if PendingMarker::read(&self.root)? != Some(self.marker()?) {
+            return Err(Recovery);
+        }
+        Ok(())
+    }
+    pub(super) fn clear_completed_marker(&self) -> Result<()> {
+        if !matches!(self.phase, Committed | RolledBack) {
+            return Err(Recovery);
+        }
+        if let Some(found) = PendingMarker::read(&self.root)? {
+            if found != self.marker()? {
+                return Err(Recovery);
+            }
+            fs::remove_file(self.root.join(MARKER)).map_err(|_| Recovery)?;
+        }
+        Ok(())
+    }
+    pub(super) fn load_for_start(root: &Path, home: &Path) -> Result<Option<Self>> {
+        let journal = Self::load(root, home).map_err(|_| Recovery)?;
+        if let Some(marker) = PendingMarker::read(root)? {
+            let tx = journal.as_ref().ok_or(Recovery)?;
+            if marker != tx.marker()?
+                || !matches!(
+                    tx.phase,
+                    Applying | PendingHealth | RecoveryRequired | Committed | RolledBack
+                )
+            {
+                return Err(Recovery);
+            }
+        } else if journal
+            .as_ref()
+            .is_some_and(|tx| matches!(tx.phase, Applying | PendingHealth))
+        {
+            return Err(Recovery);
+        }
+        Ok(journal)
+    }
+
     pub fn load(root: &Path, home: &Path) -> Result<Option<Self>> {
         let path = home.join("transaction.json");
         if inspect(&path)?.is_none() {
@@ -60,6 +133,9 @@ impl Transaction {
         Ok(Some(tx))
     }
     pub fn begin(root: &Path, home: &Path, tag: &str, old: Vec<Entry>) -> Result<Self> {
+        if inspect(&root.join(MARKER)).map_err(|_| Recovery)?.is_some() {
+            return Err(Recovery);
+        }
         let v = release(tag)?;
         let mut highest = CURRENT.to_owned();
         let mut rejected = None;
@@ -110,8 +186,29 @@ impl Transaction {
         }
     }
     pub fn transition(&mut self, phase: Phase) -> Result<()> {
+        match phase {
+            Applying => {
+                let bytes = serde_json::to_vec(&self.marker()?).map_err(|_| Failed)?;
+                replace(&self.root.join(MARKER), &bytes, false)?;
+            }
+            PendingHealth => self.require_marker()?,
+            Committed | RolledBack => {
+                self.require_marker()?;
+                let installed = if phase == Committed {
+                    &self.new
+                } else {
+                    &self.old
+                };
+                ownership(&self.root, installed, &[])?;
+            }
+            _ => {}
+        }
         self.phase = phase;
-        self.save()
+        self.save()?;
+        if matches!(phase, Committed | RolledBack) {
+            self.clear_completed_marker()?;
+        }
+        Ok(())
     }
     pub fn verify_again(
         &self,
