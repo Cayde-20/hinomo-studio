@@ -1,5 +1,6 @@
 use super::SchedulerError;
 use crate::supervisor::AttemptReport;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -20,14 +21,14 @@ struct GateState {
     next: u64,
     waiting: Vec<Waiter>,
 }
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Default)]
 enum GpuBlock {
     #[default]
     Ready,
     LocalTimeout {
         resume_requested: bool,
     },
-    TreeUnconfirmed,
+    TreeUnconfirmed(PathBuf),
 }
 struct Waiter {
     id: u64,
@@ -55,6 +56,29 @@ pub(super) struct GpuLease {
     pub(super) recovering: bool,
 }
 impl GpuLease {
+    pub(super) async fn wait_encoder(
+        &self,
+        child: &mut tokio::process::Child,
+        workspace: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<std::process::ExitStatus, SchedulerError> {
+        let status = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                let _ = child.start_kill();
+                crate::supervisor::wait_child(child.wait(), std::time::Duration::from_secs(5)).await
+                    .map(|_| None)
+            }
+            result = child.wait() => result.map(Some).map_err(|_| crate::supervisor::SupervisorError::TreeTermination),
+        };
+        status
+            .map_err(|_| {
+                self.gate.block_tree(workspace);
+                SchedulerError::GpuUnavailable
+            })?
+            .ok_or(SchedulerError::Cancelled)
+    }
+
     pub(super) fn confirm_recovered(&mut self) {
         if self.recovering {
             let mut state = self.gate.state.lock().unwrap();
@@ -82,25 +106,44 @@ impl Drop for GpuLease {
 impl GpuGate {
     pub(super) fn accept_attempt(
         &self,
+        workspace: &Path,
         report: Result<AttemptReport, crate::supervisor::SupervisorError>,
     ) -> Result<AttemptReport, SchedulerError> {
         match report {
-            Ok(report) => Ok(report),
-            Err(crate::supervisor::SupervisorError::TreeTermination) => {
-                self.block_tree();
+            Ok(report) if report.tree_terminated => Ok(report),
+            Ok(_) | Err(crate::supervisor::SupervisorError::TreeTermination) => {
+                self.block_tree(workspace);
                 Err(SchedulerError::GpuUnavailable)
             }
             Err(_) => Err(SchedulerError::StageFailed),
         }
     }
 
-    pub(super) fn block_tree(&self) {
-        self.state.lock().unwrap().blocked = GpuBlock::TreeUnconfirmed;
+    pub(super) fn check_tree(&self) -> Result<(), SchedulerError> {
+        if matches!(
+            self.state.lock().unwrap().blocked,
+            GpuBlock::TreeUnconfirmed(_)
+        ) {
+            return Err(SchedulerError::GpuUnavailable);
+        }
+        Ok(())
+    }
+
+    pub(super) fn must_preserve(&self, workspace: &Path) -> bool {
+        matches!(&self.state.lock().unwrap().blocked, GpuBlock::TreeUnconfirmed(path) if path == workspace)
+    }
+
+    pub(super) fn block_tree(&self, workspace: &Path) {
+        eprintln!(
+            "engine termination unconfirmed, GPU blocked, preserving workspace {:?}",
+            workspace.file_name()
+        );
+        self.state.lock().unwrap().blocked = GpuBlock::TreeUnconfirmed(workspace.to_owned());
         self.notify.notify_waiters();
     }
     pub(super) fn block_local_timeout(&self) {
         let mut state = self.state.lock().unwrap();
-        if state.blocked != GpuBlock::TreeUnconfirmed {
+        if !matches!(state.blocked, GpuBlock::TreeUnconfirmed(_)) {
             state.blocked = GpuBlock::LocalTimeout {
                 resume_requested: false,
             };
@@ -194,7 +237,7 @@ impl GpuGate {
                 let mut state = self.state.lock().unwrap();
                 if matches!(
                     state.blocked,
-                    GpuBlock::TreeUnconfirmed
+                    GpuBlock::TreeUnconfirmed(_)
                         | GpuBlock::LocalTimeout {
                             resume_requested: false
                         }

@@ -304,6 +304,7 @@ pub struct Supervisor {
     pub(crate) media_tools: SharedMediaTools,
     monitor: Arc<dyn GpuMonitor>,
     config: SupervisorConfig,
+    cleanup_failed_attempts: bool,
 }
 
 impl Supervisor {
@@ -311,8 +312,14 @@ impl Supervisor {
         Self {
             monitor,
             config,
+            cleanup_failed_attempts: false,
             media_tools: SharedMediaTools::default(),
         }
+    }
+
+    pub(crate) fn for_scheduler(mut self) -> Self {
+        self.cleanup_failed_attempts = true;
+        self
     }
 
     pub(crate) fn for_interactive_preview(&self) -> Self {
@@ -379,12 +386,14 @@ impl Supervisor {
             return Ok(cancelled_before_spawn(attempt_id));
         }
         let root = request.work_root.canonicalize()?;
-        let work = root.join(&attempt_id);
-        std::fs::create_dir(&work)?;
+        let mut work = tempfile::Builder::new()
+            .prefix(&attempt_id)
+            .rand_bytes(0)
+            .tempdir_in(root)?;
         request.spec.source_media =
             hinomo_core::domain::SourceMedia::new(request.spec.source_media.path().canonicalize()?)
                 .map_err(|_| SupervisorError::InvalidRequest)?;
-        request.spec.output_path = work.join(&request.spec.output_path);
+        request.spec.output_path = work.path().join(&request.spec.output_path);
         let private = request.spec.private_mode.0;
         let expected_path = request.spec.output_path.clone();
         let header = IpcHeader {
@@ -406,6 +415,8 @@ impl Supervisor {
         command.process_group(0);
         let started_at = std::time::Instant::now();
         let mut child = command.spawn()?;
+        // A live engine may still write here even if its supervising future is dropped.
+        work.disable_cleanup(true);
         let mut tree = ProcessTree::attach(&mut child).await?;
         let (invalid_tx, mut invalid_rx) = watch::channel(false);
         let stdout = child.stdout.take().ok_or(SupervisorError::InvalidRequest)?;
@@ -496,7 +507,7 @@ impl Supervisor {
         let candidate = events
             .result
             .as_deref()
-            .and_then(|path| validate_result(&work, &expected_path, path).ok());
+            .and_then(|path| validate_result(work.path(), &expected_path, path).ok());
         let result = match candidate {
             Some(artifact)
                 if artifact
@@ -524,6 +535,15 @@ impl Supervisor {
         } else {
             failed("Stage completion gate rejected the attempt")
         };
+        if self.cleanup_failed_attempts
+            && !private
+            && !matches!(disposition, AttemptDisposition::Completed(_))
+        {
+            work.disable_cleanup(false);
+            if let Err(error) = work.close() {
+                eprintln!("attempt cleanup failed id={attempt_id}: {error}");
+            }
+        }
         Ok(AttemptReport {
             attempt_id,
             disposition,

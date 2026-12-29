@@ -136,7 +136,7 @@ impl Scheduler {
         let catalog = EngineCatalog::builtin().map_err(|_| SchedulerError::InvalidJob)?;
         Ok(Self {
             inner: Arc::new(SchedulerInner {
-                supervisor,
+                supervisor: supervisor.for_scheduler(),
                 translation,
                 sqlite,
                 memory: MemoryStore::default(),
@@ -203,6 +203,7 @@ impl Scheduler {
         session: RecoverySession,
         options: SubmitOptions,
     ) -> Result<JobHandle, SchedulerError> {
+        self.inner.gpu.check_tree()?;
         let guard = self.inner.try_claim_job(&job_id)?;
         let checkpoint = session
             .inspect()?
@@ -240,7 +241,9 @@ impl Scheduler {
         let token = cancel.clone();
         let worker = tokio::spawn(async move {
             let _guard = guard;
+            let lease = inner.gpu.acquire(false, 0, &token).await?;
             let result = publish_encoded_outputs(
+                &lease,
                 &directory,
                 session.path(),
                 &video,
@@ -528,13 +531,9 @@ impl Scheduler {
             } else {
                 self.inner.supervisor.execute(attempt, cancel.clone()).await
             };
-            let report = match self.inner.accept_preview_attempt(raw_report) {
-                Ok(report) => report,
-                Err(error) => {
-                    let _ = workspace.cleanup();
-                    return Err(error);
-                }
-            };
+            let report = self
+                .inner
+                .accept_preview_attempt(&mut workspace, raw_report)?;
             if report.available_before_mb.is_some() {
                 lease.confirm_recovered();
             }
@@ -566,7 +565,17 @@ impl Scheduler {
             &cancel,
         )
         .await;
-        workspace.cleanup()?;
+        if matches!(
+            extracted,
+            Err(PipelineError::Supervisor(
+                crate::supervisor::SupervisorError::TreeTermination
+            ))
+        ) {
+            eprintln!("preview extraction termination unconfirmed, preserving workspace");
+            workspace.preserve_unconfirmed();
+        } else {
+            workspace.cleanup()?;
+        }
         if extracted.is_ok() && cancel.is_cancelled() {
             return Err(PipelineError::Cancelled);
         }
@@ -658,11 +667,15 @@ struct LocalBranch<'a> {
 impl SchedulerInner {
     fn accept_preview_attempt(
         &self,
+        workspace: &mut crate::privacy::PrivateWorkspace,
         raw_report: Result<AttemptReport, crate::supervisor::SupervisorError>,
     ) -> Result<AttemptReport, PipelineError> {
-        match self.gpu.accept_attempt(raw_report) {
+        match self.gpu.accept_attempt(workspace.path(), raw_report) {
             Ok(report) => Ok(report),
-            Err(SchedulerError::GpuUnavailable) => Err(PipelineError::GpuUnavailable),
+            Err(SchedulerError::GpuUnavailable) => {
+                workspace.preserve_unconfirmed();
+                Err(PipelineError::GpuUnavailable)
+            }
             Err(_) => Err(PipelineError::EngineFailed {
                 code: "ENGINE_CRASH".into(),
                 message: "preview Engine execution failed".into(),
@@ -693,6 +706,9 @@ impl SchedulerInner {
         user_cancel: CancellationToken,
         recovery: Option<&RecoverySession>,
     ) -> Result<JobResult, SchedulerError> {
+        if !request.stages.is_empty() || request.stt.is_some() {
+            self.gpu.check_tree()?;
+        }
         let source = request.job.source_media.path();
         let source_path = self.validate_job_path(source)?;
         let output_directory = self.validate_job_path(&request.job.output_directory)?;
@@ -1068,26 +1084,30 @@ impl SchedulerInner {
                             },
                         });
                     }
-                    let encoded = match self.prepare_output_directory(&output_directory) {
-                        Ok(directory) => {
-                            publish_encoded_outputs(
-                                &directory,
-                                &workspace,
-                                video_artifact,
-                                &source_path,
-                                &subtitle_stem,
-                                job.clip_range,
-                                recovery_meta.as_ref().is_some_and(|meta| meta.has_audio),
-                                final_encode,
-                                subtitles.original_track.as_ref(),
-                                subtitles.track.as_ref(),
-                                request.subtitle_output.as_ref(),
-                                &user_cancel,
-                            )
-                            .await
-                        }
-                        Err(error) => Err(error),
-                    };
+                    let encoded = async {
+                        let directory = self.prepare_output_directory(&output_directory)?;
+                        let lease = self
+                            .gpu
+                            .acquire(false, request.priority, &user_cancel)
+                            .await?;
+                        publish_encoded_outputs(
+                            &lease,
+                            &directory,
+                            &workspace,
+                            video_artifact,
+                            &source_path,
+                            &subtitle_stem,
+                            job.clip_range,
+                            recovery_meta.as_ref().is_some_and(|meta| meta.has_audio),
+                            final_encode,
+                            subtitles.original_track.as_ref(),
+                            subtitles.track.as_ref(),
+                            request.subtitle_output.as_ref(),
+                            &user_cancel,
+                        )
+                        .await
+                    }
+                    .await;
                     if encoded.is_ok() {
                         if let Some(tx) = &options.progress {
                             let _ = tx.send(JobProgressUpdate {
@@ -1126,6 +1146,13 @@ impl SchedulerInner {
                     failure = Some(error);
                 }
             }
+        }
+        if self.gpu.must_preserve(&workspace) {
+            if let Some(mut private) = private_workspace.take() {
+                private.preserve_unconfirmed();
+            }
+            state = JobState::Failed;
+            failure = Some(SchedulerError::GpuUnavailable);
         }
         let stored = if job.private_mode.0 {
             self.memory.finish(&job.id)
@@ -1224,7 +1251,10 @@ impl SchedulerInner {
         if let Some(handle) = forwarder {
             let _ = handle.await;
         }
-        let report = self.gpu.accept_attempt(raw_report).map_err(|e| (e, None))?;
+        let report = self
+            .gpu
+            .accept_attempt(workspace, raw_report)
+            .map_err(|e| (e, None))?;
         if report.available_before_mb.is_some() {
             lease.confirm_recovered();
         }
@@ -1399,7 +1429,7 @@ impl SchedulerInner {
                     if let Some(handle) = forwarder {
                         let _ = handle.await;
                     }
-                    let mut report = self.gpu.accept_attempt(report)?;
+                    let mut report = self.gpu.accept_attempt(workspace, report)?;
                     if report.available_before_mb.is_some() {
                         lease.confirm_recovered();
                     }
@@ -1413,6 +1443,7 @@ impl SchedulerInner {
                             }
                             let verified = if nvenc {
                                 let encoded = encode_checkpoint(
+                                    &lease,
                                     &self.supervisor.media_tools.get(),
                                     workspace,
                                     &verified,
@@ -1781,6 +1812,7 @@ fn spawn_progress_forwarder(
 }
 
 async fn encode_checkpoint(
+    lease: &gpu::GpuLease,
     tools: &MediaTools,
     workspace: &Path,
     source: &ValidatedArtifact,
@@ -1804,14 +1836,7 @@ async fn encode_checkpoint(
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()?;
-        let status = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                child.kill().await?;
-                return Err(SchedulerError::Cancelled);
-            }
-            status = child.wait() => status?,
-        };
+        let status = lease.wait_encoder(&mut child, workspace, cancel).await?;
         if !status.success() {
             return Err(SchedulerError::StageFailed);
         }
@@ -1822,7 +1847,7 @@ async fn encode_checkpoint(
         Ok(artifact)
     }
     .await;
-    if result.is_err() {
+    if result.is_err() && !matches!(result, Err(SchedulerError::GpuUnavailable)) {
         let _ = fs::remove_file(path);
     }
     result
@@ -1830,6 +1855,7 @@ async fn encode_checkpoint(
 
 #[allow(clippy::too_many_arguments)]
 async fn publish_encoded_outputs(
+    lease: &gpu::GpuLease,
     directory: &Path,
     workspace: &Path,
     video: &ValidatedArtifact,
@@ -1946,35 +1972,19 @@ async fn publish_encoded_outputs(
             return Err(error.into());
         }
     };
-    let status = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            let _ = fs::remove_file(&destination);
-            if let Some(temp) = &temp_mux_srt {
-                let _ = fs::remove_file(temp);
-            }
-            for artifact in &subtitle_artifacts {
-                let _ = fs::remove_file(&artifact.path);
-            }
-            return Err(SchedulerError::Cancelled);
-        }
-        status = child.wait() => status,
-    };
+    let status = lease.wait_encoder(&mut child, workspace, cancel).await;
+    if matches!(status, Err(SchedulerError::GpuUnavailable)) {
+        return Err(SchedulerError::GpuUnavailable);
+    }
     if let Some(temp) = &temp_mux_srt {
         let _ = fs::remove_file(temp);
     }
-    let status = match status {
-        Ok(status) => status,
-        Err(error) => {
-            let _ = fs::remove_file(&destination);
-            for artifact in &subtitle_artifacts {
-                let _ = fs::remove_file(&artifact.path);
-            }
-            return Err(error.into());
+    let status = status.inspect_err(|_| {
+        let _ = fs::remove_file(&destination);
+        for artifact in &subtitle_artifacts {
+            let _ = fs::remove_file(&artifact.path);
         }
-    };
+    })?;
     if !status.success() {
         let _ = fs::remove_file(&destination);
         for artifact in &subtitle_artifacts {
