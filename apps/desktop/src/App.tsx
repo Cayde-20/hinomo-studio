@@ -204,8 +204,8 @@ function AppView({ startup }: { startup: PortableStartup }) {
       operations.push(pending);
     }
   }
-  const portable = usePortableUpdate(appUpdate, privateMode,
-    appChecking || hasActiveJob || operations.length > 0 || isInstallingFfmpeg || countdown !== null, startup);
+  const portable = usePortableUpdate(appUpdate, privateMode, appChecking,
+    hasActiveJob || operations.length > 0 || isInstallingFfmpeg || countdown !== null, startup);
   const operationProps = { operations, cancelling, onCancelling };
 
   const clearPendingInstall = (engineId: string) => {
@@ -475,7 +475,7 @@ function AppView({ startup }: { startup: PortableStartup }) {
         }
       >
         <VStack height="100%" gap={0}>
-          <AppUpdateBanner update={appUpdate} onDismiss={onDismissAppUpdate} portable={portable} busy={appChecking || portable.running} />
+          <AppUpdateBanner onDismiss={onDismissAppUpdate} portable={portable} busy={appChecking || portable.running} />
           {!portable.recovery && route !== "engines" && ffmpegStatus && !ffmpegStatus.available && (
             <Banner
               status="warning"
@@ -562,8 +562,8 @@ function AppView({ startup }: { startup: PortableStartup }) {
               setActiveCategory={category => setSettings({ category })}
               initialEngineId={settings.engineId}
               privateMode={privateMode}
-              appUpdate={appUpdate}
-              appChecking={appChecking || portable.running}
+              appUpdate={portable.release}
+              appChecking={appChecking}
               portable={portable}
               onCheckAppUpdate={onCheckAppUpdate}
               onAutoCheckChange={enabled => setAppUpdate(previous =>

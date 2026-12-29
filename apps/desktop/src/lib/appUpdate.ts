@@ -56,3 +56,28 @@ export async function checkPortableStartup(confirm: () => Promise<void>): Promis
 export function showRecoveryNotice(startup: PortableStartup, status?: PortableStatus | null) {
   return startup === "recovery" || status === "recovery";
 }
+
+export interface PortableAttempt {
+  update: AppUpdate;
+  status: PortableStatus;
+  running: boolean;
+}
+
+export function portableView(
+  update: AppUpdate | null,
+  attempt: PortableAttempt | null,
+  status: PortableStatus | null,
+  checking: boolean,
+  busy: boolean,
+) {
+  const release = attempt?.update ?? update;
+  const banner = attempt?.update ?? (shouldShowAppUpdateBanner(update) ? update : null);
+  const running = attempt?.running ?? false;
+  const visibleStatus = attempt?.status ?? (busy ? "busy" : status);
+  return {
+    release, banner, running,
+    status: checking && visibleStatus === "busy" ? null : visibleStatus,
+    awaitingConfirmation: !!attempt && !running,
+    disabled: checking || busy || running,
+  };
+}

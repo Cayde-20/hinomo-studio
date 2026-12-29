@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkPortableStartup, showRecoveryNotice, portableAction, portableFailure, appUpdateResult, appVersionLabel, currentAppVersionLabel, sessionDismissal, shouldShowAppUpdateBanner } from "../appUpdate.ts";
+import { portableView, checkPortableStartup, showRecoveryNotice, portableAction, portableFailure, appUpdateResult, appVersionLabel, currentAppVersionLabel, sessionDismissal, shouldShowAppUpdateBanner } from "../appUpdate.ts";
 import { checkAppUpdate, dismissAppUpdate, openAppRelease } from "../tauriBridge.ts";
 import type { AppUpdate } from "../types.ts";
 
@@ -77,4 +77,35 @@ test("Startup recovery survives up-to-date and unavailable release reports", asy
   assert.equal(portableAction(showRecoveryNotice(startup) ? "recovery" : "ready"), null);
   assert.equal(showRecoveryNotice("ready", "recovery"), true);
   assert.equal(showRecoveryNotice("ready", "ready"), false);
+});
+
+test("Rechecking an app release disables actions without reporting active work", async () => {
+  const update: AppUpdate = { ...await checkAppUpdate(false, false), status: "update_available", latest_tag: "v1.3.0" };
+  const checking = portableView(update, null, "ready", true, false);
+  assert.equal(checking.disabled, true);
+  assert.equal(checking.status, "ready");
+  assert.equal(checking.banner, update);
+  assert.equal(portableView(update, null, "busy", true, false).status, null);
+  assert.equal(portableView(update, null, "ready", false, true).status, "busy");
+  assert.equal(portableView(update, null, "ready", false, false).disabled, false);
+});
+
+test("A dismissed release keeps its progress and failure banner until acknowledged", async () => {
+  const update: AppUpdate = { ...await checkAppUpdate(false, false), status: "dismissed", latest_tag: "v1.3.0" };
+  assert.equal(portableView(update, null, "ready", false, false).banner, null);
+  for (const status of ["downloading", "verifying", "preparing"] as const) {
+    const progress = portableView(update, { update, status, running: true }, null, false, false);
+    assert.equal(progress.banner, update);
+    assert.equal(progress.status, status);
+    assert.equal(progress.awaitingConfirmation, false);
+    assert.equal(progress.disabled, true);
+  }
+  const attempt = { update, status: "network" as const, running: false };
+  for (const report of [update, null, { ...update, status: "up_to_date" as const }]) {
+    const failed = portableView(report, attempt, null, false, true);
+    assert.equal(failed.banner, update);
+    assert.equal(failed.status, "network");
+    assert.equal(failed.awaitingConfirmation, true);
+  }
+  assert.equal(portableView(update, null, null, false, false).banner, null);
 });

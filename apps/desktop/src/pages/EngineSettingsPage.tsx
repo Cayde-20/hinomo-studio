@@ -338,7 +338,7 @@ function EngineSettingsContent({
   const hasNewAppVersion = appUpdate?.status === "update_available" || appUpdate?.status === "dismissed";
   const appStatus = hasNewAppVersion
     ? t("appNewVersion").replace("{version}", appVersionLabel(appUpdate.latest_version)) +
-      (appUpdate.status === "dismissed" ? ` · ${t("appUpdateDismissed")}` : "")
+      (appUpdate.status === "dismissed" && !portable.running && !portable.awaitingConfirmation ? ` · ${t("appUpdateDismissed")}` : "")
     : t(appUpdate?.status === "up_to_date" ? "appUpToDate" : "appUpdateUnavailable");
   const [report, setReport] = useState<UpdateReport | null>(null);
   const [checking, setChecking] = useState(false);
@@ -1090,7 +1090,7 @@ function EngineSettingsContent({
                     <Text>Hinomo Studio {currentAppVersionLabel(appUpdate)}</Text>
                     <Text type="supporting">{appStatus}</Text>
                     <Button size="sm" variant="secondary" label={t("checkAppUpdate")}
-                      isLoading={appChecking} isDisabled={!isTauriRuntime() || appChecking || checking}
+                      isLoading={appChecking} isDisabled={!isTauriRuntime() || appChecking || checking || portable.running}
                       onClick={onCheckAppUpdate} />
                     {hasNewAppVersion && <PortableUpdate control={portable} />}
                   </HStack>
@@ -1099,7 +1099,7 @@ function EngineSettingsContent({
                       label={t("checkUpdates")} isLoading={checking} isDisabled={!isTauriRuntime() || checking}
                       onClick={() => void updateReport(checkEngineUpdates(privateMode, true))} />
                     <Switch label={t("autoCheckUpdates")} value={!privateMode && (appUpdate?.auto_check_updates ?? report?.auto_check_updates ?? true)}
-                      isDisabled={privateMode || checking || appChecking || !isTauriRuntime()}
+                      isDisabled={privateMode || checking || appChecking || portable.running || !isTauriRuntime()}
                       onChange={enabled => void updateReport(setAutoCheckUpdates(enabled))} />
                     <Switch label={t("showPlanned")} value={showPlanned} onChange={setShowPlanned} />
                   </HStack>
