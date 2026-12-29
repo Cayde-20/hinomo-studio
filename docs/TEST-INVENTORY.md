@@ -1,14 +1,14 @@
 # Hinomo Studio 테스트 인벤토리
 
-v1.3.0 서명 기반 포터블 교체 작업본(기준 `da06575`)의 Windows Rust 테스트는 308건이다. 엄격 모드에서 GPU 없는 필터로 285건, 별도 NVENC 실행으로 22건을 확인한다. 필터 없는 `cargo test --workspace --locked`는 두 계층을 함께 실행하고 실모델 1건을 무시한다.
+v1.3.0 포터블 교체 및 자원 안정성 수정본(기준 `cbf342f`)의 Windows Rust 테스트는 311건이다. 엄격 모드에서 GPU 없는 필터로 288건, 별도 NVENC 실행으로 22건을 확인한다. 필터 없는 `cargo test --workspace --locked`는 두 계층을 함께 실행하고 실모델 1건을 무시한다.
 
 | 대상 | GPU 없는 CI 필수 | NVENC 하드웨어 | 실 CUDA 모델 | 합계 |
 | --- | ---: | ---: | ---: | ---: |
 | `crates/core` | 26 | 0 | 0 | 26 |
 | `crates/media` | 16 | 3 | 0 | 19 |
-| `crates/runtime` | 191 | 8 | 0 | 199 |
+| `crates/runtime` | 194 | 8 | 0 | 202 |
 | `apps/desktop/src-tauri` | 52 | 11 | 1 | 64 |
-| 합계 | 285 | 22 | 1 | 308 |
+| 합계 | 288 | 22 | 1 | 311 |
 
 ## CI 실행 계약
 
@@ -332,11 +332,14 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L217) | 단위 | 1 | `confirmed_lease_drop_allows_next_gpu_job` |
 | [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L233) | 통합 | 1 | `uncertain_lease_blocks_gpu_but_completes_cpu_subtitles` |
 | [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L299) | 통합 | 1 | `failed_attempt_cleans_only_owned_files_and_uncertain_preview_is_preserved` |
-| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L108) | 통합 | 1 | `missing_output_uses_existing_ancestor_without_creating_it` |
-| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L117) | 단위 | 1 | `shared_volume_sums_shares_and_separate_volumes_check_each_once` |
-| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L132) | 단위 | 1 | `subtitles_for_large_input_need_only_the_fixed_floor` |
-| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L138) | 단위 | 1 | `unknown_volume_space_never_blocks_execution` |
-| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L149) | 단위 | 1 | `exhausted_volumes_block_subtitles_and_video` |
+| [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L353) | 통합 | 1 | `restored_gpu_wait_cancellation_discards_private_video_and_preserves_source` |
+| [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L433) | 단위 | 1 | `encoder_checks_vram_only_on_resume_and_confirms_recovery` |
+| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L125) | 통합 | 1 | `missing_output_uses_existing_ancestor_without_creating_it` |
+| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L137) | 단위 | 1 | `shared_volume_is_measured_once_and_requires_one_full_floor` |
+| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L151) | 단위 | 1 | `subtitles_for_large_input_need_only_the_fixed_floor` |
+| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L157) | 단위 | 1 | `unknown_volume_space_never_blocks_execution` |
+| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L168) | 단위 | 1 | `exhausted_volumes_block_subtitles_and_video` |
+| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L174) | 단위 | 1 | `separate_volumes_require_full_floor_in_both_directions` |
 | [supervisor.rs](../crates/runtime/src/supervisor.rs#L1143) | 계약 | 1 | `private_progress_only_exposes_known_stage_labels` |
 | [translate.rs](../crates/runtime/src/translate.rs#L340) | 계약 | 1 | `major_m6_transport_rejects_insecure_remote_before_credentials` |
 | [updates.rs](../crates/runtime/src/updates.rs#L682) | 계약 | 1 | `app_semver_order_and_safe_release_urls` |
