@@ -1,18 +1,18 @@
 # Hinomo Studio 테스트 인벤토리
 
-v1.3.0 포터블 교체 및 자원 안정성 수정본(기준 `cbf342f`)의 Windows Rust 테스트는 311건이다. 엄격 모드에서 GPU 없는 필터로 288건, 별도 NVENC 실행으로 22건을 확인한다. 필터 없는 `cargo test --workspace --locked`는 두 계층을 함께 실행하고 실모델 1건을 무시한다.
+v1.3.0 포터블 교체 중단 복구 수정본(기준 `f4376c3`)의 Windows Rust 테스트는 316건이다. 엄격 모드에서 GPU 없는 필터로 293건, 별도 NVENC 실행으로 22건을 확인한다. 필터 없는 `cargo test --workspace --locked`는 두 계층을 함께 실행하고 실모델 1건을 무시한다.
 
 | 대상 | GPU 없는 CI 필수 | NVENC 하드웨어 | 실 CUDA 모델 | 합계 |
 | --- | ---: | ---: | ---: | ---: |
 | `crates/core` | 26 | 0 | 0 | 26 |
 | `crates/media` | 16 | 3 | 0 | 19 |
-| `crates/runtime` | 194 | 8 | 0 | 202 |
-| `apps/desktop/src-tauri` | 52 | 11 | 1 | 64 |
-| 합계 | 288 | 22 | 1 | 311 |
+| `crates/runtime` | 198 | 8 | 0 | 206 |
+| `apps/desktop/src-tauri` | 53 | 11 | 1 | 65 |
+| 합계 | 293 | 22 | 1 | 316 |
 
 ## CI 실행 계약
 
-1. [verify-core](../.github/workflows/ci.yml)는 `windows-latest`에서 `HINOMO_STRICT_TESTS=1`로 실행한다. Rust 외에 [npm test](../apps/desktop/package.json) 46건(TypeScript 41, MJS 5), Python SDK 32건, mock 독립 실행 8개 시나리오, 라이선스 목록과 합성 자료 생성을 검사한다. Rust에는 M1 24건, 수명주기 회귀 4건, IPC 계약 8건, 엔진 스모크 10개 파일 58건, 미디어 단위·계약·통합 16건이 포함된다.
+1. [verify-core](../.github/workflows/ci.yml)는 `windows-latest`에서 `HINOMO_STRICT_TESTS=1`로 실행한다. Rust 외에 [npm test](../apps/desktop/package.json) 47건(TypeScript 42, MJS 5), Python SDK 32건, mock 독립 실행 8개 시나리오, 라이선스 목록과 합성 자료 생성을 검사한다. Rust에는 M1 24건, 수명주기 회귀 4건, IPC 계약 8건, 엔진 스모크 10개 파일 58건, 미디어 단위·계약·통합 16건이 포함된다.
 2. [GPU 하네스](../scripts/run-gpu-verification.ps1)의 `-ListNvencTests`가 반환하는 전체 이름만 `--exact --skip`으로 제외한다. CI 요약의 `Deferred (NVENC hardware required)`에 각 이름을 표시한다. `verify-real-gpu`는 같은 목록을 `-RunNvencSuite`로 실행한다. 모델 대역을 쓰더라도 최종 인코딩과 일부 중간 체크포인트는 실제 NVENC를 사용한다.
 3. `workflow_dispatch`에서 `run_gpu_e2e=true`를 선택하면 위 하드웨어 검사에 이어 `-RunRealLama`가 유일한 `#[ignore]` 테스트를 실행한다. [GPU 검증 절차](GPU-VERIFICATION.md)에 따라 두 보고서를 구분한다.
 
@@ -61,7 +61,8 @@ cargo test --workspace --locked -- --exact --show-output @skip
 
 | 파일 | 계층 | 건수 | 테스트 |
 | --- | --- | ---: | --- |
-| [lib.rs](../apps/desktop/src-tauri/src/lib.rs#L695) | 통합 | 1 | `m1_submit_job_runs_cancels_and_completes_from_non_tokio_thread` |
+| [lib.rs](../apps/desktop/src-tauri/src/lib.rs#L726) | 통합 | 1 | `m1_submit_job_runs_cancels_and_completes_from_non_tokio_thread` |
+| [lib.rs](../apps/desktop/src-tauri/src/lib.rs#L897) | 계약 | 1 | `pending_and_failed_startup_reject_runtime_commands` |
 | [operations.rs](../apps/desktop/src-tauri/src/operations.rs#L321) | 단위 | 1 | `completion_and_cancellation_commit_once` |
 | [operations.rs](../apps/desktop/src-tauri/src/operations.rs#L390) | 단위 | 1 | `list_active_restores_running_and_cancelling_snapshots` |
 | [operations.rs](../apps/desktop/src-tauri/src/operations.rs#L364) | 단위 | 1 | `preview_reserves_all_engines_and_gpu` |
@@ -141,6 +142,7 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [appUpdate.test.ts](../apps/desktop/src/lib/__tests__/appUpdate.test.ts#L34) | 단위 | 1 | `Private manual results stay session-only after returning to normal mode` |
 | [appUpdate.test.ts](../apps/desktop/src/lib/__tests__/appUpdate.test.ts#L48) | 단위 | 1 | `Current version survives an interrupted initial update check` |
 | [appUpdate.test.ts](../apps/desktop/src/lib/__tests__/appUpdate.test.ts#L55) | 계약 | 1 | `Portable replacement never offers manual installation after a security failure` |
+| [appUpdate.test.ts](../apps/desktop/src/lib/__tests__/appUpdate.test.ts#L68) | 단위 | 1 | `Startup recovery survives up-to-date and unavailable release reports` |
 | [engineNavigation.test.ts](../apps/desktop/src/lib/__tests__/engineNavigation.test.ts#L9) | 단위 | 1 | `navigation preserves the last category without reopening an install dialog` |
 | [engineNavigation.test.ts](../apps/desktop/src/lib/__tests__/engineNavigation.test.ts#L16) | 단위 | 1 | `context opens the selected engine category or translation profiles` |
 | [engineNavigation.test.ts](../apps/desktop/src/lib/__tests__/engineNavigation.test.ts#L21) | 단위 | 1 | `installation prompts select only missing active engines and omit STT for previews` |
@@ -334,12 +336,13 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L299) | 통합 | 1 | `failed_attempt_cleans_only_owned_files_and_uncertain_preview_is_preserved` |
 | [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L353) | 통합 | 1 | `restored_gpu_wait_cancellation_discards_private_video_and_preserves_source` |
 | [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L433) | 단위 | 1 | `encoder_checks_vram_only_on_resume_and_confirms_recovery` |
-| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L125) | 통합 | 1 | `missing_output_uses_existing_ancestor_without_creating_it` |
-| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L137) | 단위 | 1 | `shared_volume_is_measured_once_and_requires_one_full_floor` |
-| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L151) | 단위 | 1 | `subtitles_for_large_input_need_only_the_fixed_floor` |
-| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L157) | 단위 | 1 | `unknown_volume_space_never_blocks_execution` |
-| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L168) | 단위 | 1 | `exhausted_volumes_block_subtitles_and_video` |
-| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L174) | 단위 | 1 | `separate_volumes_require_full_floor_in_both_directions` |
+| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L130) | 통합 | 1 | `missing_output_uses_existing_ancestor_without_creating_it` |
+| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L142) | 단위 | 1 | `shared_volume_is_measured_once_and_requires_one_full_floor` |
+| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L156) | 단위 | 1 | `subtitles_for_large_input_need_only_the_fixed_floor` |
+| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L162) | 단위 | 1 | `unknown_volume_space_never_blocks_execution` |
+| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L173) | 단위 | 1 | `exhausted_volumes_block_subtitles_and_video` |
+| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L179) | 단위 | 1 | `separate_volumes_require_full_floor_in_both_directions` |
+| [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L195) | 단위 | 1 | `failed_space_probe_is_reused_only_on_the_same_volume` |
 | [supervisor.rs](../crates/runtime/src/supervisor.rs#L1143) | 계약 | 1 | `private_progress_only_exposes_known_stage_labels` |
 | [translate.rs](../crates/runtime/src/translate.rs#L340) | 계약 | 1 | `major_m6_transport_rejects_insecure_remote_before_credentials` |
 | [updates.rs](../crates/runtime/src/updates.rs#L682) | 계약 | 1 | `app_semver_order_and_safe_release_urls` |
@@ -365,6 +368,9 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [tests.rs](../crates/runtime/src/portable/tests.rs#L172) | 계약 | 1 | `private_and_development_builds_cannot_apply` |
 | [tests.rs](../crates/runtime/src/portable/tests.rs#L184) | 통합 | 1 | `windows_health_commit_rollback_partial_and_hung_child` |
 | [tests.rs](../crates/runtime/src/portable/tests.rs#L311) | 통합 | 1 | `windows_parent_handoff_verifies_staged_release_before_exit` |
+| [tests.rs](../crates/runtime/src/portable/tests.rs#L442) | 통합 | 1 | `interrupted_install_never_starts_mixed_adapters` |
+| [tests.rs](../crates/runtime/src/portable/tests.rs#L517) | 통합 | 1 | `interrupted_restore_requires_signed_order_backup_and_ownership` |
+| [tests.rs](../crates/runtime/src/portable/tests.rs#L604) | 통합 | 1 | `pending_health_requires_helper_target_and_commit` |
 
 ### `crates/runtime/tests/`
 
