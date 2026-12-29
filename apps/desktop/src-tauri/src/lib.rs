@@ -105,6 +105,46 @@ fn set_private_mode(privacy: State<'_, updates::UpdatePrivacy>, private_mode: bo
 }
 
 #[tauri::command]
+async fn check_app_update(
+    privacy: State<'_, updates::UpdatePrivacy>,
+    state: State<'_, Arc<AppRuntime>>,
+    private_mode: bool,
+    force_manual: bool,
+) -> Result<updates::AppUpdate, String> {
+    updates::check_app(
+        state.data_dir(),
+        env!("CARGO_PKG_VERSION"),
+        &privacy,
+        private_mode,
+        force_manual,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn dismiss_app_update(
+    privacy: State<'_, updates::UpdatePrivacy>,
+    state: State<'_, Arc<AppRuntime>>,
+    latest_tag: String,
+) -> Result<updates::AppUpdate, String> {
+    updates::dismiss_app(
+        state.data_dir(),
+        env!("CARGO_PKG_VERSION"),
+        &latest_tag,
+        &privacy,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_app_release(latest_tag: String) -> Result<(), String> {
+    let url = updates::app_release_url(&latest_tag).ok_or("invalid release tag")?;
+    open_github_url(url)
+}
+
+#[tauri::command]
 async fn check_engine_updates(
     privacy: State<'_, updates::UpdatePrivacy>,
     state: State<'_, Arc<AppRuntime>>,
@@ -140,6 +180,10 @@ async fn dismiss_engine_update(
 #[tauri::command]
 fn open_engine_changes(engine_id: String, latest_rev: String) -> Result<(), String> {
     let url = updates::change_url(&engine_id, &latest_rev).ok_or("invalid revision")?;
+    open_github_url(url)
+}
+
+fn open_github_url(url: String) -> Result<(), String> {
     let opener = if cfg!(windows) {
         "explorer.exe"
     } else if cfg!(target_os = "macos") {
@@ -438,6 +482,9 @@ pub fn run() {
             list_engines,
             save_engine_paths,
             set_private_mode,
+            check_app_update,
+            dismiss_app_update,
+            open_app_release,
             check_engine_updates,
             set_auto_check_updates,
             dismiss_engine_update,

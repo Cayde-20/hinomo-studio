@@ -1,3 +1,4 @@
+import { localAppVersion } from "./appUpdate.ts";
 import { recoveryDestination } from "./privateRecovery.ts";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -12,6 +13,7 @@ import type {
   SchedulePowerActionInput,
   EngineCatalogItem,
   EnginePaths,
+  AppUpdate,
   UpdateReport,
   EngineInstallProgressEvent,
   OperationSnapshot,
@@ -328,6 +330,22 @@ export const saveEnginePaths = (engineId: string, paths: EnginePaths) =>
 
 export const syncPrivateMode = (privateMode: boolean) =>
   isTauriRuntime() ? invoke<void>("set_private_mode", { privateMode }) : Promise.resolve();
+
+export const checkAppUpdate = (privateMode: boolean, forceManual: boolean) =>
+  isTauriRuntime()
+    ? invoke<AppUpdate>("check_app_update", { privateMode, forceManual })
+    : Promise.resolve<AppUpdate>({
+        status: "unavailable", current_version: localAppVersion, latest_version: "", latest_tag: "",
+        summary: "", release_url: "", auto_check_updates: false,
+      });
+
+export const dismissAppUpdate = (latestTag: string) =>
+  isTauriRuntime()
+    ? invoke<AppUpdate>("dismiss_app_update", { latestTag })
+    : checkAppUpdate(false, false);
+
+export const openAppRelease = (latestTag: string) =>
+  isTauriRuntime() ? invoke<void>("open_app_release", { latestTag }) : Promise.resolve();
 
 export const checkEngineUpdates = (privateMode: boolean, forceManual: boolean) =>
   invoke<UpdateReport>("check_engine_updates", { privateMode, forceManual });

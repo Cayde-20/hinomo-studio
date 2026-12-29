@@ -1,5 +1,5 @@
 import { isActiveOperation, mergeOperationEvent, reconcileActiveOperations, type OperationMap } from "./lib/operationState";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AppShell } from "@astryxdesign/core/AppShell";
 import { Button } from "@astryxdesign/core/Button";
 import { Banner } from "@astryxdesign/core/Banner";
@@ -23,6 +23,8 @@ import {
 } from "@heroicons/react/24/outline";
 import { applyJobProgressEvent, mergeJobSummary } from "./lib/jobState";
 import {
+  checkAppUpdate,
+  dismissAppUpdate,
   getFfmpegStatus,
   installFfmpeg,
   isTauriRuntime,
@@ -40,6 +42,7 @@ import {
   syncPrivateMode,
 } from "./lib/tauriBridge";
 import type {
+  AppUpdate,
   EngineCatalogItem,
   OperationSnapshot,
   FfmpegInstallProgressEvent,
@@ -48,6 +51,8 @@ import type {
   TermDictionary,
   TranslationProfileView,
 } from "./lib/types";
+import { appUpdateResult, sessionDismissal, type AppUpdateState } from "./lib/appUpdate";
+import { AppUpdateBanner } from "./components/AppUpdateBanner";
 import EngineSettingsPage from "./pages/EngineSettingsPage";
 import HelpPage from "./pages/HelpPage";
 import WorkbenchPage from "./pages/WorkbenchPage";
@@ -116,6 +121,59 @@ export default function App() {
   const [translationProfiles, setTranslationProfiles] = useState<TranslationProfileView[]>([]);
   const [termDictionaries, setTermDictionaries] = useState<TermDictionary[]>([]);
   const [privateMode, setPrivateMode] = useState(false);
+  const [appUpdate, setAppUpdate] = useState<AppUpdateState | null>(null);
+  const [appChecking, setAppChecking] = useState(false);
+  const initialCheck = useRef<Promise<AppUpdate> | null>(null);
+  const appRequest = useRef(0);
+  const sessionDismissedTag = useRef("");
+
+  useEffect(() => {
+    if (privateMode || initialCheck.current) return;
+    const request = ++appRequest.current;
+    setAppChecking(true);
+    initialCheck.current = checkAppUpdate(privateMode, false);
+    void initialCheck.current.then(result => {
+      if (request === appRequest.current) setAppUpdate(result);
+    }).catch(() => {
+      if (request === appRequest.current) setAppUpdate(null);
+    }).finally(() => {
+      if (request === appRequest.current) setAppChecking(false);
+    });
+  }, [privateMode]);
+
+  const onCheckAppUpdate = async () => {
+    const request = ++appRequest.current;
+    setAppChecking(true);
+    try {
+      const result = await checkAppUpdate(privateMode, true);
+      if (request === appRequest.current) {
+        setAppUpdate(appUpdateResult(result, privateMode, sessionDismissedTag.current));
+      }
+    } catch {
+      if (request === appRequest.current) {
+        setAppUpdate(previous => previous && { ...previous, status: "unavailable" });
+      }
+    } finally {
+      if (request === appRequest.current) setAppChecking(false);
+    }
+  };
+
+  const onDismissAppUpdate = async (latestTag: string) => {
+    const local = sessionDismissal(appUpdate, privateMode);
+    if (local) {
+      sessionDismissedTag.current = latestTag;
+      setAppUpdate(local);
+      return;
+    }
+    const request = ++appRequest.current;
+    setAppChecking(true);
+    try {
+      const result = await dismissAppUpdate(latestTag);
+      if (request === appRequest.current) setAppUpdate(result);
+    } finally {
+      if (request === appRequest.current) setAppChecking(false);
+    }
+  };
   const [operationMap, setOperationMap] = useState<OperationMap>(new Map());
   const [pendingInstalls, setPendingInstalls] = useState<Record<string, OperationSnapshot>>({});
   const [cancelling, setCancelling] = useState<ReadonlySet<string>>(new Set());
@@ -164,6 +222,8 @@ export default function App() {
 
   const changePrivateMode = useCallback((enabled: boolean) => {
     void syncPrivateMode(enabled).catch(error => appendActivity(String(error)));
+    appRequest.current++;
+    setAppChecking(false);
     setPrivateMode(enabled);
   }, [appendActivity]);
 
@@ -397,6 +457,7 @@ export default function App() {
         }
       >
         <VStack height="100%" gap={0}>
+          <AppUpdateBanner update={appUpdate} onDismiss={onDismissAppUpdate} busy={appChecking} />
           {route !== "engines" && ffmpegStatus && !ffmpegStatus.available && (
             <Banner
               status="warning"
@@ -482,6 +543,12 @@ export default function App() {
               setActiveCategory={category => setSettings({ category })}
               initialEngineId={settings.engineId}
               privateMode={privateMode}
+              appUpdate={appUpdate}
+              appChecking={appChecking}
+              onCheckAppUpdate={onCheckAppUpdate}
+              onAutoCheckChange={enabled => setAppUpdate(previous =>
+                previous && { ...previous, auto_check_updates: enabled }
+              )}
               engines={engines}
               ffmpegStatus={ffmpegStatus}
               ffmpegProgress={ffmpegProgress}

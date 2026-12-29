@@ -1,3 +1,4 @@
+import { appVersionLabel, currentAppVersionLabel } from "../lib/appUpdate";
 import { formatFfmpegProgress } from "../lib/i18n";
 import { HelpHint } from "../components/HelpHint";
 import { stageNames, useTranslation } from "../lib/language";
@@ -52,6 +53,7 @@ import {
   formatBytes,
   checkEngineUpdates,
   dismissEngineUpdate,
+  openAppRelease,
   openEngineChanges,
   setAutoCheckUpdates,
   isTauriRuntime,
@@ -64,6 +66,7 @@ import {
 import type {
   EngineCatalogItem,
   EnginePaths,
+  AppUpdate,
   UpdateReport,
   OperationSnapshot,
   FfmpegInstallProgressEvent,
@@ -112,6 +115,10 @@ interface EngineSettingsPageProps {
   setActiveCategory: (category: CategoryKey) => void;
   initialEngineId?: string;
   privateMode: boolean;
+  appUpdate: AppUpdate | null;
+  appChecking: boolean;
+  onCheckAppUpdate: () => Promise<void>;
+  onAutoCheckChange: (enabled: boolean) => void;
   engines: EngineCatalogItem[];
   ffmpegStatus?: FfmpegStatus | null;
   ffmpegProgress?: FfmpegInstallProgressEvent | null;
@@ -211,6 +218,10 @@ export default function EngineSettingsPage({
   setActiveCategory,
   initialEngineId,
   privateMode,
+  appUpdate,
+  appChecking,
+  onCheckAppUpdate,
+  onAutoCheckChange,
   engines,
   ffmpegStatus = null,
   ffmpegProgress = null,
@@ -314,6 +325,11 @@ export default function EngineSettingsPage({
         : t(activeCategory === "all" ? "all" : stageNames[activeCategory]);
 
   const counts = installationCounts(visibleEngines);
+  const hasNewAppVersion = appUpdate?.status === "update_available" || appUpdate?.status === "dismissed";
+  const appStatus = hasNewAppVersion
+    ? t("appNewVersion").replace("{version}", appVersionLabel(appUpdate.latest_version)) +
+      (appUpdate.status === "dismissed" ? ` · ${t("appUpdateDismissed")}` : "")
+    : t(appUpdate?.status === "up_to_date" ? "appUpToDate" : "appUpdateUnavailable");
   const [report, setReport] = useState<UpdateReport | null>(null);
   const [checking, setChecking] = useState(false);
   const [checkFailed, setCheckFailed] = useState(false);
@@ -332,7 +348,9 @@ export default function EngineSettingsPage({
   const updateReport = async (request: Promise<UpdateReport>) => {
     setChecking(true);
     try {
-      setReport(await request);
+      const result = await request;
+      setReport(result);
+      onAutoCheckChange(result.auto_check_updates);
       setCheckFailed(false);
     } catch {
       setCheckFailed(true);
@@ -1059,11 +1077,23 @@ export default function EngineSettingsPage({
                 <Divider />
                 <VStack gap={2} style={rowPadding}>
                   <HStack gap={4} wrap="wrap" vAlign="center">
+                    <Text>Hinomo Studio {currentAppVersionLabel(appUpdate)}</Text>
+                    <Text type="supporting">{appStatus}</Text>
+                    <Button size="sm" variant="secondary" label={t("checkAppUpdate")}
+                      isLoading={appChecking} isDisabled={!isTauriRuntime() || appChecking || checking}
+                      onClick={onCheckAppUpdate} />
+                    {hasNewAppVersion && (
+                      <Button size="sm" variant="ghost" label={t("openDownload")}
+                        onClick={() => void openAppRelease(appUpdate.latest_tag)
+                          .catch(error => showToast({ body: String(error), uniqueID: "app-release-error" }))} />
+                    )}
+                  </HStack>
+                  <HStack gap={4} wrap="wrap" vAlign="center">
                     <Button size="sm" variant="secondary" icon={<Icon icon={ArrowPathIcon} size="xsm" />}
                       label={t("checkUpdates")} isLoading={checking} isDisabled={!isTauriRuntime() || checking}
                       onClick={() => void updateReport(checkEngineUpdates(privateMode, true))} />
-                    <Switch label={t("autoCheckUpdates")} value={!privateMode && (report?.auto_check_updates ?? true)}
-                      isDisabled={privateMode || checking || !isTauriRuntime()}
+                    <Switch label={t("autoCheckUpdates")} value={!privateMode && (appUpdate?.auto_check_updates ?? report?.auto_check_updates ?? true)}
+                      isDisabled={privateMode || checking || appChecking || !isTauriRuntime()}
                       onChange={enabled => void updateReport(setAutoCheckUpdates(enabled))} />
                     <Switch label={t("showPlanned")} value={showPlanned} onChange={setShowPlanned} />
                   </HStack>

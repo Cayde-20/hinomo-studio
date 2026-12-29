@@ -167,6 +167,16 @@ export interface EnginePathView {
   error: string | null;
 }
 
+export interface AppUpdate {
+  status: "unavailable" | "up_to_date" | "dismissed" | "update_available";
+  current_version: string;
+  latest_version: string;
+  latest_tag: string;
+  summary: string;
+  release_url: string;
+  auto_check_updates: boolean;
+}
+
 export interface EngineUpdate {
   status: "unavailable" | "up_to_date" | "dismissed" | "update_available_unverified";
   pinned_rev: string;
