@@ -41,18 +41,32 @@ fn parent() -> Result<(OwnedHandle, PathBuf)> {
 }
 
 pub fn helper(id: &str) -> Result<()> {
+    run(id, &keys(), launch)
+}
+
+pub(super) fn run(
+    id: &str,
+    trusted: &BTreeMap<String, String>,
+    launch: impl Fn(&Path, &str, bool) -> io::Result<std::process::Child>,
+) -> Result<()> {
     let (process, exe) = parent()?;
     let (root, home) = locations(&exe)?;
     let mut tx = Transaction::load(&root, &home)?.ok_or(Security)?;
     let helper = std::env::current_exe()?;
     require(tx.id == id && helper == tx.dir().join(EXE))?;
-    tx.verify_again(&helper)?;
+    tx.verify_again(&helper, trusted)?;
     create(
         &tx.dir().join("ready"),
         std::process::id().to_string().as_bytes(),
     )?;
     if unsafe { WaitForSingleObject(process.as_raw_handle(), 30000) } != WAIT_OBJECT_0 {
-        tx.transition(Phase::Staged)?;
+        if let Ok(_guard) = lock(&home, "update.lock", false) {
+            if Transaction::load(&root, &home)?
+                .is_some_and(|t| t.id == id && t.phase == Phase::Quiescing)
+            {
+                tx.transition(Phase::Staged)?;
+            }
+        }
         return Err(Busy);
     }
     drop(process);
@@ -66,7 +80,7 @@ pub fn helper(id: &str) -> Result<()> {
         }
     };
     let result = (|| {
-        let m = tx.verify_again(&helper)?;
+        let m = tx.verify_again(&helper, trusted)?;
         let mut lease = Some(lease);
         let outcome = tx.apply(
             m.files,

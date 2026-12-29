@@ -52,6 +52,9 @@ fn signed_bytes_key_and_version_floor() {
     let mut bytes = serde_json::to_vec(&m).unwrap();
     let sig = key.sign(&bytes).to_bytes();
     assert!(verify(&bytes, &sig, TAG, CURRENT, &keys).is_ok());
+    assert!(verify(&bytes, &[], TAG, CURRENT, &keys).is_err());
+    assert!(verify(&[], &sig, TAG, CURRENT, &keys).is_err());
+    assert!(verify(&bytes, &sig, TAG, CURRENT, &super::keys()).is_err());
     assert!(verify(&bytes, &sig, TAG, "10.0.0", &keys).is_err());
     assert!(verify(
         &bytes,
@@ -95,8 +98,13 @@ fn zip_policy_rejects_unsafe_names_and_collisions() {
         assert!(!path_ok(path), "{path}");
     }
     let tmp = tempfile::tempdir().unwrap();
-    let (m, bytes) = package(&[EXE, "engines/A", "engines/a"]);
-    assert!(extract(&bytes, &m, tmp.path()).is_err());
+    let (mut m, mut bytes) = package(&[EXE, "engines/A", "engines/a"]);
+    assert!(extract(&bytes, &m, &tmp.path().join("case")).is_err());
+    while let Some(i) = bytes.windows(9).position(|w| w == b"engines/A") {
+        bytes[i + 8] = b'a';
+    }
+    m.zip_sha256 = hash(&bytes);
+    assert!(extract(&bytes, &m, &tmp.path().join("duplicate")).is_err());
 }
 
 #[test]
@@ -296,4 +304,135 @@ fn windows_health_commit_rollback_partial_and_hung_child() {
         }
     }
     std::thread::sleep(Duration::from_millis(900));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_parent_handoff_verifies_staged_release_before_exit() {
+    const TEST: &str =
+        "portable::tests::windows_parent_handoff_verifies_staged_release_before_exit";
+    let exe = std::env::current_exe().unwrap();
+    if let Ok(id) = std::env::var("HINOMO_FIXTURE_HELPER") {
+        let public = std::env::var("HINOMO_FIXTURE_PUBLIC").unwrap();
+        windows::run(
+            &id,
+            &BTreeMap::from([("ci".into(), public)]),
+            |root, id, health| {
+                assert!(health, "unexpected rollback");
+                launch(root, id, true)
+            },
+        )
+        .unwrap();
+        return;
+    }
+    if std::env::var_os("HINOMO_FIXTURE_PARENT").is_some() {
+        let _lease = startup().unwrap().unwrap();
+        let (root, home) = locations(&exe).unwrap();
+        let mut tx = Transaction::begin(&root, &home, TAG, inventory(&exe).unwrap()).unwrap();
+        let dir = tx.dir();
+        let mut manifest = package(&[EXE]).0;
+        let new = fs::read(root.parent().unwrap().join("new.exe")).unwrap();
+        manifest.files = vec![entry(EXE, &new), entry("README.md", b"replacement")];
+        for e in &manifest.files {
+            create(
+                &dir.join("stage").join(&e.path),
+                if e.path == EXE { &new } else { b"replacement" },
+            )
+            .unwrap();
+        }
+        let key = SigningKey::from_bytes(
+            &ring::rand::generate(&ring::rand::SystemRandom::new())
+                .unwrap()
+                .expose(),
+        );
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        create(&dir.join(MANIFEST), &bytes).unwrap();
+        create(&dir.join(SIG), &key.sign(&bytes).to_bytes()).unwrap();
+        tx.highest = manifest.version;
+        tx.transition(Phase::Quiescing).unwrap();
+        let helper = dir.join(EXE);
+        fs::copy(&exe, &helper).unwrap();
+        let mut child = Command::new(helper)
+            .current_dir(&dir)
+            .args(["--exact", TEST, "--nocapture"])
+            .stdout(std::process::Stdio::null())
+            .env("HINOMO_FIXTURE_HELPER", &tx.id)
+            .env("HINOMO_FIXTURE_PUBLIC", hex(key.verifying_key().as_bytes()))
+            .spawn()
+            .unwrap();
+        for _ in 0..300 {
+            assert!(child.try_wait().unwrap().is_none());
+            if dir.join("ready").exists() {
+                ownership(&root, &tx.old, &manifest.files).unwrap();
+                create(&dir.join("go"), tx.id.as_bytes()).unwrap();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("helper did not acknowledge parent")
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let root = base.join("install");
+    for (path, _, _) in OWNED {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(path);
+        create(&root.join(path), &fs::read(source).unwrap()).unwrap();
+    }
+    let parent = root.join(EXE);
+    fs::copy(&exe, &parent).unwrap();
+    let source = base.join("new.rs");
+    fs::write(
+        &source,
+        r#"
+ fn main(){
+ let id=std::env::args().nth(2).unwrap();
+ let dir=std::env::current_exe().unwrap().parent().unwrap().to_owned();
+ let state=dir.parent().unwrap().join("local/HinomoStudioUpdater");
+ let home=std::fs::read_dir(state).unwrap().next().unwrap().unwrap().path();
+ std::fs::write(home.join(format!("tx-{id}/healthy")),std::process::id().to_string()).unwrap();
+ std::thread::sleep(std::time::Duration::from_millis(450));
+ }
+ "#,
+    )
+    .unwrap();
+    assert!(Command::new("rustc")
+        .current_dir(base)
+        .arg(source)
+        .args(["-o", "new.exe"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(&parent)
+        .current_dir(&root)
+        .args(["--exact", TEST, "--nocapture"])
+        .stdout(std::process::Stdio::null())
+        .env("LOCALAPPDATA", base.join("local"))
+        .env("HINOMO_FIXTURE_PARENT", "1")
+        .status()
+        .unwrap()
+        .success());
+    let home = fs::read_dir(base.join("local/HinomoStudioUpdater"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    for _ in 0..300 {
+        let state = Transaction::load(&root, &home).unwrap().unwrap();
+        if state.phase == Phase::Committed {
+            assert_eq!(fs::read(root.join("README.md")).unwrap(), b"replacement");
+            assert!(!root.join("NOTICE").exists());
+            std::thread::sleep(Duration::from_millis(550));
+            return;
+        }
+        assert!(
+            !matches!(state.phase, Phase::RolledBack | Phase::RecoveryRequired),
+            "{:?}",
+            state.phase
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("handoff failed")
 }

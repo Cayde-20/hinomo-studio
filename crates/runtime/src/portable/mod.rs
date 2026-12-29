@@ -363,7 +363,38 @@ pub fn startup() -> Result<Option<fs::File>> {
         )?;
         return Ok(None);
     }
-    lock(&home, "running.lock", true).map(Some)
+    let lease = lock(&home, "running.lock", true)?;
+    if std::env::args_os().nth(1).as_deref() == Some("--hinomo-rollback".as_ref()) {
+        if let Some(tx) = Transaction::load(&root, &home)? {
+            if tx.phase == Phase::RolledBack
+                && std::env::args_os().nth(2).as_deref() == Some(tx.id.as_ref())
+            {
+                retire_helper(&tx);
+            }
+        }
+    }
+    Ok(Some(lease))
+}
+
+fn retire_helper(tx: &Transaction) {
+    let helper = tx.dir().join(EXE);
+    if !tx
+        .old
+        .iter()
+        .any(|e| e.path == EXE && e.checked(&tx.dir()).is_ok())
+    {
+        return;
+    }
+    for _ in 0..40 {
+        if inspect(&helper).is_err() {
+            return;
+        }
+        if fs::remove_file(&helper).is_ok() {
+            let _ = fs::remove_dir(tx.dir());
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 pub fn health() -> Result<()> {
@@ -392,12 +423,7 @@ pub fn health() -> Result<()> {
             if Transaction::load(&root, &home)?
                 .is_some_and(|state| state.phase == Phase::Committed && state.id == tx.id)
             {
-                for _ in 0..40 {
-                    if fs::remove_file(tx.dir().join(EXE)).is_ok() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+                retire_helper(&tx);
             }
             return Ok(());
         }
@@ -432,9 +458,9 @@ pub async fn prepare(
     fs::create_dir(tx.dir())?;
     tx.save()?;
     let outcome = tokio::select! {
-    biased;
-    _=cancel.cancelled()=>Err(Private),
-    result=tokio::time::timeout(Duration::from_secs(150),download::stage(&mut tx,&progress))=>result.unwrap_or(Err(Network))
+        biased;
+        _ = cancel.cancelled() => Err(Private),
+        result = tokio::time::timeout(Duration::from_secs(150), download::stage(&mut tx, &progress)) => result.unwrap_or(Err(Network)),
     };
     if let Err(e) = outcome {
         tx.cleanup();
@@ -443,7 +469,7 @@ pub async fn prepare(
     let helper = tx.dir().join(EXE);
     create(&helper, &read(&exe, MAX_ZIP)?)?;
     tx.transition(Phase::Quiescing)?;
-    tx.verify_again(&helper)?;
+    tx.verify_again(&helper, &keys())?;
     let mut child = std::process::Command::new(&helper)
         .current_dir(tx.dir())
         .args(["--hinomo-apply-update", &tx.id])

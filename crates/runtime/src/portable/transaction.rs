@@ -96,14 +96,28 @@ impl Transaction {
     }
     pub fn save(&self) -> Result<()> {
         let path = self.home.join("transaction.json");
-        inspect(&path)?;
-        replace(&path, &serde_json::to_vec(self).map_err(|_| Failed)?, true)
+        let bytes = serde_json::to_vec(self).map_err(|_| Failed)?;
+        let start = Instant::now();
+        loop {
+            inspect(&path)?;
+            match replace(&path, &bytes, true) {
+                // Windows may deny replacement while a status reader still holds the previous file.
+                Err(Permission) if start.elapsed() < Duration::from_secs(1) => {
+                    thread::sleep(Duration::from_millis(25))
+                }
+                result => return result,
+            }
+        }
     }
     pub fn transition(&mut self, phase: Phase) -> Result<()> {
         self.phase = phase;
         self.save()
     }
-    pub fn verify_again(&self, helper: &Path) -> Result<Manifest> {
+    pub fn verify_again(
+        &self,
+        helper: &Path,
+        trusted: &BTreeMap<String, String>,
+    ) -> Result<Manifest> {
         require(
             self.phase == Quiescing
                 && self.changed.is_empty()
@@ -115,7 +129,7 @@ impl Transaction {
             &read(&self.dir().join(SIG), 64)?,
             &self.tag,
             &self.highest,
-            &keys(),
+            trusted,
         )?;
         require(m.version == self.highest && inventory(helper)? == self.old)?;
         ownership(&self.root, &self.old, &m.files)?;
@@ -250,6 +264,12 @@ impl Transaction {
         Ok(())
     }
     pub fn cleanup(&self) {
+        for name in [MANIFEST, SIG, "ready", "go", "healthy"] {
+            let path = self.dir().join(name);
+            if inspect(&path).is_ok_and(|m| m.is_some_and(|v| v.is_file())) {
+                let _ = fs::remove_file(path);
+            }
+        }
         for name in ["backup", "stage"] {
             let dir = self.dir().join(name);
             if inspect(&dir).is_ok_and(|m| m.is_some_and(|v| v.is_dir())) {
@@ -262,8 +282,13 @@ impl Transaction {
 pub(super) fn launch(root: &Path, id: &str, health: bool) -> io::Result<Child> {
     let mut cmd = std::process::Command::new(root.join(EXE));
     cmd.current_dir(root);
-    if health {
-        cmd.args(["--hinomo-health", id]);
-    }
+    cmd.args([
+        if health {
+            "--hinomo-health"
+        } else {
+            "--hinomo-rollback"
+        },
+        id,
+    ]);
     cmd.spawn()
 }
