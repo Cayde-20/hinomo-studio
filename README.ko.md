@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a></p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/Version-v1.2.2-2563eb">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v1.2.3-2563eb">
   <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-16804b">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078d4">
   <img alt="GPU" src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-76b900">
@@ -55,7 +55,7 @@ Windows 11 x64, NVIDIA CUDA GPU와 드라이버, Microsoft Edge WebView2 Runtime
 1. ZIP과 `.sha256` 파일을 같은 폴더에 내려받아 주세요. 해당 폴더에서 다음 명령을 실행하고 결과가 `True`인지 확인해 주세요.
 
 ```powershell
-$zip = 'HinomoStudio-v1.2.2-windows-x64-portable.zip'
+$zip = 'HinomoStudio-v1.2.3-windows-x64-portable.zip'
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 (Get-Content -LiteralPath "$zip.sha256" -Raw).TrimEnd() -ceq "$hash  $zip"
 ```
@@ -160,7 +160,7 @@ Hinomo Studio/
 |   |-- M6-RELEASE-CHECKLIST.md
 |   |-- RELEASE-NOTES-v1.0.0.md
 |   |-- RELEASE-NOTES-v1.1.0.md
-|   `-- RELEASE-NOTES-v1.2.2.md
+|   `-- RELEASE-NOTES-v1.2.3.md
 |-- engines/
 |   |-- mosaic-kukkiri-kiyo-ltx-v12/
 |   |-- mosaic-kukkiri-kiyo-v4/
@@ -242,6 +242,7 @@ Hinomo Studio/
 - **설치 위치** — 두 엔진 모두 설치 창이나 엔진 설정에서 기본 추천 경로를 변경하거나 기존 폴더를 연결할 수 있습니다. 소스 경로는 각각 `HINOMO_SEEDVR2_DIR`과 `HINOMO_PROPAINTERX_DIR` 환경변수가 UI에 저장한 경로보다 우선합니다.
 - **DiffuEraser (실험적)** — 호환 Diffusers 모델을 직접 준비해 주세요. `model_index.json`과 safetensors 가중치를 포함한 폴더를 `<data_dir>/models/watermark-diffueraser/`에 두거나 GUI에서 모델 폴더를 선택합니다.
 - **NVIDIA RTX Video SDK (BYOB, 고급 옵션)** — MPC-BE 등에서 실시간 업스케일링으로 재생할 때는 필요 없습니다. 파일을 재인코딩할 때만 선택적으로 등록해 주세요.
+- **Hinomo Studio 업데이트** — 새 버전이 나오면 배너에서 현재 버전과 새 버전을 확인하고 공식 GitHub 릴리스 페이지를 열거나 해당 버전을 무시할 수 있습니다. 엔진 설정에서 수동으로 확인하거나 자동 확인을 설정하세요. 프라이빗 모드에서는 자동 조회를 차단하고 수동 조회 결과를 메모리에만 보관합니다.
 - **업스트림 업데이트 알림** — 엔진 설정에서 kukkiri, SeedVR2, ProPainterX, FlashVSR+의 새 커밋을 확인하고 변경 내역 링크를 열거나 현재 검증 버전을 유지할 수 있습니다. 프라이빗 모드에서는 자동 조회를 차단하고 수동 조회만 허용합니다.
 
 ### 하드웨어 등급과 추천 설정
@@ -294,11 +295,11 @@ powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 
 ## 검증 범위 및 플랫폼 지원
 
-자동화 검사는 Node 40건(`npm test`), Python SDK 32건(`test_*.py`), Windows Rust 284건을 대상으로 합니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 GPU 없이 Rust 261건을 실행합니다. 선택 작업인 `verify-portable-zip`은 배포 ZIP을 검사하고 `verify-real-gpu`는 NVENC 22건과 LaMa CUDA 종단 간 테스트 1건을 실행합니다.
+자동화 검사는 Node 45건(`npm test`), Python SDK 32건(`test_*.py`), Windows Rust 290건을 대상으로 합니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 GPU 없이 Rust 267건을 실행합니다. 선택 작업인 `verify-portable-zip`은 배포 ZIP을 검사하고 `verify-real-gpu`는 NVENC 22건과 LaMa CUDA 종단 간 테스트 1건을 실행합니다.
 
-[기준 커밋 93d72db의 CI](https://github.com/Cayde-20/hinomo-studio/actions/runs/52308920599)에서 `verify-core`가 통과했고 선택 작업은 건너뛰었습니다. v1.2.2의 로컬 검증에서는 Rust 283건이 통과했고 실모델 테스트 1건은 제외했습니다. 이번 패키징에서는 GUI 수동 조작, LTX-2.5 가중치 약 17 GB의 실제 다운로드와 Linux CUDA 실행을 확인하지 못했습니다.
+v1.2.3 로컬 검증에서 GPU 없이 실행한 Rust 테스트 267건이 모두 통과했습니다. NVENC 22건과 실모델 LaMa CUDA 1건은 별도 GPU 검증 대상입니다. 실제 GitHub 응답, 운영체제의 브라우저 실행과 데스크톱 앱 수동 조작은 확인하지 않았습니다.
 
-[릴리스 노트](docs/RELEASE-NOTES-v1.2.2.md) · [검증 체크리스트](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA 가이드](docs/LINUX-CUDA-COMPAT.md)
+[릴리스 노트](docs/RELEASE-NOTES-v1.2.3.md) · [검증 체크리스트](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA 가이드](docs/LINUX-CUDA-COMPAT.md)
 
 ## 라이선스 및 제3자 고지
 
