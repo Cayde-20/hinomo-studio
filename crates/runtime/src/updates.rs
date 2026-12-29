@@ -79,7 +79,21 @@ impl UpdatePrivacy {
         Ok(())
     }
 
-    fn token(&self, private: bool, manual: bool) -> CancellationToken {
+    pub fn is_private(&self) -> bool {
+        self.token(false, false).is_cancelled()
+    }
+    pub(crate) fn authorize(
+        &self,
+        cancel: &CancellationToken,
+        f: impl FnOnce() -> Result<(), crate::portable::Error>,
+    ) -> Result<(), crate::portable::Error> {
+        let token = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if cancel.is_cancelled() || token.is_cancelled() {
+            return Err(crate::portable::Error::Private);
+        }
+        f()
+    }
+    pub(crate) fn token(&self, private: bool, manual: bool) -> CancellationToken {
         if manual {
             return CancellationToken::new();
         }
@@ -138,7 +152,7 @@ pub struct AppUpdate {
     pub auto_check_updates: bool,
 }
 
-fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
     let mut parts = tag.strip_prefix('v').unwrap_or(tag).split('.');
     let mut number = || {
         let part = parts.next()?;
