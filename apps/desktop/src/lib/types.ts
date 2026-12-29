@@ -167,6 +167,9 @@ export interface EnginePathView {
   error: string | null;
 }
 
+export type PortableStatus = "ready" | "manual" | "private" | "security" | "permission" | "busy"
+  | "conflict" | "network" | "failed" | "rollback" | "recovery" | "downloading" | "verifying" | "preparing";
+
 export interface AppUpdate {
   status: "unavailable" | "up_to_date" | "dismissed" | "update_available";
   current_version: string;

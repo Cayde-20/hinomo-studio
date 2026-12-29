@@ -14,6 +14,7 @@ import type {
   EngineCatalogItem,
   EnginePaths,
   AppUpdate,
+  PortableStatus,
   UpdateReport,
   EngineInstallProgressEvent,
   OperationSnapshot,
@@ -817,4 +818,20 @@ export async function cancelPowerAction(): Promise<boolean> {
   mockCountdown = null;
   emitMock({ action, remaining_seconds: 0, status: "cancelled", message: null });
   return true;
+}
+
+export const confirmPortableHealth = () =>
+  isTauriRuntime() ? invoke<void>("confirm_portable_health") : Promise.resolve();
+
+export const portableStatus = (latestTag: string) =>
+  isTauriRuntime() ? invoke<void>("portable_status", { latestTag }) : Promise.reject("manual");
+
+export async function applyPortableUpdate(latestTag: string, progress: (status: PortableStatus) => void) {
+  if (!isTauriRuntime()) throw new Error("Desktop only");
+  const stop = await listen<PortableStatus>("portable-progress", event => progress(event.payload));
+  try {
+    await invoke<void>("apply_portable_update", { latestTag });
+  } finally {
+    stop();
+  }
 }

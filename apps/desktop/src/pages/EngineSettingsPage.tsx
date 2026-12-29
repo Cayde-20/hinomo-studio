@@ -1,3 +1,4 @@
+import { PortableUpdate, type PortableControl } from "../components/PortableUpdate";
 import { appVersionLabel, currentAppVersionLabel } from "../lib/appUpdate";
 import { formatFfmpegProgress } from "../lib/i18n";
 import { HelpHint } from "../components/HelpHint";
@@ -53,7 +54,6 @@ import {
   formatBytes,
   checkEngineUpdates,
   dismissEngineUpdate,
-  openAppRelease,
   openEngineChanges,
   setAutoCheckUpdates,
   isTauriRuntime,
@@ -117,6 +117,7 @@ interface EngineSettingsPageProps {
   privateMode: boolean;
   appUpdate: AppUpdate | null;
   appChecking: boolean;
+  portable: PortableControl;
   onCheckAppUpdate: () => Promise<void>;
   onAutoCheckChange: (enabled: boolean) => void;
   engines: EngineCatalogItem[];
@@ -220,6 +221,7 @@ export default function EngineSettingsPage({
   privateMode,
   appUpdate,
   appChecking,
+  portable,
   onCheckAppUpdate,
   onAutoCheckChange,
   engines,
@@ -1082,11 +1084,7 @@ export default function EngineSettingsPage({
                     <Button size="sm" variant="secondary" label={t("checkAppUpdate")}
                       isLoading={appChecking} isDisabled={!isTauriRuntime() || appChecking || checking}
                       onClick={onCheckAppUpdate} />
-                    {hasNewAppVersion && (
-                      <Button size="sm" variant="ghost" label={t("openDownload")}
-                        onClick={() => void openAppRelease(appUpdate.latest_tag)
-                          .catch(error => showToast({ body: String(error), uniqueID: "app-release-error" }))} />
-                    )}
+                    {hasNewAppVersion && <PortableUpdate control={portable} />}
                   </HStack>
                   <HStack gap={4} wrap="wrap" vAlign="center">
                     <Button size="sm" variant="secondary" icon={<Icon icon={ArrowPathIcon} size="xsm" />}

@@ -1,5 +1,5 @@
 import packageInfo from "../../package.json" with { type: "json" };
-import type { AppUpdate } from "./types";
+import type { AppUpdate, PortableStatus } from "./types";
 
 export const localAppVersion = packageInfo.version;
 export type AppUpdateState = AppUpdate & { sessionOnly?: boolean };
@@ -26,4 +26,18 @@ export function appVersionLabel(version: string): string {
 
 export function currentAppVersionLabel(update: AppUpdate | null): string {
   return appVersionLabel(update?.current_version || localAppVersion);
+}
+
+export function portableFailure(error: unknown): PortableStatus {
+  switch (error) {
+    case "manual": case "private": case "security": case "permission": case "busy":
+    case "conflict": case "network": case "rollback": case "recovery": return error;
+    default: return "failed";
+  }
+}
+
+export function portableAction(status: PortableStatus | null) {
+  if (status === "ready") return "apply";
+  if (status === "manual" || status === "permission" || status === "private") return "release";
+  return null;
 }

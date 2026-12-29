@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { appUpdateResult, appVersionLabel, currentAppVersionLabel, sessionDismissal, shouldShowAppUpdateBanner } from "../appUpdate.ts";
+import { portableAction, portableFailure, appUpdateResult, appVersionLabel, currentAppVersionLabel, sessionDismissal, shouldShowAppUpdateBanner } from "../appUpdate.ts";
 import { checkAppUpdate, dismissAppUpdate, openAppRelease } from "../tauriBridge.ts";
 import type { AppUpdate } from "../types.ts";
 
@@ -50,4 +50,17 @@ test("Current version survives an interrupted initial update check", async () =>
   const preview = await checkAppUpdate(false, false);
   assert.equal(currentAppVersionLabel({ ...preview, current_version: "" }), "v1.2.3");
   assert.equal(currentAppVersionLabel(preview), "v1.2.3");
+});
+
+test("Portable replacement never offers manual installation after a security failure", () => {
+  assert.equal(portableAction("ready"), "apply");
+  for (const code of ["private", "manual", "permission"]) {
+    assert.equal(portableAction(portableFailure(code)), "release");
+  }
+  for (const code of ["security", "conflict", "recovery", "rollback", "busy", "network", "failed", "unexpected"]) {
+    assert.equal(portableAction(portableFailure(code)), null);
+  }
+  for (const stage of ["downloading", "verifying", "preparing", null] as const) {
+    assert.equal(portableAction(stage), null);
+  }
 });

@@ -1,3 +1,4 @@
+import { usePortableUpdate } from "./components/PortableUpdate";
 import { isActiveOperation, mergeOperationEvent, reconcileActiveOperations, type OperationMap } from "./lib/operationState";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AppShell } from "@astryxdesign/core/AppShell";
@@ -191,6 +192,8 @@ export default function App() {
       operations.push(pending);
     }
   }
+  const portable = usePortableUpdate(appUpdate, privateMode,
+    appChecking || hasActiveJob || operations.length > 0 || isInstallingFfmpeg || countdown !== null);
   const operationProps = { operations, cancelling, onCancelling };
 
   const clearPendingInstall = (engineId: string) => {
@@ -221,11 +224,12 @@ export default function App() {
   }, []);
 
   const changePrivateMode = useCallback((enabled: boolean) => {
+    if (portable.running) return;
     void syncPrivateMode(enabled).catch(error => appendActivity(String(error)));
     appRequest.current++;
     setAppChecking(false);
     setPrivateMode(enabled);
-  }, [appendActivity]);
+  }, [appendActivity, portable.running]);
 
   const [pathLocks, setPathLocks] = useState<ReadonlySet<string>>(new Set());
   const [{ refresh: refreshEngines, changePaths }] = useState(() =>
@@ -457,7 +461,7 @@ export default function App() {
         }
       >
         <VStack height="100%" gap={0}>
-          <AppUpdateBanner update={appUpdate} onDismiss={onDismissAppUpdate} busy={appChecking} />
+          <AppUpdateBanner update={appUpdate} onDismiss={onDismissAppUpdate} portable={portable} busy={appChecking || portable.running} />
           {route !== "engines" && ffmpegStatus && !ffmpegStatus.available && (
             <Banner
               status="warning"
@@ -544,7 +548,8 @@ export default function App() {
               initialEngineId={settings.engineId}
               privateMode={privateMode}
               appUpdate={appUpdate}
-              appChecking={appChecking}
+              appChecking={appChecking || portable.running}
+              portable={portable}
               onCheckAppUpdate={onCheckAppUpdate}
               onAutoCheckChange={enabled => setAppUpdate(previous =>
                 previous && { ...previous, auto_check_updates: enabled }

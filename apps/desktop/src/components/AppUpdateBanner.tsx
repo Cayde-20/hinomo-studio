@@ -5,16 +5,17 @@ import { Text } from "@astryxdesign/core/Text";
 import { useToast } from "@astryxdesign/core/Toast";
 import { appVersionLabel, shouldShowAppUpdateBanner } from "../lib/appUpdate";
 import { useTranslation } from "../lib/language";
-import { openAppRelease } from "../lib/tauriBridge";
+import { PortableUpdate, type PortableControl } from "./PortableUpdate";
 import type { AppUpdate } from "../lib/types";
 
 interface AppUpdateBannerProps {
   update: AppUpdate | null;
   onDismiss: (latestTag: string) => Promise<void>;
   busy: boolean;
+  portable: PortableControl;
 }
 
-export function AppUpdateBanner({ update, onDismiss, busy }: AppUpdateBannerProps) {
+export function AppUpdateBanner({ update, onDismiss, busy, portable }: AppUpdateBannerProps) {
   const t = useTranslation();
   const showToast = useToast();
   if (!shouldShowAppUpdateBanner(update)) return null;
@@ -35,8 +36,7 @@ export function AppUpdateBanner({ update, onDismiss, busy }: AppUpdateBannerProp
       }
       endContent={
         <HStack gap={2} wrap="wrap">
-          <Button size="sm" variant="secondary" label={t("openDownload")}
-            onClick={() => void openAppRelease(update.latest_tag).catch(showError)} />
+          <PortableUpdate control={portable} />
           <Button size="sm" variant="ghost" label={t("dismissAppUpdate")} isDisabled={busy}
             onClick={() => void onDismiss(update.latest_tag).catch(showError)} />
         </HStack>
