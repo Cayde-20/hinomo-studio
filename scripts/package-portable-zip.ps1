@@ -144,7 +144,14 @@ try {
         }
         Assert-Package $stage
         $archive = Join-Path $temp "$name.zip"
-        [IO.Compression.ZipFile]::CreateFromDirectory($stage, $archive, 'Optimal', $true)
+        # Windows PowerShell's CreateFromDirectory can emit backslashes in ZIP names.
+        $stream = [IO.Compression.ZipFile]::Open($archive, 'Create')
+        try {
+            foreach ($path in @($exeName) + $managed) {
+                [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $stream, (Join-Path $stage $path), "$name/$path", 'Optimal') | Out-Null
+            }
+        } finally { $stream.Dispose() }
         $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
         $checksum = "$hash  $name.zip"
         [IO.File]::WriteAllLines("$archive.sha256", [string[]]@($checksum), [Text.Encoding]::ASCII)
