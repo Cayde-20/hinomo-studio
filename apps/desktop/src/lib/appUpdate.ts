@@ -41,3 +41,18 @@ export function portableAction(status: PortableStatus | null) {
   if (status === "manual" || status === "permission" || status === "private") return "release";
   return null;
 }
+
+export type PortableStartup = "checking" | "ready" | "recovery";
+
+export async function checkPortableStartup(confirm: () => Promise<void>): Promise<PortableStartup> {
+  try {
+    await confirm();
+    return "ready";
+  } catch {
+    return "recovery";
+  }
+}
+
+export function showRecoveryNotice(startup: PortableStartup, status?: PortableStatus | null) {
+  return startup === "recovery" || status === "recovery";
+}

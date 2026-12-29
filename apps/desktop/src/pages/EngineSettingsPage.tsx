@@ -1,4 +1,4 @@
-import { PortableUpdate, type PortableControl } from "../components/PortableUpdate";
+import { PortableUpdate, RecoveryGuidance, type PortableControl } from "../components/PortableUpdate";
 import { appVersionLabel, currentAppVersionLabel } from "../lib/appUpdate";
 import { formatFfmpegProgress } from "../lib/i18n";
 import { HelpHint } from "../components/HelpHint";
@@ -213,7 +213,15 @@ function EngineFolders({ engine, busy, changePaths }: {
   );
 }
 
-export default function EngineSettingsPage({
+export default function EngineSettingsPage(props: EngineSettingsPageProps) {
+  const t = useTranslation();
+  if (props.portable.recovery) {
+    return <RecoveryGuidance title={t("engines")} />;
+  }
+  return <EngineSettingsContent {...props} />;
+}
+
+function EngineSettingsContent({
   hasActiveJob,
   activeCategory,
   setActiveCategory,

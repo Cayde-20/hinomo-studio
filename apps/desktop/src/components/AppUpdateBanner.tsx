@@ -18,6 +18,9 @@ interface AppUpdateBannerProps {
 export function AppUpdateBanner({ update, onDismiss, busy, portable }: AppUpdateBannerProps) {
   const t = useTranslation();
   const showToast = useToast();
+  if (portable.recovery) {
+    return <Banner container="section" status="error" title={t("portableRecoveryTitle")} description={t("portable_recovery")} />;
+  }
   if (!shouldShowAppUpdateBanner(update)) return null;
 
   const showError = (error: unknown) => showToast({ body: String(error), uniqueID: "app-update-error" });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { portableAction, portableFailure, appUpdateResult, appVersionLabel, currentAppVersionLabel, sessionDismissal, shouldShowAppUpdateBanner } from "../appUpdate.ts";
+import { checkPortableStartup, showRecoveryNotice, portableAction, portableFailure, appUpdateResult, appVersionLabel, currentAppVersionLabel, sessionDismissal, shouldShowAppUpdateBanner } from "../appUpdate.ts";
 import { checkAppUpdate, dismissAppUpdate, openAppRelease } from "../tauriBridge.ts";
 import type { AppUpdate } from "../types.ts";
 
@@ -63,4 +63,18 @@ test("Portable replacement never offers manual installation after a security fai
   for (const stage of ["downloading", "verifying", "preparing", null] as const) {
     assert.equal(portableAction(stage), null);
   }
+});
+
+test("Startup recovery survives up-to-date and unavailable release reports", async () => {
+  const startup = await checkPortableStartup(async () => { throw new Error("health check failed"); });
+  assert.equal(startup, "recovery");
+  const preview = await checkAppUpdate(false, false);
+  for (const status of ["up_to_date", "unavailable", "update_available"] as const) {
+    const release = appUpdateResult({ ...preview, status, latest_tag: "v1.2.3" }, false, "");
+    assert.equal(shouldShowAppUpdateBanner(release), status === "update_available");
+    assert.equal(showRecoveryNotice(startup, null), true);
+  }
+  assert.equal(portableAction(showRecoveryNotice(startup) ? "recovery" : "ready"), null);
+  assert.equal(showRecoveryNotice("ready", "recovery"), true);
+  assert.equal(showRecoveryNotice("ready", "ready"), false);
 });
