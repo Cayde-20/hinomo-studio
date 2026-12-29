@@ -5,7 +5,7 @@ const MIB: u64 = 1024 * 1024;
 
 struct Volume {
     id: String,
-    available: u64,
+    available: Option<u64>,
 }
 
 impl Volume {
@@ -16,7 +16,11 @@ impl Volume {
     ) -> io::Result<Self> {
         let available = match known {
             Some(previous) if previous.id == id => previous.available,
-            _ => available()?,
+            _ => available()
+                .inspect_err(|error| {
+                    eprintln!("disk space unavailable for volume: {}", error.kind())
+                })
+                .ok(),
         };
         Ok(Self { id, available })
     }
@@ -45,15 +49,16 @@ fn shortage(
     video: bool,
 ) -> Option<(&'static str, u64, u64)> {
     let (work, output) = (work.ok()?, output.ok()?);
+    let (work_free, output_free) = (work.available?, output.available?);
     let required = if video { 256 * MIB } else { 16 * MIB };
     if work.id == output.id {
-        let available = work.available.min(output.available);
+        let available = work_free.min(output_free);
         return (available < required).then_some(("workspace and output", available, required));
     }
-    [("workspace", work), ("output", output)]
+    [("workspace", work_free), ("output", output_free)]
         .into_iter()
-        .find(|(_, volume)| volume.available < required)
-        .map(|(role, volume)| (role, volume.available, required))
+        .find(|(_, available)| *available < required)
+        .map(|(role, available)| (role, available, required))
 }
 
 fn volume(path: &Path, known: Option<&Volume>) -> io::Result<Volume> {
@@ -117,7 +122,7 @@ mod tests {
     fn space(id: &str, mib: u64) -> io::Result<Volume> {
         Ok(Volume {
             id: id.into(),
-            available: mib * MIB,
+            available: Some(mib * MIB),
         })
     }
 
@@ -184,5 +189,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn failed_space_probe_is_reused_only_on_the_same_volume() {
+        let work = Volume::measure("a".into(), None, || {
+            Err(io::ErrorKind::PermissionDenied.into())
+        })
+        .unwrap();
+        let same =
+            Volume::measure("a".into(), Some(&work), || panic!("failed probe retried")).unwrap();
+        let other = Volume::measure("b".into(), Some(&work), || Ok(255 * MIB)).unwrap();
+        assert_eq!(same.available, None);
+        assert_eq!(other.available, Some(255 * MIB));
+        assert!(shortage(Ok(work), Ok(same), true).is_none());
     }
 }
