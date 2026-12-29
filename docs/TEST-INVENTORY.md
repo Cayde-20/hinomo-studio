@@ -1,18 +1,18 @@
 # Hinomo Studio 테스트 인벤토리
 
-v1.3.0 포터블 교체 중단 복구 수정본(기준 `f4376c3`)의 Windows Rust 테스트는 316건이다. 엄격 모드에서 GPU 없는 필터로 293건, 별도 NVENC 실행으로 22건을 확인한다. 필터 없는 `cargo test --workspace --locked`는 두 계층을 함께 실행하고 실모델 1건을 무시한다.
+v1.3.0 포터블 설치 폴더 이동 보호 수정본(기준 `548cd6e`)의 Windows Rust 테스트는 318건이다. 엄격 모드에서 GPU 없는 필터로 295건, 별도 NVENC 실행으로 22건을 확인한다. 필터 없는 `cargo test --workspace --locked`는 두 계층을 함께 실행하고 실모델 1건을 무시한다.
 
 | 대상 | GPU 없는 CI 필수 | NVENC 하드웨어 | 실 CUDA 모델 | 합계 |
 | --- | ---: | ---: | ---: | ---: |
 | `crates/core` | 26 | 0 | 0 | 26 |
 | `crates/media` | 16 | 3 | 0 | 19 |
-| `crates/runtime` | 198 | 8 | 0 | 206 |
+| `crates/runtime` | 200 | 8 | 0 | 208 |
 | `apps/desktop/src-tauri` | 53 | 11 | 1 | 65 |
-| 합계 | 293 | 22 | 1 | 316 |
+| 합계 | 295 | 22 | 1 | 318 |
 
 ## CI 실행 계약
 
-1. [verify-core](../.github/workflows/ci.yml)는 `windows-latest`에서 `HINOMO_STRICT_TESTS=1`로 실행한다. Rust 외에 [npm test](../apps/desktop/package.json) 47건(TypeScript 42, MJS 5), Python SDK 32건, mock 독립 실행 8개 시나리오, 라이선스 목록과 합성 자료 생성을 검사한다. Rust에는 M1 24건, 수명주기 회귀 4건, IPC 계약 8건, 엔진 스모크 10개 파일 58건, 미디어 단위·계약·통합 16건이 포함된다.
+1. [verify-core](../.github/workflows/ci.yml)는 `windows-latest`에서 `HINOMO_STRICT_TESTS=1`로 실행한다. Rust 외에 [npm test](../apps/desktop/package.json) 49건(TypeScript 44, MJS 5), Python SDK 32건, mock 독립 실행 8개 시나리오, 라이선스 목록과 합성 자료 생성을 검사한다. Rust에는 M1 24건, 수명주기 회귀 4건, IPC 계약 8건, 엔진 스모크 10개 파일 58건, 미디어 단위·계약·통합 16건이 포함된다.
 2. [GPU 하네스](../scripts/run-gpu-verification.ps1)의 `-ListNvencTests`가 반환하는 전체 이름만 `--exact --skip`으로 제외한다. CI 요약의 `Deferred (NVENC hardware required)`에 각 이름을 표시한다. `verify-real-gpu`는 같은 목록을 `-RunNvencSuite`로 실행한다. 모델 대역을 쓰더라도 최종 인코딩과 일부 중간 체크포인트는 실제 NVENC를 사용한다.
 3. `workflow_dispatch`에서 `run_gpu_e2e=true`를 선택하면 위 하드웨어 검사에 이어 `-RunRealLama`가 유일한 `#[ignore]` 테스트를 실행한다. [GPU 검증 절차](GPU-VERIFICATION.md)에 따라 두 보고서를 구분한다.
 
@@ -143,6 +143,8 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [appUpdate.test.ts](../apps/desktop/src/lib/__tests__/appUpdate.test.ts#L48) | 단위 | 1 | `Current version survives an interrupted initial update check` |
 | [appUpdate.test.ts](../apps/desktop/src/lib/__tests__/appUpdate.test.ts#L55) | 계약 | 1 | `Portable replacement never offers manual installation after a security failure` |
 | [appUpdate.test.ts](../apps/desktop/src/lib/__tests__/appUpdate.test.ts#L68) | 단위 | 1 | `Startup recovery survives up-to-date and unavailable release reports` |
+| [appUpdate.test.ts](../apps/desktop/src/lib/__tests__/appUpdate.test.ts#L82) | 단위 | 1 | `Rechecking an app release disables actions without reporting active work` |
+| [appUpdate.test.ts](../apps/desktop/src/lib/__tests__/appUpdate.test.ts#L93) | 단위 | 1 | `A dismissed release keeps its progress and failure banner until acknowledged` |
 | [engineNavigation.test.ts](../apps/desktop/src/lib/__tests__/engineNavigation.test.ts#L9) | 단위 | 1 | `navigation preserves the last category without reopening an install dialog` |
 | [engineNavigation.test.ts](../apps/desktop/src/lib/__tests__/engineNavigation.test.ts#L16) | 단위 | 1 | `context opens the selected engine category or translation profiles` |
 | [engineNavigation.test.ts](../apps/desktop/src/lib/__tests__/engineNavigation.test.ts#L21) | 단위 | 1 | `installation prompts select only missing active engines and omit STT for previews` |
@@ -367,10 +369,12 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [tests.rs](../crates/runtime/src/portable/tests.rs#L152) | 통합 | 1 | `windows_junction_is_not_a_distribution_directory` |
 | [tests.rs](../crates/runtime/src/portable/tests.rs#L172) | 계약 | 1 | `private_and_development_builds_cannot_apply` |
 | [tests.rs](../crates/runtime/src/portable/tests.rs#L184) | 통합 | 1 | `windows_health_commit_rollback_partial_and_hung_child` |
-| [tests.rs](../crates/runtime/src/portable/tests.rs#L311) | 통합 | 1 | `windows_parent_handoff_verifies_staged_release_before_exit` |
-| [tests.rs](../crates/runtime/src/portable/tests.rs#L442) | 통합 | 1 | `interrupted_install_never_starts_mixed_adapters` |
-| [tests.rs](../crates/runtime/src/portable/tests.rs#L517) | 통합 | 1 | `interrupted_restore_requires_signed_order_backup_and_ownership` |
-| [tests.rs](../crates/runtime/src/portable/tests.rs#L604) | 통합 | 1 | `pending_health_requires_helper_target_and_commit` |
+| [tests.rs](../crates/runtime/src/portable/tests.rs#L312) | 통합 | 1 | `windows_parent_handoff_verifies_staged_release_before_exit` |
+| [tests.rs](../crates/runtime/src/portable/tests.rs#L443) | 통합 | 1 | `interrupted_install_never_starts_mixed_adapters` |
+| [tests.rs](../crates/runtime/src/portable/tests.rs#L518) | 통합 | 1 | `interrupted_restore_requires_signed_order_backup_and_ownership` |
+| [tests.rs](../crates/runtime/src/portable/tests.rs#L605) | 통합 | 1 | `pending_health_requires_helper_target_and_commit` |
+| [tests.rs](../crates/runtime/src/portable/tests.rs#L691) | 통합 | 1 | `moved_install_blocks_incomplete_updates_and_accepts_verified_completion` |
+| [tests.rs](../crates/runtime/src/portable/tests.rs#L792) | 통합 | 1 | `pending_marker_must_match_the_journal_and_never_replace_user_files` |
 
 ### `crates/runtime/tests/`
 
