@@ -8,14 +8,28 @@ struct Volume {
     available: u64,
 }
 
+impl Volume {
+    fn measure(
+        id: String,
+        known: Option<&Self>,
+        available: impl FnOnce() -> io::Result<u64>,
+    ) -> io::Result<Self> {
+        let available = match known {
+            Some(previous) if previous.id == id => previous.available,
+            _ => available()?,
+        };
+        Ok(Self { id, available })
+    }
+}
+
 pub(super) fn preflight(work: &Path, output: &Path, video: bool) -> Result<(), SchedulerError> {
-    let probe = |role, path: &Path| {
-        volume(path).inspect_err(|error| {
+    let probe = |role, path: &Path, known: Option<&Volume>| {
+        volume(path, known).inspect_err(|error| {
             eprintln!("disk space unavailable for {role}: {}", error.kind());
         })
     };
-    let work = probe("workspace", work);
-    let output = probe("output", output);
+    let work = probe("workspace", work, None);
+    let output = probe("output", output, work.as_ref().ok());
     if let Some((role, available, required)) = shortage(work, output, video) {
         eprintln!(
             "insufficient disk space for {role}: {available} bytes available, {required} required"
@@ -31,37 +45,36 @@ fn shortage(
     video: bool,
 ) -> Option<(&'static str, u64, u64)> {
     let (work, output) = (work.ok()?, output.ok()?);
-    let share = if video { 128 * MIB } else { 8 * MIB };
+    let required = if video { 256 * MIB } else { 16 * MIB };
     if work.id == output.id {
         let available = work.available.min(output.available);
-        return (available < 2 * share).then_some(("workspace and output", available, 2 * share));
+        return (available < required).then_some(("workspace and output", available, required));
     }
     [("workspace", work), ("output", output)]
         .into_iter()
-        .find(|(_, volume)| volume.available < share)
-        .map(|(role, volume)| (role, volume.available, share))
+        .find(|(_, volume)| volume.available < required)
+        .map(|(role, volume)| (role, volume.available, required))
 }
 
-fn volume(path: &Path) -> io::Result<Volume> {
+fn volume(path: &Path, known: Option<&Volume>) -> io::Result<Volume> {
     for ancestor in path.ancestors() {
         if ancestor.try_exists()? {
-            return probe_volume(ancestor);
+            return probe_volume(ancestor, known);
         }
     }
     Err(io::ErrorKind::NotFound.into())
 }
 
 #[cfg(unix)]
-fn probe_volume(path: &Path) -> io::Result<Volume> {
+fn probe_volume(path: &Path, known: Option<&Volume>) -> io::Result<Volume> {
     use std::os::unix::fs::MetadataExt;
-    Ok(Volume {
-        id: path.metadata()?.dev().to_string(),
-        available: fs2::available_space(path)?,
+    Volume::measure(path.metadata()?.dev().to_string(), known, || {
+        fs2::available_space(path)
     })
 }
 
 #[cfg(windows)]
-fn probe_volume(path: &Path) -> io::Result<Volume> {
+fn probe_volume(path: &Path, known: Option<&Volume>) -> io::Result<Volume> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         GetDiskFreeSpaceExW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
@@ -69,7 +82,6 @@ fn probe_volume(path: &Path) -> io::Result<Volume> {
     let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut mount = vec![0u16; path.len() + 2];
     let mut guid = [0u16; 64];
-    let mut available = 0;
     unsafe {
         if GetVolumePathNameW(path.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) == 0
             || GetVolumeNameForVolumeMountPointW(
@@ -77,19 +89,24 @@ fn probe_volume(path: &Path) -> io::Result<Volume> {
                 guid.as_mut_ptr(),
                 guid.len() as u32,
             ) == 0
-            || GetDiskFreeSpaceExW(
-                path.as_ptr(),
-                &mut available,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            ) == 0
         {
             return Err(io::Error::last_os_error());
         }
     }
-    Ok(Volume {
-        id: String::from_utf16_lossy(&guid),
-        available,
+    Volume::measure(String::from_utf16_lossy(&guid), known, || {
+        let mut available = 0;
+        if unsafe {
+            GetDiskFreeSpaceExW(
+                path.as_ptr(),
+                &mut available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(available)
     })
 }
 
@@ -109,23 +126,25 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let work = root.path().canonicalize().unwrap();
         let output = work.join("new/subdir");
-        assert_eq!(volume(&work).unwrap().id, volume(&output).unwrap().id);
+        assert_eq!(
+            volume(&work, None).unwrap().id,
+            volume(&output, None).unwrap().id
+        );
         assert!(!output.exists());
     }
 
     #[test]
-    fn shared_volume_sums_shares_and_separate_volumes_check_each_once() {
-        assert!(shortage(space("a", 256), space("a", 256), true).is_none());
-        assert!(shortage(space("a", 200), space("a", 200), true).is_some());
-        assert!(shortage(space("a", 128), space("b", 128), true).is_none());
-        assert_eq!(
-            shortage(space("a", 127), space("b", 512), true).unwrap().0,
-            "workspace"
-        );
-        assert_eq!(
-            shortage(space("a", 512), space("b", 127), true).unwrap().0,
-            "output"
-        );
+    fn shared_volume_is_measured_once_and_requires_one_full_floor() {
+        for (video, floor) in [(false, 16), (true, 256)] {
+            for mib in [floor - 1, floor] {
+                let work = space("a", mib).unwrap();
+                let output = Volume::measure("a".into(), Some(&work), || panic!("duplicate probe"));
+                assert_eq!(
+                    shortage(Ok(work), output, video),
+                    (mib < floor).then_some(("workspace and output", mib * MIB, floor * MIB))
+                );
+            }
+        }
     }
 
     #[test]
@@ -149,5 +168,21 @@ mod tests {
     fn exhausted_volumes_block_subtitles_and_video() {
         assert!(shortage(space("a", 15), space("a", 15), false).is_some());
         assert!(shortage(space("a", 0), space("b", 512), true).is_some());
+    }
+
+    #[test]
+    fn separate_volumes_require_full_floor_in_both_directions() {
+        for (video, floor) in [(false, 16), (true, 256)] {
+            assert!(shortage(space("a", floor), space("b", floor), video).is_none());
+            for (work, output, role) in [
+                (floor - 1, floor, "workspace"),
+                (floor, floor - 1, "output"),
+            ] {
+                assert_eq!(
+                    shortage(space("a", work), space("b", output), video),
+                    Some((role, (floor - 1) * MIB, floor * MIB))
+                );
+            }
+        }
     }
 }
