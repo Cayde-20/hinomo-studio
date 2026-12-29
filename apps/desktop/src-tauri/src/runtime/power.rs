@@ -107,6 +107,7 @@ pub(super) enum PowerState {
     Idle,
     Countdown(CancellationToken),
     Executing,
+    Updating,
 }
 
 impl AppRuntime {
@@ -135,11 +136,27 @@ impl AppRuntime {
     ) -> Result<std::sync::MutexGuard<'_, PowerState>, String> {
         let guard = self.lock_power()?;
         match &*guard {
+            PowerState::Updating => return Err("update in progress".into()),
             PowerState::Executing => return Err("power action in progress".into()),
             PowerState::Countdown(token) => token.cancel(),
             PowerState::Idle => {}
         }
         Ok(guard)
+    }
+
+    pub(crate) fn reserve_update(
+        &self,
+    ) -> Result<UpdateReservation<'_>, hinomo_runtime::portable::Error> {
+        use hinomo_runtime::portable::Error::Busy;
+        let mut guard = self.lock_power().map_err(|_| Busy)?;
+        if !matches!(*guard, PowerState::Idle)
+            || self.power_blocked(false, &[]).map_err(|_| Busy)?
+            || !self.list_active_operations().is_empty()
+        {
+            return Err(Busy);
+        }
+        *guard = PowerState::Updating;
+        Ok(UpdateReservation(self))
     }
 
     pub fn cancel_power_action(&self) -> Result<bool, String> {
@@ -278,5 +295,14 @@ impl AppRuntime {
             action,
             status: "countdown".into(),
         })
+    }
+}
+
+pub(crate) struct UpdateReservation<'a>(&'a AppRuntime);
+impl Drop for UpdateReservation<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.lock_power() {
+            *guard = PowerState::Idle;
+        }
     }
 }

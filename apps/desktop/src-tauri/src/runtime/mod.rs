@@ -231,6 +231,7 @@ impl AppRuntime {
     where
         F: Fn(FfmpegInstallProgress) + Send + Sync + 'static,
     {
+        let _work = self.begin_protected_work()?;
         let _guard = self.ffmpeg_install_lock.lock().await;
         let data_dir = self.data_dir.clone();
         let (tools, status) = install_managed_ffmpeg(&data_dir, on_progress).await?;

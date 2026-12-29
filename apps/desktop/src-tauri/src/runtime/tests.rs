@@ -4480,3 +4480,22 @@ async fn m4_submit_job_dry_run_e2e_diffueraser_ltx_seedvr2() {
     assert_eq!((info.width, info.height), (320, 240));
     assert_eq!(info.audio_codecs, vec!["aac"]);
 }
+
+#[test]
+fn update_reservation_excludes_work_and_power() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = test_runtime(dir.path());
+    let work = runtime.begin_protected_work().unwrap();
+    assert!(runtime.reserve_update().is_err());
+    drop(work);
+    *runtime.lock_power().unwrap() =
+        PowerState::Countdown(tokio_util::sync::CancellationToken::new());
+    assert!(runtime.reserve_update().is_err());
+    *runtime.lock_power().unwrap() = PowerState::Idle;
+    let update = runtime.reserve_update().unwrap();
+    assert!(runtime.reserve_update().is_err());
+    assert!(runtime.reserve_job_start().is_err());
+    assert!(runtime.begin_protected_work().is_err());
+    drop(update);
+    assert!(runtime.reserve_job_start().is_ok());
+}
