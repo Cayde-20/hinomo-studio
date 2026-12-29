@@ -1,18 +1,18 @@
 # Hinomo Studio 테스트 인벤토리
 
-v1.3.0 모듈 분리 및 자원 안정성 작업본(기준 `174027e`)의 Windows Rust 테스트는 298건이다. 엄격 모드에서 GPU 없는 필터로 275건, 별도 NVENC 실행으로 22건을 확인한다. 필터 없는 `cargo test --workspace --locked`는 두 계층을 함께 실행하고 실모델 1건을 무시한다.
+v1.3.0 서명 기반 포터블 교체 작업본(기준 `da06575`)의 Windows Rust 테스트는 308건이다. 엄격 모드에서 GPU 없는 필터로 285건, 별도 NVENC 실행으로 22건을 확인한다. 필터 없는 `cargo test --workspace --locked`는 두 계층을 함께 실행하고 실모델 1건을 무시한다.
 
 | 대상 | GPU 없는 CI 필수 | NVENC 하드웨어 | 실 CUDA 모델 | 합계 |
 | --- | ---: | ---: | ---: | ---: |
 | `crates/core` | 26 | 0 | 0 | 26 |
 | `crates/media` | 16 | 3 | 0 | 19 |
-| `crates/runtime` | 182 | 8 | 0 | 190 |
-| `apps/desktop/src-tauri` | 51 | 11 | 1 | 63 |
-| 합계 | 275 | 22 | 1 | 298 |
+| `crates/runtime` | 191 | 8 | 0 | 199 |
+| `apps/desktop/src-tauri` | 52 | 11 | 1 | 64 |
+| 합계 | 285 | 22 | 1 | 308 |
 
 ## CI 실행 계약
 
-1. [verify-core](../.github/workflows/ci.yml)는 `windows-latest`에서 `HINOMO_STRICT_TESTS=1`로 실행한다. Rust 외에 [npm test](../apps/desktop/package.json) 45건(TypeScript 40, MJS 5), Python SDK 32건, mock 독립 실행 8개 시나리오, 라이선스 목록과 합성 자료 생성을 검사한다. Rust에는 M1 24건, 수명주기 회귀 4건, IPC 계약 8건, 엔진 스모크 10개 파일 58건, 미디어 단위·계약·통합 16건이 포함된다.
+1. [verify-core](../.github/workflows/ci.yml)는 `windows-latest`에서 `HINOMO_STRICT_TESTS=1`로 실행한다. Rust 외에 [npm test](../apps/desktop/package.json) 46건(TypeScript 41, MJS 5), Python SDK 32건, mock 독립 실행 8개 시나리오, 라이선스 목록과 합성 자료 생성을 검사한다. Rust에는 M1 24건, 수명주기 회귀 4건, IPC 계약 8건, 엔진 스모크 10개 파일 58건, 미디어 단위·계약·통합 16건이 포함된다.
 2. [GPU 하네스](../scripts/run-gpu-verification.ps1)의 `-ListNvencTests`가 반환하는 전체 이름만 `--exact --skip`으로 제외한다. CI 요약의 `Deferred (NVENC hardware required)`에 각 이름을 표시한다. `verify-real-gpu`는 같은 목록을 `-RunNvencSuite`로 실행한다. 모델 대역을 쓰더라도 최종 인코딩과 일부 중간 체크포인트는 실제 NVENC를 사용한다.
 3. `workflow_dispatch`에서 `run_gpu_e2e=true`를 선택하면 위 하드웨어 검사에 이어 `-RunRealLama`가 유일한 `#[ignore]` 테스트를 실행한다. [GPU 검증 절차](GPU-VERIFICATION.md)에 따라 두 보고서를 구분한다.
 
@@ -61,7 +61,7 @@ cargo test --workspace --locked -- --exact --show-output @skip
 
 | 파일 | 계층 | 건수 | 테스트 |
 | --- | --- | ---: | --- |
-| [lib.rs](../apps/desktop/src-tauri/src/lib.rs#L648) | 통합 | 1 | `m1_submit_job_runs_cancels_and_completes_from_non_tokio_thread` |
+| [lib.rs](../apps/desktop/src-tauri/src/lib.rs#L695) | 통합 | 1 | `m1_submit_job_runs_cancels_and_completes_from_non_tokio_thread` |
 | [operations.rs](../apps/desktop/src-tauri/src/operations.rs#L321) | 단위 | 1 | `completion_and_cancellation_commit_once` |
 | [operations.rs](../apps/desktop/src-tauri/src/operations.rs#L390) | 단위 | 1 | `list_active_restores_running_and_cancelling_snapshots` |
 | [operations.rs](../apps/desktop/src-tauri/src/operations.rs#L364) | 단위 | 1 | `preview_reserves_all_engines_and_gpu` |
@@ -114,6 +114,7 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3617) | 통합 | 1 | `m3b_submit_job_private_mode_blocks_remote_without_approval` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3938) | 통합 | 1 | `m3b_major1_app_runtime_resume_rejects_video_plus_subtitle_job_and_preserves_checkpoint` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4350) | 통합 | 1 | `m4_submit_job_dry_run_e2e_diffueraser_ltx_seedvr2` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4485) | 계약 | 1 | `update_reservation_excludes_work_and_power` |
 
 ### `apps/desktop/src-tauri/tests/`
 
@@ -139,6 +140,7 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [appUpdate.test.ts](../apps/desktop/src/lib/__tests__/appUpdate.test.ts#L26) | 단위 | 1 | `Browser preview keeps app update actions local` |
 | [appUpdate.test.ts](../apps/desktop/src/lib/__tests__/appUpdate.test.ts#L34) | 단위 | 1 | `Private manual results stay session-only after returning to normal mode` |
 | [appUpdate.test.ts](../apps/desktop/src/lib/__tests__/appUpdate.test.ts#L48) | 단위 | 1 | `Current version survives an interrupted initial update check` |
+| [appUpdate.test.ts](../apps/desktop/src/lib/__tests__/appUpdate.test.ts#L55) | 계약 | 1 | `Portable replacement never offers manual installation after a security failure` |
 | [engineNavigation.test.ts](../apps/desktop/src/lib/__tests__/engineNavigation.test.ts#L9) | 단위 | 1 | `navigation preserves the last category without reopening an install dialog` |
 | [engineNavigation.test.ts](../apps/desktop/src/lib/__tests__/engineNavigation.test.ts#L16) | 단위 | 1 | `context opens the selected engine category or translation profiles` |
 | [engineNavigation.test.ts](../apps/desktop/src/lib/__tests__/engineNavigation.test.ts#L21) | 단위 | 1 | `installation prompts select only missing active engines and omit STT for previews` |
@@ -337,15 +339,29 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L149) | 단위 | 1 | `exhausted_volumes_block_subtitles_and_video` |
 | [supervisor.rs](../crates/runtime/src/supervisor.rs#L1143) | 계약 | 1 | `private_progress_only_exposes_known_stage_labels` |
 | [translate.rs](../crates/runtime/src/translate.rs#L340) | 계약 | 1 | `major_m6_transport_rejects_insecure_remote_before_credentials` |
-| [updates.rs](../crates/runtime/src/updates.rs#L668) | 계약 | 1 | `app_semver_order_and_safe_release_urls` |
-| [updates.rs](../crates/runtime/src/updates.rs#L718) | 계약 | 1 | `app_release_filters_and_summary` |
-| [updates.rs](../crates/runtime/src/updates.rs#L752) | 계약 | 1 | `app_ttl_etag_offline_and_dismissal` |
-| [updates.rs](../crates/runtime/src/updates.rs#L823) | 계약 | 1 | `app_private_checks_never_persist` |
-| [updates.rs](../crates/runtime/src/updates.rs#L868) | 계약 | 1 | `app_cache_reads_legacy_engine_state` |
-| [updates.rs](../crates/runtime/src/updates.rs#L882) | 계약 | 1 | `app_pending_dismiss_cannot_persist_across_private_transition` |
-| [updates.rs](../crates/runtime/src/updates.rs#L912) | 계약 | 1 | `private_transition_after_sync_prevents_cache_persist` |
-| [updates.rs](../crates/runtime/src/updates.rs#L953) | 계약 | 1 | `private_transition_cancels_before_second_repository` |
-| [updates.rs](../crates/runtime/src/updates.rs#L993) | 계약 | 1 | `privacy_ttl_etag_dismiss_and_failure` |
+| [updates.rs](../crates/runtime/src/updates.rs#L682) | 계약 | 1 | `app_semver_order_and_safe_release_urls` |
+| [updates.rs](../crates/runtime/src/updates.rs#L732) | 계약 | 1 | `app_release_filters_and_summary` |
+| [updates.rs](../crates/runtime/src/updates.rs#L766) | 계약 | 1 | `app_ttl_etag_offline_and_dismissal` |
+| [updates.rs](../crates/runtime/src/updates.rs#L837) | 계약 | 1 | `app_private_checks_never_persist` |
+| [updates.rs](../crates/runtime/src/updates.rs#L882) | 계약 | 1 | `app_cache_reads_legacy_engine_state` |
+| [updates.rs](../crates/runtime/src/updates.rs#L896) | 계약 | 1 | `app_pending_dismiss_cannot_persist_across_private_transition` |
+| [updates.rs](../crates/runtime/src/updates.rs#L926) | 계약 | 1 | `private_transition_after_sync_prevents_cache_persist` |
+| [updates.rs](../crates/runtime/src/updates.rs#L967) | 계약 | 1 | `private_transition_cancels_before_second_repository` |
+| [updates.rs](../crates/runtime/src/updates.rs#L1007) | 계약 | 1 | `privacy_ttl_etag_dismiss_and_failure` |
+
+### `crates/runtime/src/portable/`
+
+| 파일 | 계층 | 건수 | 테스트 |
+| --- | --- | ---: | --- |
+| [download.rs](../crates/runtime/src/portable/download.rs#L92) | 계약 | 1 | `restrict_every_release_redirect` |
+| [tests.rs](../crates/runtime/src/portable/tests.rs#L44) | 계약 | 1 | `signed_bytes_key_and_version_floor` |
+| [tests.rs](../crates/runtime/src/portable/tests.rs#L79) | 통합 | 1 | `zip_policy_rejects_unsafe_names_and_collisions` |
+| [tests.rs](../crates/runtime/src/portable/tests.rs#L111) | 통합 | 1 | `zip_hash_attributes_and_contents_are_bound_to_manifest` |
+| [tests.rs](../crates/runtime/src/portable/tests.rs#L132) | 통합 | 1 | `user_modifications_and_new_path_collisions_block` |
+| [tests.rs](../crates/runtime/src/portable/tests.rs#L152) | 통합 | 1 | `windows_junction_is_not_a_distribution_directory` |
+| [tests.rs](../crates/runtime/src/portable/tests.rs#L172) | 계약 | 1 | `private_and_development_builds_cannot_apply` |
+| [tests.rs](../crates/runtime/src/portable/tests.rs#L184) | 통합 | 1 | `windows_health_commit_rollback_partial_and_hung_child` |
+| [tests.rs](../crates/runtime/src/portable/tests.rs#L311) | 통합 | 1 | `windows_parent_handoff_verifies_staged_release_before_exit` |
 
 ### `crates/runtime/tests/`
 
