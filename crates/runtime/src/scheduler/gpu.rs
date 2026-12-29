@@ -1,0 +1,243 @@
+use super::SchedulerError;
+use crate::supervisor::AttemptReport;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+pub(super) struct GpuGate {
+    state: Mutex<GateState>,
+    pub(super) notify: Notify,
+}
+#[derive(Default)]
+struct GateState {
+    active: bool,
+    paused: bool,
+    blocked: GpuBlock,
+    next: u64,
+    waiting: Vec<Waiter>,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum GpuBlock {
+    #[default]
+    Ready,
+    LocalTimeout {
+        resume_requested: bool,
+    },
+    TreeUnconfirmed,
+}
+struct Waiter {
+    id: u64,
+    local: bool,
+    priority: i32,
+    video_finished: Option<Arc<AtomicBool>>,
+}
+struct Registration {
+    gate: Arc<GpuGate>,
+    id: u64,
+}
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.gate
+            .state
+            .lock()
+            .unwrap()
+            .waiting
+            .retain(|waiter| waiter.id != self.id);
+        self.gate.notify.notify_waiters();
+    }
+}
+pub(super) struct GpuLease {
+    gate: Arc<GpuGate>,
+    pub(super) recovering: bool,
+}
+impl GpuLease {
+    pub(super) fn confirm_recovered(&mut self) {
+        if self.recovering {
+            let mut state = self.gate.state.lock().unwrap();
+            if matches!(state.blocked, GpuBlock::LocalTimeout { .. }) {
+                state.blocked = GpuBlock::Ready;
+            }
+            self.recovering = false;
+        }
+    }
+}
+impl Drop for GpuLease {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap();
+        if self.recovering && matches!(state.blocked, GpuBlock::LocalTimeout { .. }) {
+            state.blocked = GpuBlock::LocalTimeout {
+                resume_requested: false,
+            };
+        }
+        state.active = false;
+        drop(state);
+        self.gate.notify.notify_waiters();
+    }
+}
+
+impl GpuGate {
+    pub(super) fn accept_attempt(
+        &self,
+        report: Result<AttemptReport, crate::supervisor::SupervisorError>,
+    ) -> Result<AttemptReport, SchedulerError> {
+        match report {
+            Ok(report) => Ok(report),
+            Err(crate::supervisor::SupervisorError::TreeTermination) => {
+                self.block_tree();
+                Err(SchedulerError::GpuUnavailable)
+            }
+            Err(_) => Err(SchedulerError::StageFailed),
+        }
+    }
+
+    pub(super) fn block_tree(&self) {
+        self.state.lock().unwrap().blocked = GpuBlock::TreeUnconfirmed;
+        self.notify.notify_waiters();
+    }
+    pub(super) fn block_local_timeout(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.blocked != GpuBlock::TreeUnconfirmed {
+            state.blocked = GpuBlock::LocalTimeout {
+                resume_requested: false,
+            };
+        }
+        drop(state);
+        self.notify.notify_waiters();
+    }
+    pub(super) fn resume(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.paused = false;
+        if matches!(state.blocked, GpuBlock::LocalTimeout { .. }) {
+            state.blocked = GpuBlock::LocalTimeout {
+                resume_requested: true,
+            };
+        }
+        drop(state);
+        self.notify.notify_waiters();
+    }
+    pub(super) fn set_paused(&self, paused: bool) {
+        self.state.lock().unwrap().paused = paused;
+        self.notify.notify_waiters();
+    }
+    pub(super) async fn wait_unpaused(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<(), SchedulerError> {
+        loop {
+            let notification = self.notify.notified();
+            tokio::pin!(notification);
+            notification.as_mut().enable();
+            if cancel.is_cancelled() {
+                return Err(SchedulerError::Cancelled);
+            }
+            if !self.state.lock().unwrap().paused {
+                return Ok(());
+            }
+            tokio::select! { _ = cancel.cancelled() => return Err(SchedulerError::Cancelled), _ = &mut notification => {} }
+        }
+    }
+    pub(super) async fn acquire(
+        self: &Arc<Self>,
+        local: bool,
+        priority: i32,
+        cancel: &CancellationToken,
+    ) -> Result<GpuLease, SchedulerError> {
+        self.acquire_when(local, priority, cancel, None).await
+    }
+
+    pub(super) async fn acquire_after_video(
+        self: &Arc<Self>,
+        priority: i32,
+        cancel: &CancellationToken,
+        video_finished: Arc<AtomicBool>,
+    ) -> Result<GpuLease, SchedulerError> {
+        self.acquire_when(true, priority, cancel, Some(video_finished))
+            .await
+    }
+
+    async fn acquire_when(
+        self: &Arc<Self>,
+        local: bool,
+        priority: i32,
+        cancel: &CancellationToken,
+        video_finished: Option<Arc<AtomicBool>>,
+    ) -> Result<GpuLease, SchedulerError> {
+        let id = {
+            let mut state = self.state.lock().unwrap();
+            let id = state.next;
+            state.next += 1;
+            state.waiting.push(Waiter {
+                id,
+                local,
+                priority,
+                video_finished,
+            });
+            id
+        };
+        let registration = Registration {
+            gate: self.clone(),
+            id,
+        };
+        self.notify.notify_waiters();
+        loop {
+            let notification = self.notify.notified();
+            tokio::pin!(notification);
+            notification.as_mut().enable();
+            if cancel.is_cancelled() {
+                return Err(SchedulerError::Cancelled);
+            }
+            let granted = {
+                let mut state = self.state.lock().unwrap();
+                if matches!(
+                    state.blocked,
+                    GpuBlock::TreeUnconfirmed
+                        | GpuBlock::LocalTimeout {
+                            resume_requested: false
+                        }
+                ) {
+                    return Err(SchedulerError::GpuUnavailable);
+                }
+                let next = state
+                    .waiting
+                    .iter()
+                    .filter(|waiter| {
+                        waiter
+                            .video_finished
+                            .as_ref()
+                            .is_none_or(|finished| finished.load(Ordering::Acquire))
+                    })
+                    .max_by_key(|waiter| {
+                        (
+                            waiter.local,
+                            if waiter.local { 0 } else { waiter.priority },
+                            std::cmp::Reverse(waiter.id),
+                        )
+                    })
+                    .map(|waiter| waiter.id);
+                if !state.active && !state.paused && next == Some(id) {
+                    state.active = true;
+                    Some(matches!(
+                        state.blocked,
+                        GpuBlock::LocalTimeout {
+                            resume_requested: true
+                        }
+                    ))
+                } else {
+                    None
+                }
+            };
+            if let Some(recovering) = granted {
+                drop(registration);
+                return Ok(GpuLease {
+                    gate: self.clone(),
+                    recovering,
+                });
+            }
+            tokio::select! { _ = cancel.cancelled() => return Err(SchedulerError::Cancelled), _ = &mut notification => {} }
+        }
+    }
+}
