@@ -1,3 +1,4 @@
+mod disk;
 mod gpu;
 mod publish;
 mod subtitle;
@@ -214,7 +215,9 @@ impl Scheduler {
         };
         let video = ValidatedArtifact::from_existing(session.path(), &path)?;
         let source = self.inner.validate_job_path(&checkpoint.source)?;
-        let directory = self.inner.prepare_output_directory(output_directory)?;
+        let directory = self.inner.validate_job_path(output_directory)?;
+        disk::preflight(session.path(), &directory, true)?;
+        let directory = self.inner.prepare_output_directory(&directory)?;
         if checkpoint.blocked.is_some() {
             return Err(SchedulerError::NotResumable);
         }
@@ -803,6 +806,15 @@ impl SchedulerInner {
             || request.stt_translation.is_some();
         let mut state = JobStateMachine::new(!request.stages.is_empty(), subtitles_enabled)
             .map_err(|_| SchedulerError::InvalidJob)?;
+        disk::preflight(
+            if job.private_mode.0 {
+                self.private.root()
+            } else {
+                &self.work_root
+            },
+            &output_directory,
+            !request.stages.is_empty() || options.final_encode.is_some(),
+        )?;
         state.start().map_err(|_| SchedulerError::State)?;
         let machine = Arc::new(Mutex::new(state));
         let mut private_workspace = if job.private_mode.0 {
