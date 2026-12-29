@@ -23,7 +23,7 @@ fn main() {
             match portable::startup() {
                 Ok(lease) => lease,
                 Err(portable::Error::Busy) => return,
-                Err(_) => None,
+                Err(error) => return hinomo_desktop::run_recovery(error),
             }
         } else {
             None

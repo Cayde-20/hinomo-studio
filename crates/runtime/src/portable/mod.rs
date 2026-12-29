@@ -346,6 +346,21 @@ fn production(packaged: bool) -> Result<PathBuf> {
     Ok(std::env::current_exe()?)
 }
 
+fn health_id() -> Result<Option<String>> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some("--hinomo-health".as_ref()) {
+        return Ok(None);
+    }
+    let id = args
+        .next()
+        .and_then(|a| a.into_string().ok())
+        .ok_or(Recovery)?;
+    if args.next().is_some() {
+        return Err(Recovery);
+    }
+    Ok(Some(id))
+}
+
 pub fn startup() -> Result<Option<fs::File>> {
     let exe = std::env::current_exe()?;
     if exe.file_name().is_none_or(|n| n != EXE) {
@@ -355,15 +370,11 @@ pub fn startup() -> Result<Option<fs::File>> {
         Err(Manual) => return Ok(None),
         r => r?,
     };
-    if std::env::args_os().nth(1).as_deref() == Some("--hinomo-health".as_ref()) {
-        let tx = Transaction::load(&root, &home)?.ok_or(Security)?;
-        require(
-            tx.phase == Phase::PendingHealth
-                && std::env::args_os().nth(2).as_deref() == Some(tx.id.as_ref()),
-        )?;
+    if let Some(id) = health_id()? {
+        pending_target(&root, &home, &id, CURRENT)?;
         return Ok(None);
     }
-    let lease = lock(&home, "running.lock", true)?;
+    let lease = ordinary_start(&root, &home, &keys())?;
     if std::env::args_os().nth(1).as_deref() == Some("--hinomo-rollback".as_ref()) {
         if let Some(tx) = Transaction::load(&root, &home)? {
             if tx.phase == Phase::RolledBack
@@ -376,6 +387,63 @@ pub fn startup() -> Result<Option<fs::File>> {
     Ok(Some(lease))
 }
 
+fn ordinary_start(
+    root: &Path,
+    home: &Path,
+    trusted: &BTreeMap<String, String>,
+) -> Result<fs::File> {
+    let lease = lock(home, "running.lock", true)?;
+    let Some(tx) = Transaction::load(root, home).map_err(|_| Recovery)? else {
+        return Ok(lease);
+    };
+    match tx.phase {
+        Phase::RecoveryRequired => Err(Recovery),
+        Phase::Applying | Phase::PendingHealth => {
+            // Match the helper's lock order and reload the journal after changing lock modes.
+            drop(lease);
+            let _update = lock(home, "update.lock", false)?;
+            let exclusive = lock(home, "running.lock", false)?;
+            let mut current = Transaction::load(root, home)
+                .map_err(|_| Recovery)?
+                .ok_or(Recovery)?;
+            if current.id != tx.id || current.phase != tx.phase {
+                return Err(Recovery);
+            }
+            current
+                .recover_interrupted(&root.join(EXE), trusted)
+                .map_err(|_| Recovery)?;
+            retire_helper(&current);
+            drop(exclusive);
+            lock(home, "running.lock", true)
+        }
+        Phase::Committed | Phase::RolledBack => {
+            let owned = inventory(&root.join(EXE))?;
+            ownership(root, &owned, &[]).map_err(|_| Recovery)?;
+            Ok(lease)
+        }
+        _ => Ok(lease),
+    }
+}
+
+fn pending_target(root: &Path, home: &Path, id: &str, current: &str) -> Result<Transaction> {
+    let tx = Transaction::load(root, home)?.ok_or(Recovery)?;
+    if tx.phase != Phase::PendingHealth
+        || tx.id != id
+        || tx.tag != format!("v{current}")
+        || !matches!(lock(home, "update.lock", true), Err(Busy))
+        || !matches!(lock(home, "running.lock", true), Err(Busy))
+    {
+        return Err(Recovery);
+    }
+    #[cfg(windows)]
+    if windows::parent()?.1 != tx.dir().join(EXE) {
+        return Err(Recovery);
+    }
+    let owned = inventory(&root.join(EXE))?;
+    require(owned.len() == tx.new.len() && owned.iter().all(|e| tx.new.contains(e)))?;
+    ownership(root, &owned, &[])?;
+    Ok(tx)
+}
 fn retire_helper(tx: &Transaction) {
     let helper = tx.dir().join(EXE);
     if !tx
@@ -398,40 +466,38 @@ fn retire_helper(tx: &Transaction) {
 }
 
 pub fn health() -> Result<()> {
-    if std::env::args_os().nth(1).as_deref() != Some("--hinomo-health".as_ref()) {
-        return Ok(());
-    }
-    let exe = std::env::current_exe()?;
-    let (root, home) = locations(&exe)?;
-    let tx = Transaction::load(&root, &home)?.ok_or(Security)?;
-    require(
-        tx.phase == Phase::PendingHealth
-            && tx.tag == format!("v{CURRENT}")
-            && std::env::args_os().nth(2).as_deref() == Some(tx.id.as_ref()),
-    )?;
-    let owned = inventory(&exe)?;
-    require(owned.len() == tx.new.len() && owned.iter().all(|f| tx.new.contains(f)))?;
-    ownership(&root, &owned, &[])?;
+    let Some(id) = health_id()? else {
+        return startup().map(drop);
+    };
+    let (root, home) = locations(&std::env::current_exe()?)?;
+    confirm_target(&root, &home, &id, CURRENT)
+}
+
+fn confirm_target(root: &Path, home: &Path, id: &str, current: &str) -> Result<()> {
+    let tx = pending_target(root, home, id, current)?;
     create(
         &tx.dir().join("healthy"),
         std::process::id().to_string().as_bytes(),
     )?;
     for _ in 0..200 {
-        if let Ok(lease) = lock(&home, "running.lock", true) {
-            static LEASE: std::sync::OnceLock<fs::File> = std::sync::OnceLock::new();
-            let _ = LEASE.set(lease);
-            if Transaction::load(&root, &home)?
-                .is_some_and(|state| state.phase == Phase::Committed && state.id == tx.id)
-            {
+        match lock(home, "running.lock", true) {
+            Ok(lease) => {
+                if !Transaction::load(root, home)?
+                    .is_some_and(|state| state.phase == Phase::Committed && state.id == tx.id)
+                {
+                    return Err(Recovery);
+                }
+                static LEASE: std::sync::OnceLock<fs::File> = std::sync::OnceLock::new();
+                let _ = LEASE.set(lease);
                 retire_helper(&tx);
+                return Ok(());
             }
-            return Ok(());
+            Err(Busy) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(e),
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
     Err(Recovery)
 }
-
 pub fn preflight(tag: &str, packaged: bool) -> Result<()> {
     release(tag)?;
     let exe = production(packaged)?;

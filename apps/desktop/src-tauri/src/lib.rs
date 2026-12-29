@@ -138,9 +138,18 @@ async fn apply_portable_update(
     Ok(())
 }
 
+#[derive(Default)]
+struct StartupGate(std::sync::OnceLock<Result<(), portable::Error>>);
+
+impl StartupGate {
+    fn allows(&self, command: &str) -> bool {
+        command == "confirm_portable_health" || matches!(self.0.get(), Some(Ok(())))
+    }
+}
+
 #[tauri::command]
-async fn confirm_portable_health() -> Result<(), portable::Error> {
-    portable::health()
+async fn confirm_portable_health(gate: State<'_, Arc<StartupGate>>) -> Result<(), portable::Error> {
+    *gate.0.get_or_init(portable::health)
 }
 
 #[tauri::command]
@@ -511,58 +520,80 @@ async fn delete_term_dictionary(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app_runtime = Arc::new(
-        AppRuntime::initialize_default().expect("failed to initialize Hinomo Studio runtime"),
-    );
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .manage(app_runtime)
-        .manage(updates::UpdatePrivacy::default())
-        .invoke_handler(tauri::generate_handler![
-            get_ffmpeg_status,
-            install_ffmpeg,
-            probe_media,
-            extract_preview_frame,
-            list_engines,
-            save_engine_paths,
-            set_private_mode,
-            portable_status,
-            apply_portable_update,
-            confirm_portable_health,
-            check_app_update,
-            dismiss_app_update,
-            open_app_release,
-            check_engine_updates,
-            set_auto_check_updates,
-            dismiss_engine_update,
-            open_engine_changes,
-            install_engine,
-            uninstall_engine,
-            list_active_operations,
-            cancel_engine_install,
-            cancel_preview_sample,
-            clear_engine_weights,
-            open_engine_folder,
-            register_byob_engine,
-            get_system_resources,
-            schedule_power_action,
-            cancel_power_action,
-            detect_hardware_tier,
-            run_preview_sample,
-            submit_job,
-            resume_job,
-            list_recoverable_private_sessions,
-            resume_private_recovery_session,
-            discard_private_recovery_session,
-            cancel_job,
-            list_jobs,
-            list_translation_profiles,
-            save_translation_profile,
-            delete_translation_profile,
-            list_term_dictionaries,
-            save_term_dictionary,
-            delete_term_dictionary
-        ])
+    run_with_gate(None)
+}
+
+pub fn run_recovery(error: portable::Error) {
+    run_with_gate(Some(error))
+}
+
+fn run_with_gate(failure: Option<portable::Error>) {
+    let gate = Arc::new(StartupGate::default());
+    let mut builder = tauri::Builder::default().manage(gate.clone());
+    if let Some(error) = failure {
+        let _ = gate.0.set(Err(error));
+    } else {
+        let app_runtime = Arc::new(
+            AppRuntime::initialize_default().expect("failed to initialize Hinomo Studio runtime"),
+        );
+        builder = builder
+            .plugin(tauri_plugin_dialog::init())
+            .manage(app_runtime)
+            .manage(updates::UpdatePrivacy::default());
+    }
+    let commands: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+        get_ffmpeg_status,
+        install_ffmpeg,
+        probe_media,
+        extract_preview_frame,
+        list_engines,
+        save_engine_paths,
+        set_private_mode,
+        portable_status,
+        apply_portable_update,
+        confirm_portable_health,
+        check_app_update,
+        dismiss_app_update,
+        open_app_release,
+        check_engine_updates,
+        set_auto_check_updates,
+        dismiss_engine_update,
+        open_engine_changes,
+        install_engine,
+        uninstall_engine,
+        list_active_operations,
+        cancel_engine_install,
+        cancel_preview_sample,
+        clear_engine_weights,
+        open_engine_folder,
+        register_byob_engine,
+        get_system_resources,
+        schedule_power_action,
+        cancel_power_action,
+        detect_hardware_tier,
+        run_preview_sample,
+        submit_job,
+        resume_job,
+        list_recoverable_private_sessions,
+        resume_private_recovery_session,
+        discard_private_recovery_session,
+        cancel_job,
+        list_jobs,
+        list_translation_profiles,
+        save_translation_profile,
+        delete_translation_profile,
+        list_term_dictionaries,
+        save_term_dictionary,
+        delete_term_dictionary
+    ];
+    builder
+        .invoke_handler(move |invoke| {
+            if !gate.allows(invoke.message.command()) {
+                invoke.resolver.reject(portable::Error::Recovery);
+                return true;
+            }
+            commands(invoke)
+        })
         .run(tauri::generate_context!())
         .expect("error while running Hinomo Studio");
 }
@@ -860,4 +891,24 @@ mod tests {
             assert_eq!(summary.outputs.len(), 1);
         });
     }
+}
+
+#[test]
+fn pending_and_failed_startup_reject_runtime_commands() {
+    let gate = StartupGate::default();
+    let commands = [
+        "submit_job",
+        "run_preview_sample",
+        "install_engine",
+        "schedule_power_action",
+        "apply_portable_update",
+    ];
+    assert!(gate.allows("confirm_portable_health"));
+    assert!(commands.iter().all(|name| !gate.allows(name)));
+    gate.0.set(Err(portable::Error::Recovery)).unwrap();
+    assert!(gate.allows("confirm_portable_health"));
+    assert!(commands.iter().all(|name| !gate.allows(name)));
+    let ready = StartupGate::default();
+    ready.0.set(Ok(())).unwrap();
+    assert!(commands.iter().all(|name| ready.allows(name)));
 }

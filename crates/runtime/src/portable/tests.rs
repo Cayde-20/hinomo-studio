@@ -436,3 +436,250 @@ fn windows_parent_handoff_verifies_staged_release_before_exit() {
     }
     panic!("handoff failed")
 }
+
+#[cfg(windows)]
+#[test]
+fn interrupted_install_never_starts_mixed_adapters() {
+    let exe = std::env::current_exe().unwrap();
+    if std::env::var_os("HINOMO_TEST_INTERRUPTED").is_some() {
+        let (root, home) = locations(&exe).unwrap();
+        let owned = inventory(&exe).unwrap();
+        assert_eq!(owned.len(), 34);
+        let mut tx = Transaction::begin(&root, &home, TAG, owned.clone()).unwrap();
+        tx.new = owned.clone();
+        for e in tx
+            .new
+            .iter_mut()
+            .filter(|e| e.path.starts_with("engines/"))
+            .take(11)
+        {
+            *e = entry(&e.path, b"replacement");
+            fs::write(root.join(&e.path), b"replacement").unwrap();
+            tx.changed.push(e.path.clone());
+        }
+        assert_eq!(tx.changed.len(), 11);
+        let user = ["portable.txt", "data/jobs", "extra.txt", "engines/local.py"];
+        for name in user {
+            create(&root.join(name), b"user").unwrap();
+        }
+        for phase in [
+            Phase::Applying,
+            Phase::RecoveryRequired,
+            Phase::PendingHealth,
+        ] {
+            tx.transition(phase).unwrap();
+            let start = startup();
+            let confirmation = health();
+            assert!(
+                matches!(start, Err(Recovery)),
+                "{phase:?} startup {start:?}, health {confirmation:?}"
+            );
+            assert_eq!(confirmation, Err(Recovery));
+            assert_eq!(
+                Transaction::load(&root, &home).unwrap().unwrap().phase,
+                Phase::RecoveryRequired
+            );
+            for name in user {
+                assert_eq!(fs::read(root.join(name)).unwrap(), b"user");
+            }
+        }
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("install");
+    for (path, _, _) in OWNED {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(path);
+        create(&root.join(path), &fs::read(source).unwrap()).unwrap();
+    }
+    let app = root.join(EXE);
+    fs::copy(exe, &app).unwrap();
+    let result = Command::new(app)
+        .current_dir(&root)
+        .args([
+            "--exact",
+            "portable::tests::interrupted_install_never_starts_mixed_adapters",
+            "--nocapture",
+        ])
+        .env("LOCALAPPDATA", tmp.path().join("local"))
+        .env("HINOMO_TEST_INTERRUPTED", "1")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn interrupted_restore_requires_signed_order_backup_and_ownership() {
+    let key = SigningKey::from_bytes(
+        &ring::rand::generate(&ring::rand::SystemRandom::new())
+            .unwrap()
+            .expose(),
+    );
+    let trusted = BTreeMap::from([("ci".into(), hex(key.verifying_key().as_bytes()))]);
+    for fault in ["backup", "journal", "changed", "signature", "none"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("install");
+        let home = tmp.path().join("journal");
+        for (path, _, _) in OWNED {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(path);
+            create(&root.join(path), &fs::read(source).unwrap()).unwrap();
+        }
+        let exe = root.join(EXE);
+        create(&exe, b"old exe").unwrap();
+        let owned = inventory(&exe).unwrap();
+        let mut tx = Transaction::begin(&root, &home, TAG, owned.clone()).unwrap();
+        let mut m = package(&[EXE]).0;
+        m.files = owned.iter().map(|f| entry(&f.path, b"new")).collect();
+        let bytes = serde_json::to_vec(&m).unwrap();
+        create(&tx.dir().join(MANIFEST), &bytes).unwrap();
+        let mut sig = key.sign(&bytes).to_bytes();
+        if fault == "signature" {
+            sig[0] ^= 1;
+        }
+        create(&tx.dir().join(SIG), &sig).unwrap();
+        tx.new = m.files;
+        tx.highest = m.version;
+        for f in &owned {
+            create(
+                &tx.dir().join("backup").join(&f.path),
+                &f.checked(&root).unwrap(),
+            )
+            .unwrap();
+        }
+        let mut paths: Vec<_> = owned
+            .iter()
+            .filter(|f| f.path != EXE)
+            .map(|f| f.path.clone())
+            .collect();
+        paths.sort();
+        tx.changed = paths[..12].to_vec();
+        for path in &paths[..11] {
+            fs::write(root.join(path), b"new").unwrap();
+        }
+        let extras = ["data/local", "portable.txt", "engines/custom"];
+        for path in extras {
+            create(&root.join(path), b"user").unwrap();
+        }
+        match fault {
+            "backup" => fs::write(tx.dir().join("backup/NOTICE"), b"broken").unwrap(),
+            "journal" => tx.changed[0] = "data/local".into(),
+            "changed" => fs::write(root.join(&paths[0]), b"user edit").unwrap(),
+            _ => {}
+        }
+        tx.transition(Phase::Applying).unwrap();
+        let guard = lock(&home, "update.lock", false).unwrap();
+        assert!(matches!(ordinary_start(&root, &home, &trusted), Err(Busy)));
+        drop(guard);
+        let result = ordinary_start(&root, &home, &trusted);
+        let journal = Transaction::load(&root, &home).unwrap().unwrap();
+        if fault == "none" {
+            result.unwrap();
+            assert_eq!(journal.phase, Phase::RolledBack);
+            assert_eq!(journal.rejected.as_deref(), Some(TAG));
+            ownership(&root, &owned, &[]).unwrap();
+        } else {
+            assert!(matches!(result, Err(Recovery)));
+            assert_eq!(journal.phase, Phase::RecoveryRequired);
+            assert!(tx.dir().join("backup").is_dir());
+            assert_eq!(fs::read(root.join(&paths[10])).unwrap(), b"new");
+            if fault == "changed" {
+                assert_eq!(fs::read(root.join(&paths[0])).unwrap(), b"user edit");
+            }
+        }
+        for path in extras {
+            assert_eq!(fs::read(root.join(path)).unwrap(), b"user");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn pending_health_requires_helper_target_and_commit() {
+    const TEST: &str = "portable::tests::pending_health_requires_helper_target_and_commit";
+    let exe = std::env::current_exe().unwrap();
+    if let Ok(id) = std::env::var("HINOMO_CONFIRM_TEST_ID") {
+        let (root, home) = locations(&exe).unwrap();
+        assert!(matches!(ordinary_start(&root, &home, &keys()), Err(Busy)));
+        assert!(pending_target(&root, &home, "wrong", CURRENT).is_err());
+        pending_target(&root, &home, &id, CURRENT).unwrap();
+        let result = confirm_target(&root, &home, &id, CURRENT);
+        if std::env::var_os("HINOMO_CONFIRM_TEST_FAIL").is_some() {
+            assert_eq!(result, Err(Recovery));
+        } else {
+            result.unwrap();
+        }
+        return;
+    }
+    if let Ok(root) = std::env::var("HINOMO_CONFIRM_TEST_ROOT") {
+        let (root, home) = locations(&Path::new(&root).join(EXE)).unwrap();
+        let mut tx = Transaction::load(&root, &home).unwrap().unwrap();
+        let _guard = lock(&home, "update.lock", false).unwrap();
+        let lease = lock(&home, "running.lock", false).unwrap();
+        let mut child = Command::new(root.join(EXE))
+            .args(["--exact", TEST])
+            .env("HINOMO_CONFIRM_TEST_ID", &tx.id)
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while !tx.dir().join("healthy").exists() {
+            assert!(
+                child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(12)
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        tx.transition(if std::env::var_os("HINOMO_CONFIRM_TEST_FAIL").is_some() {
+            Phase::RecoveryRequired
+        } else {
+            Phase::Committed
+        })
+        .unwrap();
+        drop(lease);
+        assert!(child.wait().unwrap().success());
+        return;
+    }
+    for fail in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("install");
+        let local = tmp.path().join("local");
+        let home = local
+            .join("HinomoStudioUpdater")
+            .join(hash(root.as_os_str().as_encoded_bytes()));
+        for (path, _, _) in OWNED {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(path);
+            create(&root.join(path), &fs::read(source).unwrap()).unwrap();
+        }
+        let app = root.join(EXE);
+        fs::copy(&exe, &app).unwrap();
+        let mut tx = Transaction::begin(&root, &home, TAG, inventory(&app).unwrap()).unwrap();
+        tx.tag = format!("v{CURRENT}");
+        tx.new = tx.old.clone();
+        tx.old = vec![entry(EXE, b"older executable")];
+        tx.transition(Phase::PendingHealth).unwrap();
+        directory(&tx.dir()).unwrap();
+        let helper = tx.dir().join(EXE);
+        fs::copy(&exe, &helper).unwrap();
+        let mut cmd = Command::new(helper);
+        cmd.args(["--exact", TEST, "--nocapture"])
+            .env("LOCALAPPDATA", &local)
+            .env("HINOMO_CONFIRM_TEST_ROOT", &root);
+        if fail {
+            cmd.env("HINOMO_CONFIRM_TEST_FAIL", "1");
+        }
+        let result = cmd.output().unwrap();
+        assert!(
+            result.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}

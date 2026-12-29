@@ -11,7 +11,7 @@ use windows_sys::Win32::{
     System::{Diagnostics::ToolHelp::*, Threading::*},
 };
 
-fn parent() -> Result<(OwnedHandle, PathBuf)> {
+pub(super) fn parent() -> Result<(OwnedHandle, PathBuf)> {
     // The kernel parent and its open process handle bind this request to the running installation.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);

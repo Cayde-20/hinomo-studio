@@ -124,6 +124,19 @@ impl Transaction {
                 && self.new.is_empty()
                 && self.rejected.as_deref() != Some(&self.tag),
         )?;
+        let m = self.verified_manifest(helper, trusted)?;
+        ownership(&self.root, &self.old, &m.files)?;
+        for entry in &m.files {
+            entry.checked(&self.dir().join("stage"))?;
+        }
+        Ok(m)
+    }
+
+    fn verified_manifest(
+        &self,
+        helper: &Path,
+        trusted: &BTreeMap<String, String>,
+    ) -> Result<Manifest> {
         let m = verify(
             &read(&self.dir().join(MANIFEST), 1 << 20)?,
             &read(&self.dir().join(SIG), 64)?,
@@ -132,11 +145,47 @@ impl Transaction {
             trusted,
         )?;
         require(m.version == self.highest && inventory(helper)? == self.old)?;
-        ownership(&self.root, &self.old, &m.files)?;
-        for entry in &m.files {
-            entry.checked(&self.dir().join("stage"))?;
-        }
         Ok(m)
+    }
+
+    pub(super) fn recover_interrupted(
+        &mut self,
+        exe: &Path,
+        trusted: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        if self.phase == Applying
+            && self.validate_restore(exe, trusted).is_ok()
+            && self.restore().is_ok()
+        {
+            self.rejected = Some(self.tag.clone());
+            self.transition(RolledBack)?;
+            self.cleanup();
+            return Ok(());
+        }
+        self.transition(RecoveryRequired)?;
+        Err(Recovery)
+    }
+
+    fn validate_restore(&self, exe: &Path, trusted: &BTreeMap<String, String>) -> Result<()> {
+        let manifest = self.verified_manifest(exe, trusted)?;
+        let order = self.install_order();
+        require(self.new == manifest.files && order.starts_with(&self.changed))?;
+        ownership(&self.dir().join("backup"), &self.old, &[])?;
+        // The journal records each intent before renaming. Only its last operation may be incomplete.
+        for path in order {
+            let old = self.old.iter().find(|e| e.path == path);
+            let new = self.new.iter().find(|e| e.path == path);
+            let matches = |expected: Option<&Entry>| match expected {
+                Some(entry) => entry.checked(&self.root).is_ok(),
+                None => matches!(inspect(&self.root.join(&path)), Ok(None)),
+            };
+            if self.changed.contains(&path) {
+                require(matches(new) || (self.changed.last() == Some(&path) && matches(old)))?;
+            } else {
+                require(matches(old))?;
+            }
+        }
+        Ok(())
     }
 
     fn backup(&self) -> Result<()> {
@@ -148,7 +197,7 @@ impl Transaction {
         Ok(())
     }
 
-    fn install(&mut self) -> Result<()> {
+    fn install_order(&self) -> Vec<String> {
         let mut order: Vec<_> = self
             .old
             .iter()
@@ -158,7 +207,11 @@ impl Transaction {
         order.sort();
         order.dedup();
         order.sort_by_key(|path| path == EXE);
-        for path in order {
+        order
+    }
+
+    fn install(&mut self) -> Result<()> {
+        for path in self.install_order() {
             let old = self.old.iter().find(|f| f.path == path);
             let new = self.new.iter().find(|f| f.path == path);
             let destination = self.root.join(&path);
