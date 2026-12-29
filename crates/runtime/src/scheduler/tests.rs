@@ -348,3 +348,124 @@ async fn failed_attempt_cleans_only_owned_files_and_uncertain_preview_is_preserv
         assert_eq!(fs::read(path).unwrap(), b"keep");
     }
 }
+
+#[tokio::test]
+async fn restored_gpu_wait_cancellation_discards_private_video_and_preserves_source() {
+    use std::time::Duration;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let scheduler = make_test_scheduler(root);
+    let source = root.join("original.mp4");
+    assert!(hinomo_core::background_command("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:duration=1",
+            "-c:v",
+            "libx264"
+        ])
+        .arg(&source)
+        .status()
+        .unwrap()
+        .success());
+    let original = fs::read(&source).unwrap();
+    let manager = &scheduler.inner.private;
+    let mut workspace = manager.create().unwrap();
+    let restored = workspace
+        .path()
+        .join("attempt/.kukkiri-ltx-job/restored.mp4");
+    fs::create_dir_all(restored.parent().unwrap()).unwrap();
+    fs::copy(&source, &restored).unwrap();
+    let media_tools = MediaTools::default();
+    RecoveryMeta::capture(&media_tools, &source, None, OutputContract::default())
+        .unwrap()
+        .save(workspace.path())
+        .unwrap();
+    workspace.retain_recoverable().unwrap();
+    let sessions = manager.recoverable_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    let session = manager
+        .recovery_session(&sessions[0].session_id)
+        .unwrap()
+        .unwrap();
+    let gpu = &scheduler.inner.gpu;
+    let held = gpu
+        .acquire(false, 0, &CancellationToken::new())
+        .await
+        .unwrap();
+    let queued = gpu.notify.notified();
+    let job = scheduler
+        .submit_restored(
+            "restored".into(),
+            &root.join("output"),
+            session,
+            SubmitOptions {
+                final_encode: Some(FinalEncodeConfig {
+                    codec: NvencCodec::Hevc,
+                    media_tools,
+                }),
+                progress: None,
+            },
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), queued)
+        .await
+        .unwrap();
+    assert!(!job.is_finished());
+    assert!(restored.is_file());
+    job.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(5), job.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(held);
+    assert_eq!(result.state, JobState::Cancelled);
+    assert!(result.failure.is_none() && result.outputs.is_empty());
+    assert!(!restored.exists());
+    assert!(manager.recoverable_sessions().unwrap().is_empty());
+    assert_eq!(fs::read(source).unwrap(), original);
+}
+
+#[tokio::test]
+async fn encoder_checks_vram_only_on_resume_and_confirms_recovery() {
+    use crate::supervisor::{GpuMonitor, RecoveryError, SupervisorConfig};
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct Monitor(AtomicUsize);
+    #[async_trait::async_trait]
+    impl GpuMonitor for Monitor {
+        async fn available_vram_mb(&self) -> Result<u64, RecoveryError> {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(RecoveryError::QueryFailed),
+                _ => Ok(1),
+            }
+        }
+    }
+
+    let monitor = Arc::new(Monitor::default());
+    let supervisor = Supervisor::new(monitor.clone(), SupervisorConfig::default());
+    let gate = Arc::new(GpuGate::default());
+    let cancel = CancellationToken::new();
+    let acquire = || gate.acquire_encoder(&supervisor, 0, &cancel);
+    drop(acquire().await.unwrap());
+    assert_eq!(monitor.0.load(Ordering::SeqCst), 0);
+    gate.block_local_timeout();
+    gate.resume();
+    assert!(matches!(
+        acquire().await,
+        Err(SchedulerError::GpuUnavailable)
+    ));
+    assert!(matches!(
+        acquire().await,
+        Err(SchedulerError::GpuUnavailable)
+    ));
+    assert_eq!(monitor.0.load(Ordering::SeqCst), 1);
+    gate.resume();
+    assert!(!acquire().await.unwrap().recovering);
+    drop(acquire().await.unwrap());
+    assert_eq!(monitor.0.load(Ordering::SeqCst), 2);
+}

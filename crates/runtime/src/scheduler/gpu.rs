@@ -1,5 +1,5 @@
 use super::SchedulerError;
-use crate::supervisor::AttemptReport;
+use crate::supervisor::{AttemptReport, Supervisor};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -190,6 +190,28 @@ impl GpuGate {
         cancel: &CancellationToken,
     ) -> Result<GpuLease, SchedulerError> {
         self.acquire_when(local, priority, cancel, None).await
+    }
+
+    pub(super) async fn acquire_encoder(
+        self: &Arc<Self>,
+        supervisor: &Supervisor,
+        priority: i32,
+        cancel: &CancellationToken,
+    ) -> Result<GpuLease, SchedulerError> {
+        let mut lease = self.acquire(false, priority, cancel).await?;
+        if lease.recovering {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(SchedulerError::Cancelled),
+                result = supervisor.check_available(1) => {
+                    if !matches!(result, Ok(Some(_))) {
+                        return Err(SchedulerError::GpuUnavailable);
+                    }
+                }
+            }
+            lease.confirm_recovered();
+        }
+        Ok(lease)
     }
 
     pub(super) async fn acquire_after_video(

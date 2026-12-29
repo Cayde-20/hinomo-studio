@@ -244,22 +244,28 @@ impl Scheduler {
         let token = cancel.clone();
         let worker = tokio::spawn(async move {
             let _guard = guard;
-            let lease = inner.gpu.acquire(false, 0, &token).await?;
-            let result = publish_encoded_outputs(
-                &lease,
-                &directory,
-                session.path(),
-                &video,
-                &source,
-                &subtitle_output_stem(&source, true),
-                checkpoint.clip_range,
-                checkpoint.has_audio,
-                &encode,
-                subtitles.original_track.as_ref(),
-                subtitles.track.as_ref(),
-                contract.subtitle_options.as_ref(),
-                &token,
-            )
+            let result = async {
+                let lease = inner
+                    .gpu
+                    .acquire_encoder(&inner.supervisor, 0, &token)
+                    .await?;
+                publish_encoded_outputs(
+                    &lease,
+                    &directory,
+                    session.path(),
+                    &video,
+                    &source,
+                    &subtitle_output_stem(&source, true),
+                    checkpoint.clip_range,
+                    checkpoint.has_audio,
+                    &encode,
+                    subtitles.original_track.as_ref(),
+                    subtitles.track.as_ref(),
+                    contract.subtitle_options.as_ref(),
+                    &token,
+                )
+                .await
+            }
             .await;
             let (state, outputs, failure) = match result {
                 Ok(outputs) => {
@@ -1100,7 +1106,7 @@ impl SchedulerInner {
                         let directory = self.prepare_output_directory(&output_directory)?;
                         let lease = self
                             .gpu
-                            .acquire(false, request.priority, &user_cancel)
+                            .acquire_encoder(&self.supervisor, request.priority, &user_cancel)
                             .await?;
                         publish_encoded_outputs(
                             &lease,
