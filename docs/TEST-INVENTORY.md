@@ -33,7 +33,7 @@ Windows Rust 테스트는 342건이다. 기본 `cargo test --workspace --locked`
 
 - Python 3.12에 `av`, `opencv-python-headless`, `numpy`, `pillow`(`PIL`), `jsonschema`를 설치하고 `HINOMO_PYTHON`을 해당 실행 파일로 설정한다. PATH에 Python, FFmpeg, FFprobe가 필요하다. CI에서 실행 파일과 import를 확인한다. 데스크톱의 FFmpeg·LaMa 의존성 검사와 생성 영상 검사는 `HINOMO_STRICT_TESTS`가 `1` 또는 대소문자를 구분하지 않는 `true`일 때 누락된 의존성을 실패로 처리한다. 모델 누락 검사용 `kukkiri`는 없어야 하고 `HINOMO_PROPAINTERX_DIR`은 설정하지 않는다.
 - [공통 의존성 검사](../crates/runtime/tests/video_dependencies/mod.rs), [왕복 검사](../crates/media/tests/ffmpeg_roundtrip.rs)와 [생성 영상 검사](../crates/media/tests/artifact_verification.rs)는 엄격 모드에서 도구 누락 시 실패한다. CI는 `cargo test --workspace --locked -- --list`의 전체 이름과 통과·무시·이관 목록을 대조한다. 하드웨어 검증에서는 인코더별로 통과 이름, 집계, 필터 수와 실제 출력 인코더를 확인한다. 누락, 건너뛰기 메시지 또는 Cargo 오류가 있으면 실패한다.
-- [original_archives](../crates/runtime/src/installer.rs#L2132)는 `HINOMO_TEST_ARCHIVES`가 없으면 본문을 실행하지 않는다. CI에서 [고정 버전 소스](../crates/runtime/src/installer/sources.rs)의 ZIP 2개(`<revision>.zip`)와 [가중치 목록](../engines/sdk/upscale_weights.json)의 ProPainter 파일 3개를 임시 폴더에 받아 이 변수를 지정한다. 로컬 재현에도 동일한 원본 자료가 필요하다. 이 검사는 설치 자료의 무결성을 확인하며 모델 추론을 실행하지 않는다.
+- [original_archives](../crates/runtime/src/installer.rs#L2134)는 `HINOMO_TEST_ARCHIVES`가 없으면 본문을 실행하지 않는다. CI에서 [고정 버전 소스](../crates/runtime/src/installer/sources.rs)의 ZIP 2개(`<revision>.zip`)와 [가중치 목록](../engines/sdk/upscale_weights.json)의 ProPainter 파일 3개를 임시 폴더에 받아 이 변수를 지정한다. 로컬 재현에도 동일한 원본 자료가 필요하다. 이 검사는 설치 자료의 무결성을 확인하며 모델 추론을 실행하지 않는다.
 - [생성기](../scripts/generate-test-fixtures.py)는 기본 영상 10개와 `manifest.json`을 만든다. 4K와 장시간 영상은 선택 사항이다. 선택된 영상이나 `manifest.json`이 이미 있으면 파일을 쓰기 전에 충돌 목록을 출력하고 종료한다. 해당 파일들을 교체할 때만 `--force`를 지정한다. `artifact_verification`은 그중 8종을 별도로 생성해 [verify.rs](../crates/media/src/verify.rs)의 디코딩, 스트림, 동기화, 검은 화면, 자막 및 도구 오류 처리를 확인한다. 추가 6건은 FFmpeg로 짧은 검정 영상, 저프레임률, 단속적 검정, 공백으로 나뉜 SRT, MP4 내장 자막, A/V 종료 시각 편차를 검사한다. 이 6건은 Python 없이 실행할 수 있다. 생성기를 호출하는 2건은 `HINOMO_PYTHON`을 우선 사용하며, 그중 1건은 충돌 시 기존 영상과 manifest의 SHA-256 보존과 강제 재생성을 확인한다.
 - 로컬에서 CI와 같은 필터를 실행하려면 저장소 루트에서 다음 명령을 사용한다.
 
@@ -272,37 +272,37 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [ffmpeg.rs](../crates/runtime/src/ffmpeg.rs#L521) | 계약 | 1 | `failed_second_move_restores_both_files` |
 | [ffmpeg.rs](../crates/runtime/src/ffmpeg.rs#L536) | 계약 | 1 | `rejects_linked_install_directory` |
 | [ffmpeg.rs](../crates/runtime/src/ffmpeg.rs#L557) | 계약 | 1 | `detect_status_handles_missing_custom_tools` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2578) | 단위 | 1 | `checksum_parsing_and_hashing` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2580) | 단위 | 1 | `checksum_parsing_and_hashing` |
 | [installer.rs](../crates/runtime/src/installer.rs#L1790) | 계약 | 1 | `rejects_unaccepted_license_and_invalid_ids_before_any_side_effect` |
 | [installer.rs](../crates/runtime/src/installer.rs#L1822) | 계약 | 1 | `byob_engines_register_a_sdk_folder_instead_of_installing_python` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2022) | 계약 | 1 | `uninstall_refuses_links_and_leaves_their_targets_intact` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2054) | 계약 | 1 | `minor_1_linked_envs_root_refuses_lock_file_creation` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2071) | 계약 | 1 | `audit_major_tspan_rejects_corrupt_default_and_checks_valid_digest` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2095) | 계약 | 1 | `flash_weights_require_complete_verified_set` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2290) | 계약 | 1 | `overlap_rejected_on_save_and_launch` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2384) | 계약 | 1 | `diffueraser_ready_only_for_safetensors_without_code` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2399) | 계약 | 1 | `legacy_source_matches_install_view_and_can_return_to_default` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2430) | 계약 | 1 | `seed_sources_share_a_root_but_not_custom_models` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2463) | 계약 | 1 | `source_junction_is_rejected` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2480) | 계약 | 1 | `propainter_checkout_requires_all_three_weights` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2518) | 계약 | 1 | `ensure_uv_prefers_path_then_downloads_once_and_cleans_failed_downloads` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2558) | 계약 | 1 | `uv_asset_names_cover_supported_platforms_only` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2593) | 계약 | 1 | `kukkiri_cuda_runtime_dll_copies_and_verifies_sha256` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2622) | 계약 | 1 | `kukkiri_cuda_runtime_dll_skips_without_pynvvideocodec_and_errors_without_source` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2658) | 계약 | 1 | `kukkiri_cuda_runtime_dll_rejects_links_and_path_escape` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2024) | 계약 | 1 | `uninstall_refuses_links_and_leaves_their_targets_intact` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2056) | 계약 | 1 | `minor_1_linked_envs_root_refuses_lock_file_creation` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2073) | 계약 | 1 | `audit_major_tspan_rejects_corrupt_default_and_checks_valid_digest` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2097) | 계약 | 1 | `flash_weights_require_complete_verified_set` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2292) | 계약 | 1 | `overlap_rejected_on_save_and_launch` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2386) | 계약 | 1 | `diffueraser_ready_only_for_safetensors_without_code` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2401) | 계약 | 1 | `legacy_source_matches_install_view_and_can_return_to_default` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2432) | 계약 | 1 | `seed_sources_share_a_root_but_not_custom_models` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2465) | 계약 | 1 | `source_junction_is_rejected` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2482) | 계약 | 1 | `propainter_checkout_requires_all_three_weights` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2520) | 계약 | 1 | `ensure_uv_prefers_path_then_downloads_once_and_cleans_failed_downloads` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2560) | 계약 | 1 | `uv_asset_names_cover_supported_platforms_only` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2595) | 계약 | 1 | `kukkiri_cuda_runtime_dll_copies_and_verifies_sha256` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2624) | 계약 | 1 | `kukkiri_cuda_runtime_dll_skips_without_pynvvideocodec_and_errors_without_source` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2660) | 계약 | 1 | `kukkiri_cuda_runtime_dll_rejects_links_and_path_escape` |
 | [installer.rs](../crates/runtime/src/installer.rs#L1873) | 통합 | 1 | `install_status_resolve_and_uninstall_with_mock_uv` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1975) | 통합 | 1 | `install_without_lock_file_uses_pyproject_and_pytorch_index` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1999) | 통합 | 1 | `failed_install_rolls_back_and_a_stale_partial_directory_is_replaced` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2132) | 통합 | 1 | `original_archives` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2225) | 통합 | 1 | `legacy_venv_and_external_checkout_survive_source_setup` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2499) | 통합 | 1 | `resolve_requires_an_entrypoint_in_catalog_and_on_disk` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2710) | 통합 | 1 | `kukkiri_install_runs_windows_cuda_dll_post_install_hook` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2795) | 통합 | 1 | `install_parses_hinomo_extra_indexes_and_runs_two_step_no_deps_pip_install` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2358) | 통합 | 1 | `diffueraser_requires_reinstall_when_pipeline_dependencies_change` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2899) | 계약 | 1 | `bundled_hip_info_is_scoped_to_managed_rocm_and_respects_visibility` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2942) | 통합 | 1 | `rocm_and_cuda_environments_coexist_without_reusing_each_others_wheels` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2980) | 통합 | 1 | `rocm_provisioning_bypasses_lock_rewrites_torch_and_strips_nvidia_deps` |
-| [installer.rs](../crates/runtime/src/installer.rs#L3093) | 통합 | 1 | `rocm_kukkiri_ltx_provisioning_installs_rocm_torchaudio_nodeps` |
+| [installer.rs](../crates/runtime/src/installer.rs#L1977) | 통합 | 1 | `install_without_lock_file_uses_pyproject_and_pytorch_index` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2001) | 통합 | 1 | `failed_install_rolls_back_and_a_stale_partial_directory_is_replaced` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2134) | 통합 | 1 | `original_archives` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2227) | 통합 | 1 | `legacy_venv_and_external_checkout_survive_source_setup` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2501) | 통합 | 1 | `resolve_requires_an_entrypoint_in_catalog_and_on_disk` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2712) | 통합 | 1 | `kukkiri_install_runs_windows_cuda_dll_post_install_hook` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2797) | 통합 | 1 | `install_parses_hinomo_extra_indexes_and_runs_two_step_no_deps_pip_install` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2360) | 통합 | 1 | `diffueraser_requires_reinstall_when_pipeline_dependencies_change` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2901) | 계약 | 1 | `bundled_hip_info_is_scoped_to_managed_rocm_and_respects_visibility` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2944) | 통합 | 1 | `rocm_and_cuda_environments_coexist_without_reusing_each_others_wheels` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2982) | 통합 | 1 | `rocm_provisioning_bypasses_lock_rewrites_torch_and_strips_nvidia_deps` |
+| [installer.rs](../crates/runtime/src/installer.rs#L3095) | 통합 | 1 | `rocm_kukkiri_ltx_provisioning_installs_rocm_torchaudio_nodeps` |
 
 ### `crates/runtime/src/installer/`
 
@@ -434,12 +434,12 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [m3a_multistage_integration.rs](../crates/runtime/tests/m3a_multistage_integration.rs#L421) | 통합 | 1 | `interrupted_stage_two_resumes_without_reexecuting_stage_one` |
 | [m3a_multistage_integration.rs](../crates/runtime/tests/m3a_multistage_integration.rs#L652) | 통합 | 1 | `hardware_tier_detection_presets_and_tspan_oom_tile_backoff` |
 | [m3a_multistage_integration.rs](../crates/runtime/tests/m3a_multistage_integration.rs#L803) | 통합 | 1 | `major_1_scheduler_concurrent_double_resume_allows_only_one_and_preserves_completion` |
-| [m3b_subtitle_translation_integration.rs](../crates/runtime/tests/m3b_subtitle_translation_integration.rs#L246) | 통합 | 1 | `m3b_parallel_remote_local_fallback_dual_srt_and_soft_mux` |
-| [m3b_subtitle_translation_integration.rs](../crates/runtime/tests/m3b_subtitle_translation_integration.rs#L447) | 통합 | 1 | `m3b_double_failure_keeps_original_and_reports_untranslated_warning` |
-| [m3b_subtitle_translation_integration.rs](../crates/runtime/tests/m3b_subtitle_translation_integration.rs#L537) | 통합 | 1 | `m3b_private_mode_blocks_unapproved_remote_and_cleans_workspace` |
-| [m3b_subtitle_translation_integration.rs](../crates/runtime/tests/m3b_subtitle_translation_integration.rs#L657) | 통합 | 1 | `m3b_persistence_crud_for_term_dictionary_and_translation_profile` |
-| [m3b_subtitle_translation_integration.rs](../crates/runtime/tests/m3b_subtitle_translation_integration.rs#L784) | 통합 | 1 | `characterization_current_behavior_video_plus_subtitle_resume_preserves_checkpoint` |
-| [m3b_subtitle_translation_integration.rs](../crates/runtime/tests/m3b_subtitle_translation_integration.rs#L930) | 통합 | 1 | `m3b_minor3_minor4_unique_srt_filenames_and_source_lang_on_total_failure` |
+| [m3b_subtitle_translation_integration.rs](../crates/runtime/tests/m3b_subtitle_translation_integration.rs#L245) | 통합 | 1 | `m3b_parallel_remote_local_fallback_dual_srt_and_soft_mux` |
+| [m3b_subtitle_translation_integration.rs](../crates/runtime/tests/m3b_subtitle_translation_integration.rs#L425) | 통합 | 1 | `m3b_double_failure_keeps_original_and_reports_untranslated_warning` |
+| [m3b_subtitle_translation_integration.rs](../crates/runtime/tests/m3b_subtitle_translation_integration.rs#L515) | 통합 | 1 | `m3b_private_mode_blocks_unapproved_remote_and_cleans_workspace` |
+| [m3b_subtitle_translation_integration.rs](../crates/runtime/tests/m3b_subtitle_translation_integration.rs#L635) | 통합 | 1 | `m3b_persistence_crud_for_term_dictionary_and_translation_profile` |
+| [m3b_subtitle_translation_integration.rs](../crates/runtime/tests/m3b_subtitle_translation_integration.rs#L762) | 통합 | 1 | `characterization_current_behavior_video_plus_subtitle_resume_preserves_checkpoint` |
+| [m3b_subtitle_translation_integration.rs](../crates/runtime/tests/m3b_subtitle_translation_integration.rs#L908) | 통합 | 1 | `m3b_minor3_minor4_unique_srt_filenames_and_source_lang_on_total_failure` |
 | [m4_diffusion_integration.rs](../crates/runtime/tests/m4_diffusion_integration.rs#L188) | 계약 | 1 | `oom_backoff_relaxes_all_three_diffusion_engines_and_blocks_floor_retry` |
 | [m4_diffusion_integration.rs](../crates/runtime/tests/m4_diffusion_integration.rs#L384) | 계약 | 1 | `vram_recovery_guards_enforce_catalog_minimums_for_diffusion_engines` |
 | [m4_diffusion_integration.rs](../crates/runtime/tests/m4_diffusion_integration.rs#L471) | 통합 | 1 | `diffusion_three_stage_chaining_checkpoint_resume_and_queue_stability` |

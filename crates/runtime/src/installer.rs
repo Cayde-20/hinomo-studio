@@ -1886,6 +1886,8 @@ else:
             .install(id, true, |progress| phases.push(progress.phase))
             .await
             .unwrap();
+        // The reporter repeats the current phase while a slow subprocess is running.
+        phases.dedup();
         assert_eq!(
             phases,
             [

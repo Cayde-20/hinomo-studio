@@ -35,7 +35,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
 
 struct RecordingGpu {
     free_mb: u64,
@@ -335,7 +334,6 @@ async fn m3b_parallel_remote_local_fallback_dual_srt_and_soft_mux() {
     };
 
     let request = build_video_and_subtitle_pipeline_job(video_spec, subtitle_spec).unwrap();
-    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
     let handle = scheduler.submit_with_options(
         request,
         SubmitOptions {
@@ -343,33 +341,11 @@ async fn m3b_parallel_remote_local_fallback_dual_srt_and_soft_mux() {
                 NvencCodec::Hevc,
                 MediaTools::default(),
             )),
-            progress: Some(progress_tx),
+            progress: None,
         },
     );
 
-    let video_done_time = Arc::new(Mutex::new(None));
-    let video_done_clone = video_done_time.clone();
-    let video_start_time = Arc::new(Mutex::new(None));
-    let video_start_clone = video_start_time.clone();
-    let observer = tokio::spawn(async move {
-        while let Some(update) = progress_rx.recv().await {
-            if update.stage_id == "watermark-removal" {
-                let mut start = video_start_clone.lock().unwrap();
-                if start.is_none() {
-                    *start = Some(Instant::now());
-                }
-            }
-            if update.stage_id == "final-encode" && update.completed == 0 {
-                let mut done = video_done_clone.lock().unwrap();
-                if done.is_none() {
-                    *done = Some(Instant::now());
-                }
-            }
-        }
-    });
-
     let result = handle.wait().await.unwrap();
-    let _ = observer.await;
 
     assert_eq!(
         result.state,
@@ -382,7 +358,11 @@ async fn m3b_parallel_remote_local_fallback_dual_srt_and_soft_mux() {
     assert_eq!(transport.remote_calls.load(Ordering::SeqCst), 2);
     assert_eq!(transport.local_calls.load(Ordering::SeqCst), 1);
 
-    // Verify remote started while video was running (before final-encode) and local ran after video completed.
+    // STT runs first, followed by one video stage. Final encoding only starts
+    // after translation finishes, so its progress event cannot time the GPU release.
+    let [_, video] = result.attempts.as_slice() else {
+        panic!("expected one STT attempt and one video attempt");
+    };
     let first_remote = *transport
         .remote_started
         .lock()
@@ -391,16 +371,14 @@ async fn m3b_parallel_remote_local_fallback_dual_srt_and_soft_mux() {
         .min()
         .unwrap();
     let local_start = *transport.local_started.lock().unwrap().first().unwrap();
-    if let Some(video_done) = *video_done_time.lock().unwrap() {
-        assert!(
-            first_remote < video_done,
-            "remote translation should overlap with video GPU stage"
-        );
-        assert!(
-            local_start >= video_done.checked_sub(Duration::from_millis(50)).unwrap(),
-            "local fallback must wait until video GPU stage finishes"
-        );
-    }
+    assert!(
+        first_remote < video.finished_at,
+        "remote translation should start before the video GPU stage finishes"
+    );
+    assert!(
+        local_start >= video.finished_at,
+        "local fallback must wait until the video GPU stage finishes"
+    );
 
     // Verify track contents: chunk 0 (indices 0,1) fell back locally; chunk 1 (indices 2,3) used remote.
     let track = result.subtitle_track.unwrap();
