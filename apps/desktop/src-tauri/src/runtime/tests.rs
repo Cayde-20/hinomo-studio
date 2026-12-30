@@ -1670,6 +1670,44 @@ async fn power_guard_and_countdown_events() {
 }
 
 #[test]
+fn propainter_new_requests_force_fp32_only_on_mps() {
+    use hinomo_runtime::catalog::{ComputeBackend, EngineCatalog};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = test_runtime(dir.path());
+    runtime.engine_command_overrides.insert(
+        WATERMARK_PROPAINTERX_ENGINE_ID.into(),
+        EngineCommand {
+            env: Default::default(),
+            program: "python".into(),
+            args: vec![],
+        },
+    );
+    for backend in [ComputeBackend::Cuda, ComputeBackend::AppleMps] {
+        runtime.catalog = EngineCatalog::for_backend(backend).unwrap();
+        for requested in [None, Some(true), Some(false)] {
+            let mut stage = serde_json::json!({
+                "stage": "watermark_removal", "engine_id": WATERMARK_PROPAINTERX_ENGINE_ID,
+                "mask_regions": [[0.1, 0.1, 0.2, 0.2]]
+            });
+            if let Some(fp16) = requested {
+                stage["fp16"] = fp16.into();
+            }
+            let input: SubmitJobInput = serde_json::from_value(serde_json::json!({
+                "source_path": "input.mp4", "output_directory": "out", "stages": [stage]
+            }))
+            .unwrap();
+            let (_, stages) = runtime.build_stage_specs(&input).unwrap();
+            let expected = match backend {
+                ComputeBackend::Cuda => requested.unwrap_or(true),
+                ComputeBackend::AppleMps => false,
+            };
+            assert_eq!(stages[0].params["fp16"], expected);
+        }
+    }
+}
+
+#[test]
 fn propainter_auto_requires_targets_or_manual_mask() {
     let dir = tempfile::tempdir().unwrap();
     let mut runtime = test_runtime(dir.path());

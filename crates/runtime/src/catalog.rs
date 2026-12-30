@@ -165,6 +165,10 @@ impl EngineCatalog {
             for entry in &mut catalog.engines {
                 entry.pytorch_index.clear();
                 entry.min_vram_mb = 0;
+                if entry.id == crate::pipeline::WATERMARK_PROPAINTERX_ENGINE_ID {
+                    // FP16 flow completion can produce NaNs on MPS.
+                    entry.default_params.insert("fp16".into(), false.into());
+                }
                 if entry.id == crate::pipeline::UPSCALE_FLASHVSR_PLUS_ENGINE_ID {
                     entry.display_name = "FlashVSR+ Turbo".into();
                     entry.license =
@@ -302,7 +306,9 @@ mod tests {
         let whisperx = catalog.get("stt-whisperx").unwrap();
         assert_eq!(whisperx.default_params["device"].as_str(), Some("mps"));
         assert_eq!(whisperx.default_params["diarize"].as_bool(), Some(false));
-        assert!(catalog.get("watermark-propainterx").unwrap().non_commercial);
+        let painter = catalog.get("watermark-propainterx").unwrap();
+        assert!(painter.non_commercial);
+        assert_eq!(painter.default_params["fp16"].as_bool(), Some(false));
         assert!(catalog
             .entries()
             .iter()
@@ -334,6 +340,28 @@ mod tests {
             .gpu_requirement("mosaic-kukkiri-kiyo-ltx-v12", None, 1)
             .is_err());
         assert!(catalog.gpu_requirement("unknown", None, 6000).is_err());
+    }
+
+    #[test]
+    fn apple_propainter_preserves_explicit_fp16_in_saved_plans() {
+        use crate::pipeline::{resolve_video_params, WATERMARK_PROPAINTERX_ENGINE_ID};
+
+        let catalog = EngineCatalog::for_backend(ComputeBackend::AppleMps).unwrap();
+        let mut saved = resolve_video_params(
+            &catalog,
+            WATERMARK_PROPAINTERX_ENGINE_ID,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        // The original plan is compared on resume. The adapter enforces FP32 at execution.
+        saved.insert("fp16".into(), true.into());
+        let restored =
+            resolve_video_params(&catalog, WATERMARK_PROPAINTERX_ENGINE_ID, None, &saved).unwrap();
+        assert_eq!(
+            serde_json::to_string(&restored).unwrap(),
+            serde_json::to_string(&saved).unwrap()
+        );
     }
 
     #[test]

@@ -140,7 +140,9 @@ export function useWorkbenchDraft({
     null
   );
   const { crop_padding: recommendedCrop, ...recommendedPainter } = painterPreset(hardwareTierInfo);
-  const painter = painterEdits ?? { ...painterDefaults, ...recommendedPainter };
+  const painterSettings = painterEdits ?? { ...painterDefaults, ...recommendedPainter };
+  // ProPainterX can render the entire mask black with FP16 on MPS.
+  const painter = mac ? { ...painterSettings, fp16: false } : painterSettings;
   const [otherCrop, setOtherCrop] = useState(64);
   const cropPadding = isPainter ? painterCrop ?? recommendedCrop : otherCrop;
   const setCropPadding = isPainter ? setPainterCrop : setOtherCrop;

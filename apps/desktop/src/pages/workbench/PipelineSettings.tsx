@@ -232,7 +232,7 @@ export function PipelineSettings({
                           onChange={manualChange(setDetection)}
                           missingTargets={!autoDetect}
                         />}
-                        <PainterOptions value={painter} onChange={manualChange(setPainterEdits)} />
+                        <PainterOptions allowFp16={!mac} value={painter} onChange={manualChange(setPainterEdits)} />
                       </>
                     )}
                     <NumberInput

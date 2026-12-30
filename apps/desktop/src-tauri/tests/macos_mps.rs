@@ -1218,6 +1218,36 @@ async fn macos_propainterx() {
     assert_eq!(completed.state, "completed", "{completed:#?}");
     let path = &completed.outputs[0].path;
     verify_with_duration(path, VideoCodec::H264, (160, 96), 4, true, 1000);
+    // A non-finite ProPainterX prediction used to produce a correctly encoded
+    // black rectangle. Sample the colorful test pattern inside the mask, away
+    // from the keep zone and compression artifacts near the edges.
+    let (tools, _) = MediaTools::discover(None, None).unwrap();
+    let sample = Command::new(tools.ffmpeg_path())
+        .args(["-v", "error", "-nostdin", "-xerror", "-i"])
+        .arg(path)
+        .args([
+            "-vf",
+            "crop=12:12:60:30",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(sample.status.success(), "{:?}", sample.stderr);
+    const SAMPLE_SIZE: usize = 12 * 12 * 3;
+    let (frames, remainder) = sample.stdout.as_chunks::<SAMPLE_SIZE>();
+    assert!(remainder.is_empty());
+    assert_eq!(frames.len(), 4);
+    for (i, rgb) in frames.iter().enumerate() {
+        let total: usize = rgb.iter().map(|&n| usize::from(n)).sum();
+        assert!(
+            total > 16 * SAMPLE_SIZE,
+            "black ProPainterX mask in frame {i}"
+        );
+    }
     assert_eq!(hash(&source, true), hash(path, true));
     assert_eq!(hash(&source, false), original);
     assert!(engine(&app, PRO).weights_ready);

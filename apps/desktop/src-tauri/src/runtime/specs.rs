@@ -208,7 +208,7 @@ impl AppRuntime {
                                 "subvideo_length": subvideo_length,
                                 "raft_iter": raft_iter,
                                 "mask_dilation": mask_dilation,
-                                "fp16": fp16,
+                                "fp16": if self.apple_mps() { Some(false) } else { fp16 },
                                 "crop_padding": crop_padding,
                                 "dry_run_inpaint": dry_run_inpaint,
                                 "model_path": model_path,

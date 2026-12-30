@@ -117,6 +117,8 @@ def run_cli(session, args, cwd, offline):
             tail = log.read().lower()
             if b"out of memory" in tail:
                 raise EngineFailure("OOM", "ProPainterX out of memory")
+            if b"floatingpointerror" in tail:
+                raise EngineFailure("ENGINE_CRASH", "ProPainterX produced invalid pixel values")
             if b"modulenotfounderror" in tail or b"importerror" in tail:
                 raise EngineFailure("UNSUPPORTED", "ProPainterX dependencies unavailable")
             if b"urlerror" in tail or b"httperror" in tail or b"filenotfounderror" in tail:
@@ -174,11 +176,14 @@ def inpaint(session, batch, p, model, directory):
                 raise EngineFailure("ENGINE_CRASH", "cannot stage ProPainterX frames")
         args = [sys.executable, str(script), "-i", str(frames), "-m", str(masks), "-o", str(work / "out"),
                 "--flow_model", "raft", "--save_frames", "--mask_dilation", "0"]
-        if os.getenv("HINOMO_COMPUTE_BACKEND") == "apple_mps":
+        apple = os.getenv("HINOMO_COMPUTE_BACKEND") == "apple_mps"
+        if apple:
             args[1:1] = ["-I", "-B", str(Path(__file__).resolve().parent / "macos-arm64" / "frames.py")]
         for key in ("neighbor_length", "ref_stride", "subvideo_length", "raft_iter"):
             args.extend(["--" + key, str(p[key])])
-        if not p["fp16"]:
+        # MPS autocast can yield non-finite predictions. Older saved jobs may
+        # still request FP16, so enforce full precision at the CLI boundary too.
+        if apple or not p["fp16"]:
             args.append("--no-fp16")
         run_cli(session, args, work, True)
         for index, (rgb, mask) in enumerate(batch):

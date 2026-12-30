@@ -13,6 +13,15 @@ class _DiscardPreview:
         pass
 
 
+def run_inference(script):
+    import numpy as np
+
+    # The CLI suppresses warnings. Fail before NaN/Inf can be cast to a
+    # black uint8 pixel and published as a successful inpainted frame.
+    with np.errstate(invalid="raise"):
+        runpy.run_path(str(script), run_name="__main__")
+
+
 def main():
     import imageio
     import torch
@@ -35,7 +44,7 @@ def main():
     # sends the final MP4 to its hardware-only VideoToolbox exporter.
     imageio.get_writer = lambda *args, **kwargs: _DiscardPreview()
     imageio.mimwrite = lambda *args, **kwargs: None
-    runpy.run_path(str(script), run_name="__main__")
+    run_inference(script)
 
 
 if __name__ == "__main__":

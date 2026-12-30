@@ -82,6 +82,17 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
       const summary = render(ExportSettings, { output: draft.output, missingActiveEngines: [] });
       return { panel, summary, draft };
     }
+    function renderPainter(render, mac, fp16) {
+      const { panel, draft } = renderPanel(render, PipelineSettings, ({ pipeline, watermark }) => {
+        pipeline.handleToggleStage("watermark_removal", true);
+        watermark.setWatermarkEngineId("watermark-propainterx");
+        if (fp16 !== undefined) {
+          watermark.setPainterEdits({ ...watermark.painter, neighbor_length: 8, fp16 });
+        }
+      }, { mac });
+      const stage = draft.media.buildStages().find(s => s.engine_id === "watermark-propainterx");
+      return { panel, stage };
+    }
     function renderUpscale(render, id, overrides = {}) {
       const { panel, summary, draft } = renderPanel(render, PipelineSettings, ({ pipeline, upscale }) => {
         pipeline.handleToggleStage("upscaling", true);
@@ -197,6 +208,17 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
       assert.ok(help.includes(t("macSpeech")));
       assert.ok(help.includes(t("macUpscale")));
       assert.doesNotMatch(workbench + settings + help, /NVENC|DiffuEraser|kiyo-ltx|CUDA|FP8|SeedVR2 7B/);
+      const painter = renderPainter(render, true);
+      assert.ok(painter.panel.includes(t("neighbor")));
+      assert.ok(!painter.panel.includes(t("fp16")));
+      assert.equal(painter.stage.fp16, false);
+      const edited = renderPainter(render, true, true);
+      assert.equal(edited.stage.fp16, false);
+      assert.equal(edited.stage.neighbor_length, 8);
+      const windowsPainter = renderPainter(render, false);
+      assert.ok(windowsPainter.panel.includes(t("fp16")));
+      assert.equal(windowsPainter.stage.fp16, true);
+      assert.equal(renderPainter(render, false, false).stage.fp16, false);
       const apple = renderUpscale(render, seed);
       assert.match(apple.panel, /SeedVR2 3B FP16/);
       assert.match(apple.summary, /SeedVR2 3B FP16/);
