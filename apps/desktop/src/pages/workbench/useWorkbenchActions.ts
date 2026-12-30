@@ -32,7 +32,7 @@ export function useWorkbenchActions({
   } = preview;
   const {
     batch, endText, sameAsSource, outputDirectory, checkpointMode, codec, activeStageOrder,
-    subtitleEnabled, sttEngineId, sourceLanguage, targetLanguage, buildSubtitle,
+    subtitleEnabled, sttLabel, buildSubtitle,
     privateRemote, setRemoteApproval, enabledStages, watermarkEngineId, diffuChunkFrames,
     diffuMaxImgSize, diffuInferenceSteps, mosaicEngineId, ltxStagedPasses, upscaleEngineId,
     tspanTileSize, tspanTileOverlap, seedEncodeTile, seedDecodeTile, seedVaeOverlap, seedBatchSize,
@@ -41,8 +41,8 @@ export function useWorkbenchActions({
     isSubmittingJob, setIsSubmittingJob, setActiveDrawerTab, hasRunningJob, trackSubmittedJobs,
   } = queue;
 
-  const validatePipeline = () => {
-    const error = getPipelineError();
+  const validatePipeline = (action: "preview" | "job") => {
+    const error = getPipelineError(action);
     if (error) showToast({ body: t(error), type: "error", uniqueID: "pipeline-invalid" });
     return !error;
   };
@@ -59,7 +59,7 @@ export function useWorkbenchActions({
     return true;
   };
   const handleRunPreviewSample = async (confirmed = false) => {
-    if (isRunningPreview || promptForInstall("preview")) return;
+    if (isRunningPreview || preview.needsVideoStage || promptForInstall("preview")) return;
     if (hasRunningJob) {
       showToast({
         body: t("busy"),
@@ -75,7 +75,7 @@ export function useWorkbenchActions({
       });
       return;
     }
-    if (!validatePipeline()) return;
+    if (!validatePipeline("preview")) return;
     const desiredDurationMs = Math.min(
       5000,
       Math.max(1000, Math.round(previewDurationSec * 1000))
@@ -130,21 +130,10 @@ export function useWorkbenchActions({
   };
 
   const handleSubmitJob = async () => {
-    if (isSubmittingJob || isProbing || promptForInstall("job") || !validatePipeline()) return;
+    if (isSubmittingJob || isProbing || promptForInstall("job") || !validatePipeline("job")) return;
     const paths = batch.length ? batch : [sourcePath.trim()];
     if (paths.some(path => !path || !(sameAsSource ? sourceDirectory(path) : outputDirectory.trim()))) {
       showToast({ body: t("noPath"), type: "error", uniqueID: "job-missing-paths" });
-      return;
-    }
-    if (
-      subtitleEnabled &&
-      (!sourceLanguage.trim() || !targetLanguage.trim())
-    ) {
-      showToast({
-        body: "Source and target languages are required when Subtitles are enabled.",
-        type: "error",
-        uniqueID: "job-missing-lang",
-      });
       return;
     }
     if (
@@ -264,7 +253,7 @@ export function useWorkbenchActions({
         setActiveDrawerTab("queue");
         const summaryPipeline = [
           ...activeStageOrder.map(stage => t(stageNames[stage])),
-          ...(subtitleEnabled ? [sttEngineId] : []),
+          ...(subtitleEnabled ? [sttLabel] : []),
         ].join(" -> ");
         showToast({
           body: t("queued") + " · " + summary.id + " · " + (privateMode ? t("private") : summaryPipeline),
