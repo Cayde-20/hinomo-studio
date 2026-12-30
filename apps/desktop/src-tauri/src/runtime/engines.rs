@@ -11,16 +11,17 @@ impl AppRuntime {
         id: &str,
         paths: hinomo_runtime::installer::EnginePaths,
     ) -> Result<(), String> {
-        self.installer
+        self.installer()
             .save_paths(id, paths)
             .map_err(|e| e.to_string())
     }
 
     pub fn list_engines(&self) -> Result<Vec<EngineCatalogItem>, String> {
         let mut items = Vec::with_capacity(self.catalog.entries().len());
+        let gpu = self.gpu_device_info();
+        let installer = self.installer();
         for entry in self.catalog.entries() {
-            let status = self
-                .installer
+            let status = installer
                 .status(&entry.id)
                 .map_err(|error| error.to_string())?;
             let installable = !entry.byob
@@ -35,10 +36,7 @@ impl AppRuntime {
                 &entry.id,
             );
             items.push(EngineCatalogItem {
-                paths: self
-                    .installer
-                    .path_view(&entry.id)
-                    .map_err(|e| e.to_string())?,
+                paths: installer.path_view(&entry.id).map_err(|e| e.to_string())?,
                 weights_status: weights.weights_status,
                 weights_managed: weights.weights_managed,
                 estimated_weights_gb: weights.estimated_weights_gb,
@@ -58,6 +56,10 @@ impl AppRuntime {
                 byob: entry.byob,
                 resource_kind: entry.resource_kind,
                 min_vram_mb: entry.min_vram_mb,
+                preflight_vram_mb: hinomo_runtime::supervisor::catalog_vram_floor(
+                    entry.min_vram_mb,
+                    gpu.as_ref(),
+                ),
                 entrypoint: entry.entrypoint.clone(),
                 installable,
                 installed: status.installed,
@@ -98,7 +100,7 @@ impl AppRuntime {
         let id = &handle.initial.operation_id;
         emit(handle.initial.clone());
         let result = self
-            .installer
+            .installer()
             .install_cancellable(&engine_id, accepted_license, cancel, |progress| {
                 if let Some(snapshot) = self.operations.update(id, |s| s.apply_install(&progress)) {
                     emit(snapshot);
@@ -138,7 +140,7 @@ impl AppRuntime {
         )?;
         let _work = self.begin_protected_work()?;
         emit(handle.initial.clone());
-        let result = self.installer.uninstall(engine_id);
+        let result = self.installer().uninstall(engine_id);
         let (state, message) = if result.is_ok() {
             (OperationState::Completed, "Uninstall completed")
         } else {
@@ -176,7 +178,7 @@ impl AppRuntime {
         {
             return Err("Cannot clear weights during active engine work".into());
         }
-        self.installer
+        self.installer()
             .clear_managed_weights(&engine_id)
             .map_err(|e| e.to_string())
     }
@@ -188,7 +190,7 @@ impl AppRuntime {
             _ => return Err("Invalid engine folder target".into()),
         };
         let path = self
-            .installer
+            .installer()
             .resolve_engine_folder(&engine_id, kind)
             .map_err(|e| e.to_string())?;
         let opener = if cfg!(windows) {
@@ -212,7 +214,7 @@ impl AppRuntime {
         accepted_license: bool,
     ) -> Result<EngineInstallStatus, String> {
         let _work = self.begin_protected_work()?;
-        self.installer
+        self.installer()
             .register_byob_path(engine_id, sdk_path, accepted_license)
             .map_err(|error| error.to_string())
     }

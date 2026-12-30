@@ -263,7 +263,7 @@ fn make_test_video(path: &Path, seconds: u32) {
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=size=160x120:rate=24",
+            "testsrc2=size=320x240:rate=24",
             "-f",
             "lavfi",
             "-i",
@@ -1028,7 +1028,8 @@ async fn private_compound_retry_preserves_contract_and_uses_original_folder() {
 import sys, subprocess
 args = sys.argv[1:]
 assert float(args[args.index("-ss")+1]) == 0.5 and float(args[args.index("-t")+1]) == 1
-args[args.index("h264_nvenc")] = "libx264"
+enc = "h264_nvenc" if "h264_nvenc" in args else "h264_amf"
+args[args.index(enc)] = "libx264"
 sys.exit(subprocess.call(["ffmpeg", *args]))
 "#,
     )
@@ -1327,7 +1328,8 @@ from pathlib import Path
 args = sys.argv[1:]
 assert Path(args[args.index("-ss")+5]).name == "private-original.mkv", args
 assert float(args[args.index("-ss")+1]) == 0.5 and float(args[args.index("-t")+1]) == 1
-args[args.index("hevc_nvenc")] = "libx265"
+enc = "hevc_nvenc" if "hevc_nvenc" in args else "hevc_amf"
+args[args.index(enc)] = "libx265"
 args[-1:-1] = ["-x265-params","pools=1:frame-threads=1:log-level=error"]
 if Path(__file__).with_suffix(".drop").exists():
     args.insert(-1, "-an")
@@ -1877,7 +1879,7 @@ async fn preview_and_supervisor_use_updated_tools_without_path() {
                 ]
             })).unwrap();
         let preview = runtime.run_preview_sample(input).await.unwrap();
-        assert_eq!((preview.width, preview.height), (320, 240));
+        assert_eq!((preview.width, preview.height), (640, 480));
         assert_eq!(preview.frames.len(), 2);
         return;
     }
@@ -2017,13 +2019,122 @@ async fn preview_applies_clip_once_and_runs_both_stages() {
         .iter()
         .any(|(id, p)| id == UPSCALE_TSPAN_ENGINE_ID && *p > 50.0));
     assert!(recorder.0.lock().unwrap().is_empty());
-    assert_eq!((preview.width, preview.height), (320, 240));
+    assert_eq!((preview.width, preview.height), (640, 480));
     assert_eq!(preview.frames.len(), 2);
     assert_eq!(preview.frames[0].timestamp_ms, 1500);
     for frame in preview.frames {
         assert!(frame.before_data_url.starts_with("data:image/png;base64,"));
         assert!(frame.after_data_url.starts_with("data:image/png;base64,"));
     }
+}
+
+#[test]
+fn startup_has_one_deadline_even_if_the_driver_never_answers() {
+    struct Stalled;
+    #[async_trait]
+    impl GpuMonitor for Stalled {
+        async fn available_vram_mb(&self) -> Result<u64, RecoveryError> {
+            std::future::pending().await
+        }
+        async fn device_info(&self) -> Option<super::GpuDeviceInfo> {
+            std::future::pending().await
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let started = std::time::Instant::now();
+    let (gpu, _) = AppRuntime::startup_probes(
+        Arc::new(Stalled),
+        dir.path().to_owned(),
+        Duration::from_millis(60),
+    );
+    assert!(gpu.is_none());
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn late_device_and_replaced_ffmpeg_refresh_the_job_backends() {
+    use hinomo_media::VideoEncoderBackend;
+    use hinomo_runtime::scheduler::FinalEncodeConfig;
+    use hinomo_runtime::supervisor::{GpuDeviceInfo, GpuVendor};
+    struct LateRadeon;
+    #[async_trait]
+    impl GpuMonitor for LateRadeon {
+        async fn available_vram_mb(&self) -> Result<u64, RecoveryError> {
+            Ok(14_000)
+        }
+        async fn device_info(&self) -> Option<GpuDeviceInfo> {
+            Some(GpuDeviceInfo {
+                vendor: GpuVendor::Amd,
+                name: "Radeon".into(),
+                arch: Some("gfx1030".into()),
+                hip_device_index: Some(1),
+                total_vram_mb: 16_384,
+                available_vram_mb: 14_000,
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let tool = dir.path().join(if cfg!(windows) {
+        "ffmpeg.cmd"
+    } else {
+        "ffmpeg"
+    });
+    let tools = || MediaTools::new(&tool, "ffprobe");
+    let runtime = AppRuntime::new(
+        dir.path().join("data"),
+        test_engines_dir(),
+        Arc::new(LateRadeon),
+        Arc::new(StubUv),
+        MediaTools::new(dir.path().join("missing-ffmpeg.exe"), "ffprobe"),
+        None,
+    )
+    .unwrap();
+    let missing = runtime.detect_hardware_tier().await;
+    assert_eq!(missing.supported_codecs, None);
+    assert_eq!(
+        runtime.compute_backend(),
+        &super::ComputeBackend::from_device_info(runtime.gpu_device_info().as_ref())
+    );
+    assert_eq!(
+        missing.compute_backend,
+        runtime.installer().compute_backend().label()
+    );
+    // Exercise the explicit override as well as normal automatic discovery.
+    let expected = match env::var("HINOMO_ENCODER_BACKEND")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "nvenc" => VideoEncoderBackend::Nvenc,
+        _ => VideoEncoderBackend::Amf,
+    };
+    let install = |encoder: &str| {
+        #[cfg(windows)]
+        fs::write(&tool, format!("@echo off\r\nfor %%i in (%*) do if \"%%~i\"==\"{encoder}\" exit /b 0\r\nexit /b 1\r\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(
+                &tool,
+                format!("#!/bin/sh\nfor i do [ \"$i\" = \"{encoder}\" ] && exit 0; done\nexit 1\n"),
+            )
+            .unwrap();
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        runtime.set_media_tools(tools());
+    };
+    install("no_encoder");
+    let unsupported = runtime.detect_hardware_tier().await;
+    assert_eq!(unsupported.supported_codecs, Some(vec![]));
+    let old = runtime.current_media_tools();
+    install(NvencCodec::H264.encoder_for(expected));
+    let refreshed = runtime.detect_hardware_tier().await;
+    assert_eq!(refreshed.encoder_backend, Some(expected));
+    assert_eq!(refreshed.supported_codecs, Some(vec![NvencCodec::H264]));
+    assert_eq!(old.encoder_capabilities().supported_codecs, Some(vec![]));
+    let job = FinalEncodeConfig::new(NvencCodec::H264, runtime.current_media_tools());
+    assert_eq!(job.backend, expected);
+    assert_eq!(job.media_tools.ffmpeg_path(), tool);
 }
 
 #[tokio::test]
@@ -2200,7 +2311,7 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
     let info1 = MediaTools::default()
         .probe(&terminal1.outputs[0].path)
         .unwrap();
-    assert_eq!((info1.width, info1.height), (320, 240));
+    assert_eq!((info1.width, info1.height), (640, 480));
     assert_eq!(info1.audio_codecs, vec!["aac"]);
 
     // 2) Custom 2-stage order: Upscale -> Mosaic (no watermark stage)
@@ -2283,7 +2394,7 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
     let info2 = MediaTools::default()
         .probe(&terminal2.outputs[0].path)
         .unwrap();
-    assert_eq!((info2.width, info2.height), (320, 240));
+    assert_eq!((info2.width, info2.height), (640, 480));
 }
 
 #[tokio::test]
@@ -2549,7 +2660,7 @@ runpy.run_path({target:?}, run_name="__main__")
     let info = MediaTools::default()
         .probe(&terminal.outputs[0].path)
         .unwrap();
-    assert_eq!((info.width, info.height), (320, 240));
+    assert_eq!((info.width, info.height), (640, 480));
     assert_eq!(info.audio_codecs, vec!["aac"]);
 
     let listed_done = runtime.list_jobs().unwrap();
@@ -3018,8 +3129,9 @@ runpy.run_path({target:?}, run_name="__main__")
         submitted.id
     };
 
-    // Run 2: brand new AppRuntime after simulated restart -> resume_job must preserve H264 codec.
-    fs::remove_file(&stage2_flag).unwrap();
+    // Simulate an environment migration. Stage 1 has been uninstalled and its
+    // checkpoint must be reused. The saved stage 2 command no longer exists.
+    fs::remove_file(&stage2_wrapper).unwrap();
     let restarted = AppRuntime::new(
         data_dir,
         engines_dir.clone(),
@@ -3028,8 +3140,36 @@ runpy.run_path({target:?}, run_name="__main__")
         MediaTools::default(),
         None,
     )
-    .unwrap()
-    .with_engine_command_overrides(make_overrides());
+    .unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    restarted
+        .resume_job(&job_id, move |event| {
+            let _ = tx.send(event);
+        })
+        .unwrap();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .expect("timed out checking missing engine")
+            .expect("missing terminal event");
+        if event.state != "running" {
+            assert_eq!(event.state, "failed");
+            let reason = event.failure.unwrap();
+            assert!(
+                reason.contains(MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID),
+                "{reason}"
+            );
+            assert!(reason.contains("Reinstall"), "{reason}");
+            assert!(event.resumable);
+            break;
+        }
+    }
+
+    // Reinstall just stage 2. A second resume must keep stage 1 and the H264 codec.
+    let mut current = all_engine_overrides(&engines_dir);
+    current.remove(WATERMARK_LAMA_ENGINE_ID);
+    let restarted = restarted.with_engine_command_overrides(current);
 
     let listed_before = restarted.list_jobs().unwrap();
     let stored_entry = listed_before.iter().find(|j| j.id == job_id).unwrap();
@@ -3245,7 +3385,7 @@ fn make_m3b_av_source(path: &Path, seconds: u32) {
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=size=160x120:rate=24",
+            "testsrc2=size=320x240:rate=24",
             "-f",
             "lavfi",
             "-i",
@@ -4477,7 +4617,7 @@ async fn m4_submit_job_dry_run_e2e_diffueraser_ltx_seedvr2() {
     let info = MediaTools::default()
         .probe(&terminal.outputs[0].path)
         .unwrap();
-    assert_eq!((info.width, info.height), (320, 240));
+    assert_eq!((info.width, info.height), (640, 480));
     assert_eq!(info.audio_codecs, vec!["aac"]);
 }
 
