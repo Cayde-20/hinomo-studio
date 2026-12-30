@@ -784,6 +784,11 @@ pub fn resolve_video_params(
             id,
             UPSCALE_SEEDVR2_3B_ENGINE_ID | UPSCALE_FLASHVSR_PLUS_ENGINE_ID
         ) && options.iter().any(|(key, value)| {
+            // Earlier Mac builds saved color_fix=false. Resuming those jobs
+            // must reproduce their plan even when new jobs use correction.
+            if id == UPSCALE_FLASHVSR_PLUS_ENGINE_ID && key == "color_fix" {
+                return !value.is_boolean();
+            }
             key != "dry_run_upscale" && params.get(key).is_some_and(|default| value != default)
         }) {
             return Err(PipelineError::InvalidParams(
@@ -1662,15 +1667,19 @@ mod tests {
         };
         let submitted = json!({
             "mode":"tiny", "attention":"sdpa", "scale":2, "tile_size":128, "tile_overlap":8,
-            "sparse_ratio":2.0, "local_range":11, "color_fix":false, "dry_run_upscale":false
+            "sparse_ratio":2.0, "local_range":11, "color_fix":true, "dry_run_upscale":false
         });
         assert_eq!(resolve(submitted).unwrap(), resolve(json!({})).unwrap());
+        let mut saved = resolve(json!({})).unwrap();
+        saved.insert("color_fix".into(), json!(false));
+        assert_eq!(resolve(Value::Object(saved.clone())).unwrap(), saved);
         for invalid in [
             json!({"mode":"full"}),
             json!({"mode":"tiny-long"}),
             json!({"scale":4}),
             json!({"attention":"flash_attn"}),
-            json!({"color_fix":true}),
+            json!({"color_fix":"false"}),
+            json!({"color_fix":0}),
             json!({"tile_size":512}),
             json!({"sparse_ratio":0.5}),
             json!({"device":"cpu"}),

@@ -177,7 +177,6 @@ impl EngineCatalog {
                     params.insert("attention".into(), "sdpa".into());
                     params.insert("tile_size".into(), 128.into());
                     params.insert("tile_overlap".into(), 8.into());
-                    params.insert("color_fix".into(), false.into());
                 }
                 if entry.id == crate::pipeline::UPSCALE_SEEDVR2_3B_ENGINE_ID {
                     entry.display_name = "SeedVR2 3B FP16".into();
@@ -281,6 +280,7 @@ mod tests {
         let flash = catalog.get("upscale-flashvsr-plus").unwrap();
         assert_eq!(flash.default_params["mode"].as_str(), Some("tiny"));
         assert_eq!(flash.default_params["tile_size"].as_integer(), Some(128));
+        assert_eq!(flash.default_params["color_fix"].as_bool(), Some(true));
         let seed = catalog.get("upscale-seedvr2-3b").unwrap();
         assert_eq!(seed.default_params["precision"].as_str(), Some("fp16"));
         assert_eq!(seed.default_params["batch_size"].as_integer(), Some(1));

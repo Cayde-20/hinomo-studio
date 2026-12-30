@@ -658,22 +658,29 @@ async fn macos_kiyo_offline() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-#[ignore = "installs SeedVR2 3B FP16, runs two frames on MPS and requires substantial unified memory"]
+#[ignore = "installs SeedVR2 3B FP16, runs five frames on MPS and requires substantial unified memory"]
 async fn macos_seedvr2_3b() {
-    check_large_upscaler(SEED3, "seed-3b-fp16", 128, 2, 7_284_343_622).await;
+    check_large_upscaler(SEED3, "seed-3b-fp16", (160, 128), 5, 7_284_343_622).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-#[ignore = "installs FlashVSR+ Turbo, runs two frames on MPS and requires substantial unified memory"]
+#[ignore = "installs FlashVSR+ Turbo, runs two batches on MPS and requires substantial unified memory"]
 async fn macos_flashvsr() {
-    check_large_upscaler(FLASH, "flash-turbo", 64, 2, 7_020_668_501).await;
+    // Exercise a full 17-frame batch followed by a three-frame tail.
+    check_large_upscaler(FLASH, "flash-turbo", (96, 64), 20, 7_020_668_501).await;
 }
 
-async fn check_large_upscaler(id: &str, variant: &str, side: u32, fps: u32, weight_bytes: u64) {
+async fn check_large_upscaler(
+    id: &str,
+    variant: &str,
+    (width, height): (u32, u32),
+    fps: u32,
+    weight_bytes: u64,
+) {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("앱 데이터");
     let app = runtime(&data);
-    let source = fixture_at_rate(temp.path(), &format!("{side}x{side}"), 1, false, fps);
+    let source = fixture_at_rate(temp.path(), &format!("{width}x{height}"), 1, true, fps);
     let output = temp.path().join("내보내기");
     let original = hash(&source, false);
     install_one(&app, id).await;
@@ -703,11 +710,14 @@ async fn check_large_upscaler(id: &str, variant: &str, side: u32, fps: u32, weig
     verify_with_duration(
         path,
         VideoCodec::Hevc,
-        (2 * side, 2 * side),
+        (2 * width, 2 * height),
         fps.into(),
-        false,
+        true,
         1000,
     );
+    let (tools, _) = MediaTools::discover(None, None).unwrap();
+    assert_eq!(timestamps(&tools, path), timestamps(&tools, &source));
+    assert_eq!(hash(&source, true), hash(path, true));
     assert_eq!(hash(&source, false), original);
     let item = engine(&app, id);
     assert!(

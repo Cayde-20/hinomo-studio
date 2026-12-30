@@ -57,7 +57,7 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
     });
     const seed = "upscale-seedvr2-3b";
     const flash = "upscale-flashvsr-plus";
-    const windowsFlash = { mode: "full", sparse_ratio: 1.5, local_range: 7, color_fix: true };
+    const windowsFlash = { mode: "full", sparse_ratio: 1.5, local_range: 7, color_fix: false };
     const cudaTier = { compute_backend: "cuda", recommended_params: {
       [seed]: { scale: 4, precision: "fp8", color_correction: "lab", batch_size: 9,
         blocks_to_swap: 8, vae_encode_tile_size: 512, vae_decode_tile_size: 256, vae_overlap: 64 },
@@ -232,7 +232,7 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
       assert.deepEqual(turbo.stage, {
         stage: "upscaling", engine_id: flash, scale: 2, mode: "tiny",
         tile_size: 128, tile_overlap: 8, attention: "sdpa", sparse_ratio: 2, local_range: 11,
-        color_fix: false, model_path: null, dry_run_upscale: false,
+        color_fix: true, model_path: null, dry_run_upscale: false,
       });
       if (language === "en") {
         const noWhisperX = renderSubtitles(render, "stt-whisperx", {

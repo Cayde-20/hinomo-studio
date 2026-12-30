@@ -39,7 +39,7 @@ const macSeedSettings = {
 
 const macFlashSettings = {
   scale: 2, mode: "tiny", tile_size: 128, tile_overlap: 8, attention: "sdpa",
-  sparse_ratio: 2, local_range: 11, color_fix: false, model_path: null, dry_run_upscale: false,
+  sparse_ratio: 2, local_range: 11, color_fix: true, model_path: null, dry_run_upscale: false,
 } as const;
 
 export function useWorkbenchDraft({
