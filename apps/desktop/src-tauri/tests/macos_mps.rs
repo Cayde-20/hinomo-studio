@@ -9,9 +9,13 @@ use hinomo_media::{
     ArtifactExpectation, DeepVerifyOptions, MediaTools, VerificationStatus, VideoCodec,
 };
 use hinomo_runtime::{
+    catalog::ComputeBackend,
     installer::{GithubUvProvider, UvProvider},
-    pipeline::MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID as V4,
-    supervisor::apple::AppleSilicon,
+    pipeline::{
+        MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID as V4, MOSAIC_KUKKIRI_LTX_ENGINE_ID as LTX,
+        WATERMARK_DIFFUERASER_ENGINE_ID as DIFFU,
+    },
+    supervisor::apple::{unified_memory_bytes, AppleSilicon},
 };
 use serde_json::json;
 use std::{
@@ -49,7 +53,39 @@ const LADA: &str = "mosaic-lada-basicvsrpp";
 const TSPAN: &str = "upscale-tspan";
 const SEED3: &str = "upscale-seedvr2-3b";
 const FLASH: &str = "upscale-flashvsr-plus";
-const MAC_ENGINES: [&str; 9] = [V4, LAMA, PRO, TSPAN, KOTOBA, LADA, SEED3, WHISPERX, FLASH];
+const MAC_ENGINES: [&str; 11] = [
+    V4, LTX, LAMA, PRO, DIFFU, TSPAN, KOTOBA, LADA, SEED3, WHISPERX, FLASH,
+];
+
+fn has_ltx_memory() -> bool {
+    unified_memory_bytes().expect("cannot read hw.memsize") >= 36 << 30
+}
+
+fn check_fresh_catalog(app: &AppRuntime) {
+    let engines = app.list_engines().unwrap();
+    assert_eq!(engines.len(), MAC_ENGINES.len());
+    for id in MAC_ENGINES {
+        let item = engines
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        assert_eq!(item.compute_backend, ComputeBackend::AppleMps);
+        assert!(!item.installed, "{id}");
+        if id == LTX && !has_ltx_memory() {
+            assert!(!item.installable);
+            assert_eq!(item.unavailable_reason, Some("insufficient_unified_memory"));
+        } else {
+            assert!(item.installable, "{id}: {:?}", item.unavailable_reason);
+            assert_eq!(item.unavailable_reason, Some("not_installed"), "{id}");
+        }
+        if id == LTX {
+            assert!(item.license.contains("LTX-2.x Community License"));
+        } else if id == DIFFU {
+            assert!(item.non_commercial && item.license.contains("S-Lab"));
+            assert!(item.license.contains("OpenRAIL-M"));
+        }
+    }
+}
 
 fn engine(app: &AppRuntime, id: &str) -> EngineCatalogItem {
     app.list_engines()
@@ -89,13 +125,7 @@ fn macos_finder_context() {
     if let Some(data) = std::env::var_os(CHILD) {
         assert_eq!(std::env::var_os("HINOMO_DATA_DIR").as_ref(), Some(&data));
         let app = AppRuntime::initialize_default().unwrap();
-        let engines = app.list_engines().unwrap();
-        assert!(engines.iter().all(|e| e.installable));
-        assert_eq!(engines.len(), MAC_ENGINES.len());
-        for id in MAC_ENGINES {
-            assert!(engines.iter().any(|e| e.id == id));
-        }
-        assert!(!engines.iter().any(|e| e.id.contains("ltx")));
+        check_fresh_catalog(&app);
         let tools = app.get_ffmpeg_status();
         assert!(tools.available && !tools.auto_install_supported);
         assert!(tools.supported_codecs.contains(&VideoCodec::H264));
@@ -126,19 +156,23 @@ fn macos_finder_context() {
     assert!(result.success() && data.join("hinomo.sqlite").is_file());
 }
 
+fn cached_models_dir() -> PathBuf {
+    let models = PathBuf::from(
+        std::env::var_os("HINOMO_TEST_MODELS_DIR").expect("set HINOMO_TEST_MODELS_DIR"),
+    )
+    .canonicalize()
+    .unwrap();
+    assert!(models.ends_with("models") && models.is_dir());
+    models
+}
+
 /// Read the cached models exactly as the installer would, without launching the app,
 /// persisting license acceptance, downloading a file or clearing the model store.
 #[test]
-#[ignore = "requires HINOMO_TEST_MODELS_DIR pointing to all nine managed Apple model sets"]
+#[ignore = "requires HINOMO_TEST_MODELS_DIR with all 11 Apple model sets (10 below 36 GiB)"]
 fn macos_cached_model_inventory() {
-    use hinomo_runtime::{
-        catalog::{ComputeBackend, EngineCatalog},
-        installer::EngineInstaller,
-    };
-    let models = PathBuf::from(std::env::var_os("HINOMO_TEST_MODELS_DIR").expect("model store"))
-        .canonicalize()
-        .unwrap();
-    assert!(models.ends_with("models") && models.is_dir());
+    use hinomo_runtime::{catalog::EngineCatalog, installer::EngineInstaller};
+    let models = cached_models_dir();
     let installer = EngineInstaller::new(
         models.parent().unwrap().join("engines-env"),
         resolve_engines_dir(),
@@ -146,6 +180,11 @@ fn macos_cached_model_inventory() {
         Arc::new(GithubUvProvider::new().unwrap()),
     );
     for id in MAC_ENGINES {
+        if id == LTX && !has_ltx_memory() {
+            assert!(!installer.installable(LTX));
+            eprintln!("{id} skipped: requires at least 36 GiB of unified memory");
+            continue;
+        }
         assert!(installer.installable(id), "missing resources for {id}");
         let status = installer.weights_status(id);
         assert!(
@@ -161,7 +200,7 @@ fn macos_cached_model_inventory() {
 #[ignore = "downloads the official arm64 uv release and its checksum into a temporary directory"]
 async fn macos_managed_uv() {
     use hinomo_runtime::{
-        catalog::{ComputeBackend, EngineCatalog},
+        catalog::EngineCatalog,
         installer::{EngineInstaller, InstallerError},
     };
     struct WithoutPath(GithubUvProvider);
@@ -204,14 +243,18 @@ async fn macos_install_and_reinstall() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("한글 Application Support");
     let app = runtime(&data);
-    let catalog = app.list_engines().unwrap();
-    assert!(catalog.iter().all(|e| e.installable && !e.installed));
-    assert!(catalog.iter().any(|e| e.id == V4));
-    assert!(app.install_engine(V4.into(), false, |_| {}).await.is_err());
-    assert!(app
-        .install_engine("mosaic-kukkiri-kiyo-ltx-v12".into(), true, |_| {})
-        .await
-        .is_err());
+    check_fresh_catalog(&app);
+    for id in [V4, LTX, DIFFU] {
+        let error = app
+            .install_engine(id.into(), false, |_| panic!("unexpected install of {id}"))
+            .await
+            .unwrap_err();
+        if id == LTX && !has_ltx_memory() {
+            assert!(error.contains("36 GiB"), "{error}");
+        } else {
+            assert!(error.contains("license"), "{id}: {error}");
+        }
+    }
     let mut cancelled = false;
     let result = app
         .install_engine(V4.into(), true, |p| {
@@ -288,6 +331,14 @@ fn fixture_at_rate(root: &Path, size: &str, seconds: u32, audio: bool, fps: u32)
     }
     if matches!(size, "1280x720" | "1920x1080") {
         command.args(["-filter_complex", "[0:v]split=2[bg][part];[part]crop=384:256:448:232,scale=24:16:flags=area,scale=384:256:flags=neighbor[pix];[bg][pix]overlay=448:232[out]","-map","[out]"]);
+    } else if size == "256x160" {
+        // An opaque static mark fully inside the DiffuEraser mask.
+        command.args([
+            "-map",
+            "0:v:0",
+            "-vf",
+            "drawbox=x=104:y=68:w=48:h=24:color=white:t=fill",
+        ]);
     } else {
         command.args(["-map", "0:v:0"]);
     }
@@ -404,15 +455,45 @@ async fn macos_submission_guards() {
     let mut nvenc = request();
     nvenc.checkpoint_mode = hinomo_core::domain::CheckpointMode::NearLosslessNvenc;
     assert!(app.submit_job(nvenc, |_| {}).unwrap_err().contains("FFV1"));
-    let mut auto = request();
-    auto.stages = serde_json::from_value(json!([{
-        "stage": "watermark_removal", "engine_id": PRO, "auto_detect": {"enabled": true}
+    for id in [PRO, DIFFU] {
+        let mut auto = request();
+        auto.stages = serde_json::from_value(json!([{
+            "stage": "watermark_removal", "engine_id": id, "auto_detect": {"enabled": true}
+        }]))
+        .unwrap();
+        assert!(app
+            .submit_job(auto, |_| {})
+            .unwrap_err()
+            .contains("manual watermark masks"));
+    }
+    let mut wrong_model = request();
+    wrong_model.stages = serde_json::from_value(json!([{
+        "stage": "mosaic_restoration", "engine_id": LTX, "model": "kiyo-v4"
     }]))
     .unwrap();
     assert!(app
-        .submit_job(auto, |_| {})
+        .submit_job(wrong_model, |_| {})
         .unwrap_err()
-        .contains("manual watermark masks"));
+        .contains("Unsupported mosaic model"));
+    if !has_ltx_memory() {
+        let mut ltx = request();
+        ltx.stages = serde_json::from_value(json!([{
+            "stage":"mosaic_restoration", "engine_id":LTX, "model":"kiyo-ltx-v1.2"
+        }]))
+        .unwrap();
+        let mut sample = preview(&source, 1, true);
+        sample.stages.clone_from(&ltx.stages);
+        for error in [
+            app.submit_job(ltx, |_| {}).unwrap_err(),
+            app.run_preview_sample(sample).await.unwrap_err(),
+            app.install_engine(LTX.into(), false, |_| panic!("unexpected LTX install"))
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(error.contains("36 GiB"), "{error}");
+        }
+        assert!(app.list_active_operations().is_empty());
+    }
     let (tools, _) = MediaTools::discover(None, None).unwrap();
     eprintln!("Available hardware codecs {:?}", tools.supported_codecs());
     assert!(tools.supported_codecs().contains(&VideoCodec::H264));
@@ -523,10 +604,12 @@ fn verify_with_duration(
     }
 }
 
-async fn cancel_active_restore(app: &AppRuntime, source: &Path, output: &Path) {
+async fn cancel_active_restore(app: &AppRuntime, request: SubmitJobInput) {
+    let source = request.source_path.clone();
+    let output = request.output_directory.clone();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let summary = app
-        .submit_job(job(source, output, VideoCodec::H264, true), move |event| {
+        .submit_job(request, move |event| {
             let _ = tx.send(event);
         })
         .unwrap();
@@ -543,7 +626,7 @@ async fn cancel_active_restore(app: &AppRuntime, source: &Path, output: &Path) {
                 line.contains("-m kukkiri restore") && line.contains(source.to_str().unwrap())
             })
     };
-    tokio::time::timeout(Duration::from_secs(60), async {
+    tokio::time::timeout(Duration::from_secs(180), async {
         while !running() {
             tokio::select! {
                 event = terminal(&mut rx) => panic!("restore stopped before cancellation: {event:?}"),
@@ -610,6 +693,128 @@ fn seed_kiyo(data: &Path) {
     }
 }
 
+// Copy only files from the compiled-in manifest. The install, private work
+// directory and cleanup all belong to the disposable app profile.
+fn seed_cached_set(data: &Path, id: &str, prefix: &str, manifest: &str, count: usize) -> u64 {
+    let files: std::collections::BTreeMap<String, String> = serde_json::from_str(manifest).unwrap();
+    assert_eq!(files.len(), count);
+    let cache = cached_models_dir().join(id).join(prefix);
+    let root = data.join("models").join(id).join(prefix);
+    let mut bytes = 0;
+    for name in files.keys() {
+        let target = root.join(name);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        bytes += std::fs::copy(cache.join(name), target)
+            .unwrap_or_else(|e| panic!("cannot copy {id}/{name}: {e}"));
+    }
+    bytes
+}
+
+async fn private_h264_export(
+    app: &AppRuntime,
+    request: &SubmitJobInput,
+    dimensions: (u32, u32),
+    frames: u64,
+) -> PathBuf {
+    assert!(request.private_mode && request.codec == VideoCodec::H264);
+    let source = request.source_path.clone();
+    let original = hash(&source, false);
+    let (tools, _) = MediaTools::discover(None, None).unwrap();
+    assert_eq!(
+        tools.video_backend().encoder(VideoCodec::H264).unwrap(),
+        "h264_videotoolbox"
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let summary = app
+        .submit_job(request.clone(), move |event| {
+            let _ = tx.send(event);
+        })
+        .unwrap();
+    assert!(summary.private_mode && summary.source_media == "[private]");
+    let completed = terminal(&mut rx).await;
+    assert_eq!(completed.state, "completed", "{completed:#?}");
+    assert_eq!(completed.outputs.len(), 1);
+    let path = &completed.outputs[0].path;
+    verify_with_duration(path, VideoCodec::H264, dimensions, frames, true, 1000);
+    assert_eq!(timestamps(&tools, path), timestamps(&tools, &source));
+    assert_eq!(hash(&source, true), hash(path, true));
+    assert_eq!(hash(&source, false), original);
+    path.clone()
+}
+
+async fn check_private_missing_weights(app: &AppRuntime, id: &str, request: SubmitJobInput) {
+    // Reuse the successful stage configuration after clearing the test copies.
+    let mut sample = preview(&request.source_path, 1, true);
+    sample.start_ms = 0;
+    sample.end_ms = 1000;
+    sample.stages = request.stages;
+    let error = app
+        .run_preview_sample_with_progress(sample, |event| {
+            assert_ne!(event.phase, "downloading");
+        })
+        .await
+        .unwrap_err();
+    assert!(error.contains("ModelMissing"), "{id}: {error}");
+    let item = engine(app, id);
+    assert!(!item.weights_ready && item.weights_bytes == 0);
+    assert!(app.list_active_operations().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires 36 GiB, the experimental Kiyo LTX license and cached HINOMO_TEST_MODELS_DIR"]
+async fn macos_kiyo_ltx() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("앱 데이터");
+    let app = runtime(&data);
+    let ltx = engine(&app, LTX);
+    if !has_ltx_memory() {
+        assert!(!ltx.installable);
+        assert_eq!(ltx.unavailable_reason, Some("insufficient_unified_memory"));
+        eprintln!("LTX install and export skipped: requires at least 36 GiB of unified memory");
+        return;
+    }
+    assert!(ltx.installable && !ltx.installed);
+    let bytes = seed_cached_set(
+        &data,
+        LTX,
+        "kiyo-ltx-v1.2",
+        include_str!("../../../../engines/mosaic-kukkiri-kiyo-ltx-v12/macos-arm64/weights.json"),
+        9,
+    );
+    assert_eq!(bytes, 16_454_934_124);
+    assert!(app
+        .install_engine(LTX.into(), false, |_| {})
+        .await
+        .unwrap_err()
+        .contains("license"));
+    install_one(&app, LTX).await;
+    let item = engine(&app, LTX);
+    assert!(
+        item.weights_ready && item.weights_managed,
+        "{}",
+        item.weights_note
+    );
+    let source = fixture_at_rate(temp.path(), "1280x720", 1, true, 24);
+    let mut request = job(
+        &source,
+        &temp.path().join("내보내기"),
+        VideoCodec::H264,
+        true,
+    );
+    // Skip the clip suitability scan on a synthetic pattern. The physical
+    // memory guard and all managed weight checks must still run.
+    request.stages = serde_json::from_value(json!([{
+        "stage":"mosaic_restoration", "engine_id":LTX, "model":"kiyo-ltx-v1.2",
+        "staged_mode":"single", "staged_passes":1, "skip_check":true, "dry_run_restore":false,
+        "allow_download":false
+    }]))
+    .unwrap();
+    cancel_active_restore(&app, request.clone()).await;
+    private_h264_export(&app, &request, (1280, 720), 24).await;
+    assert_eq!(app.clear_engine_weights(LTX.into()).unwrap(), bytes);
+    check_private_missing_weights(&app, LTX, request).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[ignore = "downloads kiyo-v4 once, then checks private restores and damaged weights"]
 async fn macos_kiyo_offline() {
@@ -622,6 +827,7 @@ async fn macos_kiyo_offline() {
     install(&app).await;
     for (name, private, success) in [
         ("missing", true, false),
+        ("no-download", false, false),
         ("first", false, true),
         ("local", true, true),
         ("damaged", true, false),
@@ -631,7 +837,12 @@ async fn macos_kiyo_offline() {
         }
         let output = temp.path().join(name);
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let request = job(&source, &output, VideoCodec::H264, private);
+        let mut request = job(&source, &output, VideoCodec::H264, private);
+        if name == "no-download" {
+            request.stages = serde_json::from_value(json!([{
+                "stage":"mosaic_restoration", "engine_id":V4, "skip_check":true, "allow_download":false
+            }])).unwrap();
+        }
         let submitted = app.submit_job(request, move |event| {
             let _ = tx.send(event);
         });
@@ -650,7 +861,7 @@ async fn macos_kiyo_offline() {
         }
         assert_eq!(engine(&app, V4).weights_ready, success, "{name}");
         assert!(!config.with_file_name("detector.pth").exists());
-        if name == "missing" {
+        if matches!(name, "missing" | "no-download") {
             assert!(!config.exists());
             assert_eq!(engine(&app, V4).weights_bytes, 0);
         } else if name == "damaged" {
@@ -1186,6 +1397,185 @@ async fn check_japanese_subtitles(stt: &str, soft_mux: bool) {
     assert!(!engine(&app, stt).weights_ready);
 }
 
+fn rgb_crop(path: &Path, crop: &str) -> Vec<u8> {
+    let (tools, _) = MediaTools::discover(None, None).unwrap();
+    let sample = Command::new(tools.ffmpeg_path())
+        .args(["-v", "error", "-nostdin", "-xerror", "-i"])
+        .arg(path)
+        .args([
+            "-vf",
+            crop,
+            "-fps_mode",
+            "passthrough",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(sample.status.success(), "{:?}", sample.stderr);
+    sample.stdout
+}
+
+fn verify_diffueraser_mask(source: &Path, result: &Path) {
+    // The mask is x=96..160, y=60..100. Sample the white mark and an
+    // unmasked strip far from its edges. H.264 is lossy even outside the mask.
+    for (crop, inside) in [("crop=32:16:112:72", true), ("crop=32:16:32:72", false)] {
+        let original = rgb_crop(source, crop);
+        let restored = rgb_crop(result, crop);
+        const N: usize = 32 * 16 * 3;
+        assert_eq!(original.len(), 22 * N);
+        assert_eq!(restored.len(), original.len());
+        for (i, (before, after)) in original
+            .as_chunks::<N>()
+            .0
+            .iter()
+            .zip(restored.as_chunks::<N>().0)
+            .enumerate()
+        {
+            let delta: usize = before
+                .iter()
+                .zip(after)
+                .map(|(&a, &b)| usize::from(a.abs_diff(b)))
+                .sum();
+            if inside {
+                assert!(delta > 20 * N, "mark unchanged in frame {i}");
+                let total: usize = after.iter().map(|&v| usize::from(v)).sum();
+                assert!(total > 16 * N, "black DiffuEraser mask in frame {i}");
+            } else {
+                assert!(
+                    delta < 10 * N,
+                    "outside mask changed in frame {i}: mean error {}",
+                    delta / N
+                );
+            }
+        }
+    }
+}
+
+fn verify_private_export_cleanup(app: AppRuntime, data: &Path, source: &Path) {
+    let current = app.list_jobs().unwrap();
+    assert_eq!(current.len(), 1);
+    assert!(current[0].private_mode && current[0].source_media == "[private]");
+    drop(app);
+    assert!(runtime(data).list_jobs().unwrap().is_empty());
+    let database = std::fs::read(data.join("hinomo.sqlite")).unwrap();
+    let file = source.file_name().unwrap().as_encoded_bytes();
+    assert!(!database.windows(file.len()).any(|chunk| chunk == file));
+    assert!(!data
+        .join("private")
+        .read_dir()
+        .unwrap()
+        .flatten()
+        .any(|entry| entry.path().is_dir()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "installs official DiffuEraser (non-commercial ProPainter), requires cached HINOMO_TEST_MODELS_DIR"]
+async fn macos_diffueraser() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("앱 데이터");
+    let app = runtime(&data);
+    let source = fixture_at_rate(temp.path(), "256x160", 1, true, 22);
+    let original = hash(&source, false);
+    let managed_source = data.join("sources/diffueraser/8e6f279ac7531e27ad1849c6f8dab5372a8597e7");
+    let pending = engine(&app, DIFFU);
+    assert!(pending.installable && pending.non_commercial);
+    assert!(pending.paths.unwrap().source_missing);
+    assert!(app
+        .install_engine(DIFFU.into(), false, |_| {})
+        .await
+        .unwrap_err()
+        .contains("license"));
+    assert!(!managed_source.exists());
+    let bytes = seed_cached_set(
+        &data,
+        DIFFU,
+        "",
+        include_str!("../../../../engines/watermark-diffueraser/macos-arm64/weights.json"),
+        21,
+    );
+    install_one(&app, DIFFU).await;
+    let item = engine(&app, DIFFU);
+    assert!(
+        item.weights_ready && item.weights_managed,
+        "{}",
+        item.weights_note
+    );
+    assert_eq!(item.weights_bytes, bytes);
+    let paths = item.paths.unwrap();
+    assert_eq!(paths.source_origin, "managed");
+    assert_eq!(paths.source_dir.as_ref(), Some(&managed_source));
+    assert!(!paths.source_missing && paths.error.is_none(), "{paths:?}");
+    assert!(managed_source.join("run_diffueraser.py").is_file());
+    assert_eq!(paths.model_dir, data.join("models").join(DIFFU));
+
+    let stages = json!([{
+        "stage":"watermark_removal", "engine_id":DIFFU, "mask_regions":[[0.375,0.375,0.25,0.25]],
+        "crop_padding":0, "chunk_frames":22, "max_img_size":512, "num_inference_steps":2,
+        "allow_download":false, "dry_run_inpaint":false
+    }]);
+    // Private progress redacts model-specific labels. Check the official video
+    // steps in the non-private preview with weight downloads disabled.
+    for cancel in [true, false] {
+        let sample = serde_json::from_value(json!({
+            "source_path":source, "start_ms":0, "end_ms":1000, "frame_samples":2,
+            "private_mode":cancel, "stages":stages
+        }))
+        .unwrap();
+        let mut messages = Vec::new();
+        let result = app
+            .run_preview_sample_with_progress(sample, |event| {
+                assert_ne!(event.phase, "downloading");
+                if event.phase == "processing" {
+                    if cancel && messages.is_empty() {
+                        app.cancel_preview_sample().unwrap();
+                    }
+                    messages.push(event.message);
+                }
+            })
+            .await;
+        if cancel {
+            assert!(!messages.is_empty() && result.unwrap_err().to_lowercase().contains("cancel"));
+        } else {
+            let preview = result.unwrap_or_else(|e| panic!("{e}, progress: {messages:?}"));
+            for label in ["ProPainter", "DiffuEraser PCM", "DiffuEraser MPS"] {
+                assert!(
+                    messages.iter().any(|m| m.contains(label)),
+                    "missing {label}: {messages:?}"
+                );
+            }
+            assert_eq!((preview.width, preview.height), (256, 160));
+            assert_eq!(preview.frames.len(), 2);
+            assert!(preview
+                .frames
+                .iter()
+                .all(|pair| pair.before_data_url != pair.after_data_url));
+        }
+        assert!(app.list_active_operations().is_empty());
+        assert!(app.list_jobs().unwrap().is_empty());
+    }
+    let mut request = job(
+        &source,
+        &temp.path().join("내보내기"),
+        VideoCodec::H264,
+        true,
+    );
+    request.stages = serde_json::from_value(stages).unwrap();
+    let path = private_h264_export(&app, &request, (256, 160), 22).await;
+    verify_diffueraser_mask(&source, &path);
+    assert_eq!(hash(&source, false), original);
+    let sentinel = paths.model_dir.join("user.txt");
+    std::fs::write(&sentinel, b"keep").unwrap();
+    assert_eq!(app.clear_engine_weights(DIFFU.into()).unwrap(), bytes);
+    check_private_missing_weights(&app, DIFFU, request).await;
+    assert_eq!(std::fs::read(sentinel).unwrap(), b"keep");
+    assert!(managed_source.join("run_diffueraser.py").is_file());
+    verify_private_export_cleanup(app, &data, &source);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[ignore = "installs ProPainterX (non-commercial S-Lab license), runs RAFT and restoration on MPS"]
 async fn macos_propainterx() {
@@ -1221,24 +1611,9 @@ async fn macos_propainterx() {
     // A non-finite ProPainterX prediction used to produce a correctly encoded
     // black rectangle. Sample the colorful test pattern inside the mask, away
     // from the keep zone and compression artifacts near the edges.
-    let (tools, _) = MediaTools::discover(None, None).unwrap();
-    let sample = Command::new(tools.ffmpeg_path())
-        .args(["-v", "error", "-nostdin", "-xerror", "-i"])
-        .arg(path)
-        .args([
-            "-vf",
-            "crop=12:12:60:30",
-            "-pix_fmt",
-            "rgb24",
-            "-f",
-            "rawvideo",
-            "-",
-        ])
-        .output()
-        .unwrap();
-    assert!(sample.status.success(), "{:?}", sample.stderr);
+    let sample = rgb_crop(path, "crop=12:12:60:30");
     const SAMPLE_SIZE: usize = 12 * 12 * 3;
-    let (frames, remainder) = sample.stdout.as_chunks::<SAMPLE_SIZE>();
+    let (frames, remainder) = sample.as_chunks::<SAMPLE_SIZE>();
     assert!(remainder.is_empty());
     assert_eq!(frames.len(), 4);
     for (i, rgb) in frames.iter().enumerate() {
@@ -1252,20 +1627,7 @@ async fn macos_propainterx() {
     assert_eq!(hash(&source, false), original);
     assert!(engine(&app, PRO).weights_ready);
     if private {
-        let current = app.list_jobs().unwrap();
-        assert_eq!(current.len(), 1);
-        assert!(current[0].private_mode && current[0].source_media == "[private]");
-        drop(app);
-        assert!(runtime(&data).list_jobs().unwrap().is_empty());
-        let database = std::fs::read(data.join("hinomo.sqlite")).unwrap();
-        let file = source.file_name().unwrap().as_encoded_bytes();
-        assert!(!database.windows(file.len()).any(|chunk| chunk == file));
-        assert!(!data
-            .join("private")
-            .read_dir()
-            .unwrap()
-            .flatten()
-            .any(|entry| entry.path().is_dir()));
+        verify_private_export_cleanup(app, &data, &source);
     }
 }
 
@@ -1365,7 +1727,7 @@ async fn macos_queue() {
         assert_eq!(sample.frames.len(), 3);
     }
     assert!(engine(&app, V4).weights_ready);
-    cancel_active_restore(&app, &base, &output).await;
+    cancel_active_restore(&app, job(&base, &output, VideoCodec::H264, true)).await;
     let mut section = job(&clip, &output, VideoCodec::Hevc, true);
     section.clip_range = Some(hinomo_desktop::runtime::ClipRangeInput {
         start_ms: 1100,

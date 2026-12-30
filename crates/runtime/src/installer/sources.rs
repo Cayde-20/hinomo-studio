@@ -46,6 +46,20 @@ const PRO: Source = Source {
     managed: "HINOMO_MANAGED_PROPAINTERX_DIR",
 };
 
+// Only the Apple video adapter uses this source. Keep the CUDA image
+// pipeline and its existing model-folder setting independent.
+pub(crate) const DIFFU_REV: &str = "8e6f279ac7531e27ad1849c6f8dab5372a8597e7";
+const DIFFU: Source = Source {
+    id: "diffueraser",
+    repo: "lixiaowen-xw/DiffuEraser",
+    rev: DIFFU_REV,
+    archive: "a3b53ea634e49b12f6e4b7c94664a73d4bea4394ad587b80c4f60bd40ec8443d",
+    tree: "ae63114a66494b1aa23b90e3986272018c78172ccbaa9eb326cee4e90fadc069",
+    entry: "run_diffueraser.py",
+    variable: "HINOMO_DIFFUERASER_DIR",
+    managed: "HINOMO_MANAGED_DIFFUERASER_DIR",
+};
+
 fn source(id: &str) -> Option<Source> {
     match id {
         "upscale-seedvr2-3b" | "upscale-seedvr2-7b" => Some(SEED),
@@ -285,13 +299,39 @@ impl EngineInstaller {
         Ok(selected(&settings(self.data_dir())?, id).custom_model_dir)
     }
 
+    fn source_spec(&self, id: &str) -> Option<Source> {
+        if self.catalog.backend() == ComputeBackend::AppleMps
+            && id == crate::pipeline::WATERMARK_DIFFUERASER_ENGINE_ID
+        {
+            Some(DIFFU)
+        } else {
+            source(id)
+        }
+    }
+    fn source_paths(&self, id: &str) -> Result<PathView, InstallerError> {
+        let mut view = paths(self.data_dir(), &self.engines_root, id)?;
+        if self.source_spec(id).is_some_and(|s| s.id == DIFFU.id) {
+            // DiffuEraser permits external weights, never external Python code.
+            if view.settings.custom_root.is_some() || view.settings.external_source_dir.is_some() {
+                return Err(InstallerError::PathEscape);
+            }
+            let dir = self
+                .data_dir()
+                .join("sources")
+                .join(DIFFU.id)
+                .join(DIFFU.rev);
+            view.default_source_dir = Some(dir.clone());
+            view.source_dir = Some(dir);
+        }
+        Ok(view)
+    }
     pub fn path_view(&self, id: &str) -> Result<Option<PathView>, InstallerError> {
         self.entry(id)?;
         if source(id).is_none() && id != "watermark-diffueraser" {
             return Ok(None);
         }
-        let mut view = paths(self.data_dir(), &self.engines_root, id)?;
-        if let Some(spec) = source(id) {
+        let mut view = self.source_paths(id)?;
+        if let Some(spec) = self.source_spec(id) {
             if let Err(e) = view.check(spec) {
                 match e {
                     InstallerError::SourceMissing => view.source_missing = true,
@@ -381,6 +421,16 @@ impl EngineInstaller {
             map.entry(id.to_owned()).or_default().custom_model_dir = new.custom_model_dir.take();
         }
         let candidate = PathView::resolve(data, id, new.clone(), None);
+        if self.source_spec(id).is_some_and(|s| s.id == DIFFU.id) {
+            if let Some(path) = &new.custom_model_dir {
+                let resolved = normalized(path)?;
+                let src = data.join("sources").join(DIFFU.id).join(DIFFU.rev);
+                let full = normalized(&src)?;
+                if resolved.starts_with(&full) || full.starts_with(&resolved) {
+                    return Err(InstallerError::PathOverlap(src, path.clone()));
+                }
+            }
+        }
         map.insert(key(id).to_owned(), new);
         separate_models(data, &map, candidate.source_dir.as_deref())?;
         let file = state_file(data, "engine-paths.json")?;
@@ -392,10 +442,10 @@ impl EngineInstaller {
         id: &str,
         progress: &mut Reporter<impl FnMut(InstallProgress) + Send>,
     ) -> Result<Option<PathView>, InstallerError> {
-        let Some(spec) = source(id) else {
+        let Some(spec) = self.source_spec(id) else {
             return Ok(None);
         };
-        let view = paths(self.data_dir(), &self.engines_root, id)?;
+        let view = self.source_paths(id)?;
         separate_models(
             self.data_dir(),
             &settings(self.data_dir())?,
@@ -453,8 +503,8 @@ impl EngineInstaller {
         ) {
             separate_models(self.data_dir(), &settings(self.data_dir())?, None)?;
         }
-        if let Some(spec) = source(id) {
-            let view = paths(self.data_dir(), &self.engines_root, id)?;
+        if let Some(spec) = self.source_spec(id) {
+            let view = self.source_paths(id)?;
             separate_models(
                 self.data_dir(),
                 &settings(self.data_dir())?,
@@ -497,7 +547,7 @@ pub(crate) fn verify_launch(cmd: &EngineCommand) -> Result<(), InstallerError> {
     let Some(origin) = cmd.env.get(OsStr::new("HINOMO_SOURCE_ORIGIN")) else {
         return Ok(());
     };
-    for spec in [SEED, PRO] {
+    for spec in [SEED, PRO, DIFFU] {
         let name = if origin == "env" {
             spec.variable
         } else {
@@ -728,7 +778,7 @@ mod tests {
 
     #[test]
     fn pinned_sources_and_zip_slip() {
-        for mut spec in [SEED, PRO] {
+        for mut spec in [SEED, PRO, DIFFU] {
             let tmp = tempfile::tempdir().unwrap();
             let target = tmp.path().join(spec.id).join(spec.rev);
             let bytes = archive(spec, spec.entry);
@@ -769,12 +819,87 @@ mod tests {
     }
 
     #[test]
+    fn only_apple_diffueraser_requires_a_managed_source() {
+        let mut fixture = crate::installer::tests::fixture(false);
+        let installer = &mut fixture.installer;
+        let id = crate::pipeline::WATERMARK_DIFFUERASER_ENGINE_ID;
+        assert!(installer.source_spec(id).is_none());
+        assert!(installer
+            .path_view(id)
+            .unwrap()
+            .unwrap()
+            .source_dir
+            .is_none());
+        installer.catalog = EngineCatalog::for_backend(ComputeBackend::AppleMps).unwrap();
+        let view = installer.path_view(id).unwrap().unwrap();
+        let path = installer
+            .data_dir()
+            .join("sources/diffueraser")
+            .join(DIFFU_REV);
+        assert_eq!(view.source_dir.as_deref(), Some(path.as_path()));
+        assert!(view.source_missing);
+        assert!(view.managed());
+        for settings in [
+            EnginePaths {
+                custom_root: Some(path.clone()),
+                ..Default::default()
+            },
+            EnginePaths {
+                external_source_dir: Some(path.clone()),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                installer.save_paths(id, settings),
+                Err(InstallerError::PathEscape)
+            ));
+        }
+        fs::create_dir_all(&path).unwrap();
+        assert!(installer
+            .save_paths(
+                id,
+                EnginePaths {
+                    custom_model_dir: Some(path),
+                    ..Default::default()
+                }
+            )
+            .is_err());
+        assert!(installer.path_view(id).unwrap().unwrap().error.is_some());
+    }
+
+    #[test]
+    fn diffueraser_source_archive_and_tree_are_pinned() {
+        let Some(dir) = std::env::var_os("HINOMO_TEST_ARCHIVES") else {
+            return;
+        };
+        let archive = PathBuf::from(dir).join(format!("{DIFFU_REV}.zip"));
+        if !archive.exists() && std::env::var_os("HINOMO_STRICT_TESTS").is_none() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join(DIFFU.id).join(DIFFU_REV);
+        let bytes = fs::read(archive).unwrap();
+        install_archive(&target, DIFFU, &bytes, &AtomicBool::new(false)).unwrap();
+        verify_source(&target, DIFFU, true).unwrap();
+        fs::write(
+            target.join("diffueraser/diffueraser.py"),
+            b"unexpected edit",
+        )
+        .unwrap();
+        assert!(verify_source(&target, DIFFU, true).is_err());
+    }
+
+    #[test]
     fn apple_model_selection_preserves_external_files_and_allows_default() {
         let mut fixture = crate::installer::tests::fixture(false);
         let installer = &mut fixture.installer;
         installer.catalog = EngineCatalog::for_backend(ComputeBackend::AppleMps).unwrap();
         let data = installer.data_dir();
-        for id in ["upscale-seedvr2-3b", "watermark-propainterx"] {
+        for id in [
+            "upscale-seedvr2-3b",
+            "watermark-propainterx",
+            "watermark-diffueraser",
+        ] {
             let default = data.join("models").join(id);
             let external = data.join("external").join(id);
             fs::create_dir_all(&default).unwrap();

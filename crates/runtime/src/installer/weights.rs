@@ -431,10 +431,7 @@ fn unknown_weights(note: &str) -> WeightsStatus {
     }
 }
 
-fn estimate(id: &str) -> Option<f64> {
-    static CATALOG: OnceLock<EngineCatalog> = OnceLock::new();
-    let catalog =
-        CATALOG.get_or_init(|| EngineCatalog::builtin().expect("embedded engine catalog"));
+fn estimate(catalog: &EngineCatalog, id: &str) -> Option<f64> {
     let value = catalog.get(id)?.default_params.get("weights_download_gb")?;
     value
         .as_float()
@@ -627,7 +624,7 @@ struct DetectedWeights {
     files: Vec<(PathBuf, u64)>,
 }
 
-// Required files of the v0.19.9 kiyo-v4 release and its default detector.
+// kiyo-v4 and kiyo-ltx-v1.2 share five v0.19.9 files, including detector-v2.
 // The .pth and its checksum are derived locally, never used as proof of completeness.
 const KIYO_FILES: &[(&str, u64, &str)] = &[
     (
@@ -656,22 +653,77 @@ const KIYO_FILES: &[(&str, u64, &str)] = &[
         "7b312f555dbe758cd97dfb7ee2ca3dc13b3c4017aa3138509ab944eb5c3e2ee4",
     ),
 ];
-pub(super) fn verify_kukkiri_paths(root: &Path) -> Result<(), InstallerError> {
+
+// kukkiri/weights.py RELEASES["ltx-v1.2"]. Darwin does not use ONNX.
+const KIYO_LTX_FILES: &[(&str, u64, &str)] = &[
+    (
+        "shared/ltx-2.5-22b-distilled/ltx-transformer.safetensors",
+        13_364_075_432,
+        "43e7d04bb8778f608971062a01217f75e638fe2b9f49505fbcd8e9f0986bfb09",
+    ),
+    (
+        "shared/ltx-2.5-22b-distilled/ltx-vae.safetensors",
+        1_452_269_922,
+        "685b06ee3d9b2039647698fc4ea33175112462fc374e2777312c907897dfce8d",
+    ),
+    (
+        "shared/ltx-2.5-22b-distilled/ltx-prompt.safetensors",
+        8_388_704,
+        "46f8652e075d12b501f6a21bda80e373dd956aa0f1ce897ca0c82ff7b21af511",
+    ),
+    (
+        "ltx-v1.2-lora.safetensors",
+        1_308_756_368,
+        "78a98c2f09f7069ada663d5105ec0a8a6b6896d002cf65026b3e723efa3c23b4",
+    ),
+];
+
+pub(super) const APPLE_DIFFUERASER_WEIGHTS: &str =
+    include_str!("../../../../engines/watermark-diffueraser/macos-arm64/weights.json");
+
+pub(super) fn apple_kukkiri_model(id: &str) -> Option<&'static str> {
+    match id {
+        V4 => Some("kiyo-v4"),
+        // A bare "ltx-v1.2" would make kukkiri store components in the parent.
+        LTX => Some("kiyo-ltx-v1.2"),
+        _ => None,
+    }
+}
+
+fn kiyo_files(id: &str) -> impl Iterator<Item = (&'static str, u64, &'static str)> {
+    let extra = if id == LTX { KIYO_LTX_FILES } else { &[] };
+    KIYO_FILES.iter().chain(extra).copied()
+}
+
+// The adapter reads this bundled file when downloading. Reject a stale or
+// mismatched manifest before provisioning or launching the environment.
+pub(super) fn matches_kukkiri_manifest(id: &str, bytes: &[u8]) -> bool {
+    let Ok(manifest) = serde_json::from_slice::<std::collections::BTreeMap<&str, &str>>(bytes)
+    else {
+        return false;
+    };
+    manifest.len() == kiyo_files(id).count()
+        && kiyo_files(id).all(|(name, _, digest)| manifest.get(name) == Some(&digest))
+}
+
+pub(super) fn verify_kukkiri_paths(root: &Path, id: &str) -> Result<(), InstallerError> {
     // The CLI writes converted detectors in its temporary workspace. Only the
     // release manifest identifies files managed in the persistent model store.
-    for &(name, _, _) in KIYO_FILES {
+    for (name, _, _) in kiyo_files(id) {
         sources::no_links(&root.join(name))?;
     }
     Ok(())
 }
 
-fn detect_kiyo(root: PathBuf) -> Result<DetectedWeights, InstallerError> {
-    verify_kukkiri_paths(&root)?;
-    let mut status = missing_weights("kiyo-v4 downloads its weights on first use");
-    status.estimated_weights_gb = Some(0.32);
+fn detect_kiyo(root: PathBuf, id: &str, model: &str) -> Result<DetectedWeights, InstallerError> {
+    verify_kukkiri_paths(&root, id)?;
+    let mut status = missing_weights(&format!("{model} downloads its weights on first use"));
+    if id == V4 {
+        status.estimated_weights_gb = Some(0.32);
+    }
     let mut files = Vec::new();
     let mut ready = true;
-    for &(name, size, digest) in KIYO_FILES {
+    for (name, size, digest) in kiyo_files(id) {
         let path = root.join(name);
         if !path.is_file() {
             ready = false;
@@ -695,11 +747,10 @@ fn detect_kiyo(root: PathBuf) -> Result<DetectedWeights, InstallerError> {
             WeightsState::Partial
         };
         status.weights_note = if ready {
-            "Verified kiyo-v4 and detector-v2"
+            format!("Verified {model} and detector-v2")
         } else {
-            "Missing or damaged kiyo-v4 files"
-        }
-        .into();
+            format!("Missing or damaged {model} files")
+        };
     }
     Ok(DetectedWeights { status, files })
 }
@@ -754,10 +805,13 @@ fn detect(data: &Path, engines: &Path, id: &str) -> Result<DetectedWeights, Inst
 }
 
 pub fn engine_weights_status(data_dir: &Path, engines: &Path, engine_id: &str) -> WeightsStatus {
+    static CATALOG: OnceLock<EngineCatalog> = OnceLock::new();
+    let catalog =
+        CATALOG.get_or_init(|| EngineCatalog::builtin().expect("embedded engine catalog"));
     let mut status = detect(data_dir, engines, engine_id)
         .map(|result| result.status)
         .unwrap_or_else(|_| unknown_weights("Model path or cache could not be verified"));
-    status.estimated_weights_gb = estimate(engine_id);
+    status.estimated_weights_gb = estimate(catalog, engine_id);
     status
 }
 
@@ -766,13 +820,14 @@ impl EngineInstaller {
         self.entry(id)?;
         if self.catalog.backend() == ComputeBackend::AppleMps {
             let root = self.data_dir().join("models").join(id);
-            if id == V4 {
-                return detect_kiyo(root.join("kiyo-v4"));
+            if let Some(model) = apple_kukkiri_model(id) {
+                return detect_kiyo(root.join(model), id, model);
             }
             let estimated_gb = match id {
                 "watermark-lama" => Some(0.21),
                 "stt-kotoba-whisper" => Some(1.52),
                 "stt-whisperx" => Some(4.37),
+                "watermark-diffueraser" => Some(11.2),
                 "mosaic-lada-basicvsrpp" => Some(0.085),
                 "upscale-seedvr2-3b" => Some(7.29),
                 "upscale-flashvsr-plus" => Some(7.02),
@@ -785,6 +840,10 @@ impl EngineInstaller {
                     ))
                     .expect("embedded WhisperX manifest");
                     serde_json::json!({"stt-whisperx": files})
+                } else if id == "watermark-diffueraser" {
+                    let files: serde_json::Value = serde_json::from_str(APPLE_DIFFUERASER_WEIGHTS)
+                        .expect("embedded DiffuEraser manifest");
+                    serde_json::json!({"watermark-diffueraser": files})
                 } else {
                     serde_json::from_str(include_str!(
                         "../../../../engines/sdk/upscale_weights.json"
@@ -829,7 +888,9 @@ impl EngineInstaller {
             .detect_weights(id)
             .map(|result| result.status)
             .unwrap_or_else(|_| unknown_weights("Model path or cache could not be verified"));
-        status.estimated_weights_gb = status.estimated_weights_gb.or_else(|| estimate(id));
+        status.estimated_weights_gb = status
+            .estimated_weights_gb
+            .or_else(|| estimate(&self.catalog, id));
         status
     }
 
@@ -918,18 +979,28 @@ mod tests {
 
     #[test]
     fn apple_kiyo_downloads_match_the_installers_verified_files() {
-        let manifest: std::collections::BTreeMap<String, String> = serde_json::from_str(
-            include_str!("../../../../engines/mosaic-kukkiri-kiyo-v4/macos-arm64/weights.json"),
-        )
-        .unwrap();
-        assert_eq!(manifest.len(), KIYO_FILES.len());
-        for &(name, _, digest) in KIYO_FILES {
-            assert_eq!(
-                manifest.get(name).map(String::as_str),
-                Some(digest),
-                "{name}"
-            );
+        for (id, text) in [
+            (
+                V4,
+                include_str!("../../../../engines/mosaic-kukkiri-kiyo-v4/macos-arm64/weights.json"),
+            ),
+            (
+                LTX,
+                include_str!(
+                    "../../../../engines/mosaic-kukkiri-kiyo-ltx-v12/macos-arm64/weights.json"
+                ),
+            ),
+        ] {
+            assert!(matches_kukkiri_manifest(id, text.as_bytes()), "{id}");
+            let other = if id == LTX { V4 } else { LTX };
+            assert!(!matches_kukkiri_manifest(other, text.as_bytes()));
+            let tampered = text.replace(KIYO_FILES[0].2, &"0".repeat(64));
+            assert!(!matches_kukkiri_manifest(id, tampered.as_bytes()));
         }
+        assert_eq!(
+            kiyo_files(LTX).map(|(_, size, _)| size).sum::<u64>(),
+            16_454_934_124
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -953,6 +1024,64 @@ mod tests {
     fn write(path: &Path, contents: &[u8]) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn apple_ltx_cleanup_isolated_from_v4_and_unlisted_files_even_below_minimum_memory() {
+        let mut f = fixture(true);
+        let installer = &mut f.installer;
+        installer.catalog = EngineCatalog::for_backend(ComputeBackend::AppleMps)
+            .unwrap()
+            .with_unified_memory(Some(24 << 30));
+        let models = installer.data_dir().join("models");
+        let root = models.join(LTX).join("kiyo-ltx-v1.2");
+        let v4 = models.join(V4).join("kiyo-v4/restorer.safetensors");
+        write(&v4, b"keep");
+        let unlisted = root.join("shared/ltx-2.5-22b-distilled/personal.safetensors");
+        write(&unlisted, b"keep");
+        let status = installer.weights_status(LTX);
+        assert_eq!(status.weights_status, WeightsState::Missing);
+        assert_eq!(status.estimated_weights_gb, Some(16.5));
+        for (name, _, _) in kiyo_files(LTX) {
+            write(&root.join(name), b"short");
+        }
+        let status = installer.weights_status(LTX);
+        assert_eq!(status.weights_status, WeightsState::Partial);
+        assert_eq!(status.weights_path.as_ref(), Some(&root));
+        assert_eq!(status.weights_bytes, 45);
+        assert_eq!(installer.clear_managed_weights(LTX).unwrap(), 45);
+        assert_eq!(fs::read(&v4).unwrap(), b"keep");
+        assert_eq!(fs::read(&unlisted).unwrap(), b"keep");
+        assert!(!installer.weights_status(LTX).weights_managed);
+    }
+
+    #[test]
+    fn apple_ltx_rejects_linked_shared_components_before_removing_any_files() {
+        let mut f = fixture(true);
+        let installer = &mut f.installer;
+        installer.catalog = EngineCatalog::for_backend(ComputeBackend::AppleMps).unwrap();
+        let root = installer
+            .data_dir()
+            .join("models")
+            .join(LTX)
+            .join("kiyo-ltx-v1.2");
+        let outside = installer.data_dir().join("outside");
+        write(&root.join("detector.json"), b"keep");
+        write(&outside.join(KIYO_LTX_FILES[0].0), b"keep");
+        make_directory_link(&root.join("shared"), &outside.join("shared"));
+        assert_eq!(
+            installer.weights_status(LTX).weights_status,
+            WeightsState::Unknown
+        );
+        assert!(matches!(
+            installer.clear_managed_weights(LTX),
+            Err(InstallerError::PathEscape)
+        ));
+        assert_eq!(fs::read(root.join("detector.json")).unwrap(), b"keep");
+        assert_eq!(
+            fs::read(outside.join(KIYO_LTX_FILES[0].0)).unwrap(),
+            b"keep"
+        );
     }
 
     #[test]

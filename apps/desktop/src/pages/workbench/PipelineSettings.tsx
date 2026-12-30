@@ -1,5 +1,5 @@
 import { stageNames } from "../../lib/language";
-import { macStageHints } from "../../lib/platform";
+import { macExperimentHint, macStageHints } from "../../lib/platform";
 import { PainterOptions, DetectionOptions, FlashOptions } from "../../components/StageOptions";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -45,6 +45,7 @@ export function PipelineSettings({
     handleMoveStage, handleRestoreDefaultOrder,
   } = pipeline;
   const {
+    macWatermarkOptions, macDiffu,
     changeMode, watermarkEngineId, setWatermarkEngineId, detection, setDetection, setPainterEdits,
     maskRegions, autoDetect, isPainter, keepMode, painter,
     cropPadding, setCropPadding, diffuChunkFrames, setDiffuChunkFrames, diffuMaxImgSize,
@@ -52,6 +53,7 @@ export function PipelineSettings({
     setDiffuModelPath, dryRunInpaint, setDryRunInpaint,
   } = watermark;
   const {
+    macMosaicOptions, macLtx,
     sensitivityOptions, mosaicEngineId, setMosaicEngineId, mosaicSensitivity,
     setMosaicSensitivity, ltxStagedMode,
     setLtxStagedMode, ltxStagedPasses, setLtxStagedPasses, mosaicSkipCheck, setMosaicSkipCheck,
@@ -110,6 +112,7 @@ export function PipelineSettings({
         const isEnabled = enabledStages[stage];
         const engineItem =
           enginesById.get(activeEngineId);
+        const hint = mac && engineItem ? macExperimentHint(engineItem) : null;
         return (
           <VStack key={stage} gap={2}>
             <HStack
@@ -205,6 +208,7 @@ export function PipelineSettings({
                       label={t("watermarkEngine")} labelTooltip={t(mac ? "macMask" : "watermarkHint")}
                       value={watermarkEngineId}
                       onChange={(val) => {
+                        if (mac && !macWatermarkOptions.some(option => option.value === val)) return;
                         if (
                           val ===
                             "watermark-lama" ||
@@ -216,12 +220,16 @@ export function PipelineSettings({
                           setWatermarkEngineId(val);
                         }
                       }}
-                      options={
-                        mac ? WATERMARK_ENGINE_OPTIONS.filter(option => enginesById.has(option.value))
-                          : WATERMARK_ENGINE_OPTIONS
-                      }
+                      options={mac ? macWatermarkOptions : WATERMARK_ENGINE_OPTIONS}
                       size="sm"
                     />
+                    {hint && <Banner status="warning" title={t("macExperimental")} description={t(hint)} />}
+                    {macDiffu && <Text type="supporting">{t("macDiffuLicense")}</Text>}
+                    {macDiffu && engineItem?.estimated_weights_gb != null && !engineItem.weights_ready && (
+                      <Text type="supporting" color="secondary">
+                        {t("opFirstRun").replace("{size}", `${engineItem.estimated_weights_gb} GB`)}
+                      </Text>
+                    )}
                     <Text>{t("mask")} · {maskRegions.length}</Text>
                     {isPainter && (
                       <>
@@ -235,7 +243,7 @@ export function PipelineSettings({
                         <PainterOptions allowFp16={!mac} value={painter} onChange={manualChange(setPainterEdits)} />
                       </>
                     )}
-                    <NumberInput
+                    {!macDiffu && <NumberInput
                       label={t("crop")}
                       value={cropPadding}
                       onChange={(val) => {
@@ -248,8 +256,8 @@ export function PipelineSettings({
                       units={t("pixels")}
                       size="sm"
                       isIntegerOnly
-                    />
-                    {watermarkEngineId ===
+                    />}
+                    {!mac && watermarkEngineId ===
                       "watermark-diffueraser" && (
                       <VStack gap={2}>
                         <NumberInput
@@ -307,7 +315,7 @@ export function PipelineSettings({
                         />
                       </VStack>
                     )}
-                    {showDeveloperOptions && (
+                    {showDeveloperOptions && !macDiffu && (
                       <Switch
                         label={t("dryWatermark")}
                         labelTooltip={t("dryHint")}
@@ -327,6 +335,7 @@ export function PipelineSettings({
                       label={t("mosaicEngine")} labelTooltip={t(mac ? "macMosaic" : "mosaicHint")}
                       value={mosaicEngineId}
                       onChange={(val) => {
+                        if (mac && !macMosaicOptions.some(option => option.value === val && !option.disabled)) return;
                         if (
                           val ===
                             "mosaic-kukkiri-kiyo-v4" ||
@@ -338,13 +347,10 @@ export function PipelineSettings({
                           setMosaicEngineId(val);
                         }
                       }}
-                      options={mac
-                        ? Array.from(enginesById.values())
-                            .filter(engine => engine.stage === "mosaic_restoration")
-                            .map(engine => ({ label: engine.display_name, value: engine.id }))
-                        : MOSAIC_ENGINE_OPTIONS}
+                      options={mac ? macMosaicOptions : MOSAIC_ENGINE_OPTIONS}
                       size="sm"
                     />
+                    {hint && <Banner status="warning" title={t("macExperimental")} description={t(hint)} />}
                     {mosaicEngineId !== "mosaic-lada-basicvsrpp" && <Selector
                       label={t("sensitivity")}
                       value={mosaicSensitivity}
@@ -361,7 +367,7 @@ export function PipelineSettings({
                       options={sensitivityOptions}
                       size="sm"
                     />}
-                    {mosaicEngineId ===
+                    {!mac && mosaicEngineId ===
                       "mosaic-kukkiri-kiyo-ltx-v12" && (
                       <VStack gap={2}>
                         <Banner
@@ -402,7 +408,7 @@ export function PipelineSettings({
                         />
                       </VStack>
                     )}
-                    {mosaicEngineId !== "mosaic-lada-basicvsrpp" && <Switch
+                    {!macLtx && mosaicEngineId !== "mosaic-lada-basicvsrpp" && <Switch
                       label={t("skipCheck")}
                       description={t("skipNote")}
                       value={mosaicSkipCheck}
@@ -411,7 +417,7 @@ export function PipelineSettings({
                       labelSpacing="spread"
                       size="sm"
                     />}
-                    {showDeveloperOptions && mosaicEngineId !== "mosaic-lada-basicvsrpp" && (
+                    {showDeveloperOptions && !macLtx && mosaicEngineId !== "mosaic-lada-basicvsrpp" && (
                       <Switch
                         label={t("dryMosaic")}
                         labelTooltip={t("dryHint")}

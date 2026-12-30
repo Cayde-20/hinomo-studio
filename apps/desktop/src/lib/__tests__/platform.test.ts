@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { translations } from "../i18n.ts";
-import { defaultEnabled, exportCodecs, isMacBackend, macEnabled, macSubtitles, macVideoError } from "../platform.ts";
+import {
+  defaultEnabled, exportCodecs, isMacBackend, macEnabled, macExperimentHint, macSubtitles, macVideoError, needsMacH264,
+} from "../platform.ts";
 import type { EngineCatalogItem, FfmpegStatus } from "../types.ts";
 
 const tools: FfmpegStatus = {
@@ -60,4 +62,20 @@ test("Missing resources, Metal, FFmpeg and internal H.264 support have distinct 
   assert.equal(macVideoError({ ...tools, supported_codecs: ["hevc"] }, [engine], true), "macVideoMissing");
   assert.equal(macVideoError({ ...tools, supported_codecs: ["hevc"] }, [engine], false), null);
   assert.equal(macVideoError(tools, [engine], true), null);
+});
+
+test("Apple experiments use Mac guidance and a preinstalled LTX still needs enough memory", () => {
+  const ltx = { ...engine, id: "mosaic-kukkiri-kiyo-ltx-v12", installed: true };
+  const blocked = { ...ltx, installable: false, unavailable_reason: "insufficient_unified_memory" } as const;
+  const diffu = { ...engine, id: "watermark-diffueraser" };
+  assert.equal(macExperimentHint(ltx), "macLtxRequirements");
+  assert.equal(macExperimentHint(diffu), "macDiffuWarning");
+  assert.equal(macExperimentHint(blocked), "macLtxBlocked");
+  assert.equal(macVideoError(tools, [blocked], true), "macLtxBlocked");
+  assert.equal(macVideoError(tools, [ltx, diffu], true), null);
+  assert.equal(needsMacH264(ltx.id), true);
+  assert.equal(needsMacH264("mosaic-kukkiri-kiyo-v4"), true);
+  assert.equal(needsMacH264("mosaic-lada-basicvsrpp"), false);
+  assert.equal(needsMacH264(diffu.id), false);
+  for (const item of [ltx, diffu]) assert.equal(macExperimentHint({ ...item, compute_backend: "cuda" }), null);
 });

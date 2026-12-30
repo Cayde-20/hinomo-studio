@@ -589,11 +589,17 @@ fn uninstalled_apple_engines(root: &Path) -> Arc<EngineInstaller> {
 #[cfg(unix)]
 #[tokio::test]
 async fn apple_resume_only_requires_the_engine_and_kiyo_h264_for_unfinished_stages() {
-    use crate::pipeline::{MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, MOSAIC_LADA_ENGINE_ID};
+    use crate::pipeline::{
+        MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, MOSAIC_KUKKIRI_LTX_ENGINE_ID, MOSAIC_LADA_ENGINE_ID,
+    };
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let scheduler = scheduler_with_supervisor(&root, apple_supervisor(true));
+    let mut scheduler = scheduler_with_supervisor(&root, apple_supervisor(true));
+    Arc::get_mut(&mut scheduler.inner).unwrap().catalog =
+        EngineCatalog::for_backend(ComputeBackend::AppleMps)
+            .unwrap()
+            .with_unified_memory(Some(36 << 30));
     let installer = uninstalled_apple_engines(&root);
     let probe = root.join("ffprobe");
     // Report the test file's first line as its codec. No actual media tools or GPU.
@@ -610,6 +616,7 @@ printf '{"streams":[{"codec_type":"video","codec_name":"%s","width":64,"height":
     for (id, engine) in [
         ("lada", MOSAIC_LADA_ENGINE_ID),
         ("kiyo", MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID),
+        ("ltx", MOSAIC_KUKKIRI_LTX_ENGINE_ID),
     ] {
         let path = save_apple_mosaic_checkpoint(&scheduler, &root, id, engine, |_| {});
         let resume = || {
@@ -625,7 +632,7 @@ printf '{"streams":[{"codec_type":"video","codec_name":"%s","width":64,"height":
         fs::write(&path, b"h264\n").unwrap();
         let invalid = resume().wait().await.unwrap();
         assert_eq!(invalid.state, JobState::Failed);
-        let reason = if cfg!(target_os = "macos") && engine == MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID {
+        let reason = if cfg!(target_os = "macos") && engine != MOSAIC_LADA_ENGINE_ID {
             SchedulerError::AppleKiyoNeedsH264
         } else {
             SchedulerError::AppleResumeEngineUnavailable
@@ -865,6 +872,77 @@ async fn cuda_resume_preserves_legacy_flashvsr_plan_and_explicit_tile_limits() {
         let retry = result.attempts[1].oom_backoff.as_ref().unwrap();
         assert_eq!(retry.after.tile_size, Some(expected), "{id}");
     }
+}
+
+#[tokio::test]
+async fn apple_ltx_never_retains_private_recovery_files_or_retries_staged() {
+    use crate::pipeline::{
+        build_video_pipeline_job_with_catalog, VideoPipelineJobSpec,
+        MOSAIC_KUKKIRI_LTX_ENGINE_ID as LTX,
+    };
+    use hinomo_core::domain::{PrivateMode, StageOrder};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("private-source.mp4");
+    fs::write(&source, b"source").unwrap();
+    let mut scheduler = scheduler_with_supervisor(root, apple_supervisor(true));
+    let catalog = EngineCatalog::for_backend(ComputeBackend::AppleMps)
+        .unwrap()
+        .with_unified_memory(Some(36 << 30));
+    Arc::get_mut(&mut scheduler.inner).unwrap().catalog = catalog.clone();
+    scheduler.set_media_tools(MediaTools::new(
+        root.join("no-ffmpeg"),
+        root.join("no-ffprobe"),
+    ));
+    let request = build_video_pipeline_job_with_catalog(
+        VideoPipelineJobSpec {
+            job_id: "private-ltx".into(),
+            source_media: SourceMedia::new(&source).unwrap(),
+            clip_range: None,
+            stage_order: StageOrder::new(vec![Stage::MosaicRestoration]).unwrap(),
+            stages: vec![VideoStageSpec::custom(
+                Stage::MosaicRestoration,
+                LTX,
+                ipc_error_command("ENGINE_CRASH"),
+                Map::new(),
+            )],
+            output_directory: root.join("output"),
+            private_mode: PrivateMode(true),
+            hardware_tier: None,
+            priority: 0,
+        },
+        &catalog,
+    )
+    .unwrap();
+    let result = scheduler.submit(request).wait().await.unwrap();
+    // The supervisor independently checks physical memory before spawning the
+    // mock. Both early refusal and engine failure must clean private files.
+    assert_eq!(
+        result.failure,
+        Some(SchedulerError::StageFailed.to_string())
+    );
+    assert_eq!(scheduler.private_jobs().unwrap(), 0);
+    assert!(scheduler
+        .inner
+        .private
+        .recoverable_sessions()
+        .unwrap()
+        .is_empty());
+    let policy = OomBackoffPolicy::for_engine(LTX);
+    let current = OomParameters {
+        staged_mode: Some("single".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        scheduler.inner.after_oom(policy, 1, current.clone()),
+        OomDecision::Fail
+    );
+    let cuda = make_test_scheduler(&root.join("cuda"));
+    assert!(matches!(
+        cuda.inner.after_oom(policy, 1, current),
+        OomDecision::Retry(_)
+    ));
 }
 
 #[tokio::test]

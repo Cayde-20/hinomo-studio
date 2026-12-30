@@ -224,7 +224,7 @@ impl AppRuntime {
                 return Err("FFprobe unavailable. Install FFmpeg and recheck in Settings.".into());
             }
             let codecs = tools.supported_codecs();
-            // kiyo-v4 always encodes a temporary H.264 video, even for HEVC exports.
+            // Both kukkiri adapters need the temporary H.264 pass even for HEVC exports.
             if needs_h264 && !codecs.contains(&hinomo_media::VideoCodec::H264) {
                 return Err(
                     "kukkiri requires FFmpeg with H.264 VideoToolbox hardware encoding".into(),

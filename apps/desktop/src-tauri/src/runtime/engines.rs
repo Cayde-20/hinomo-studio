@@ -27,17 +27,23 @@ impl AppRuntime {
             let weights = self.installer.weights_status(&entry.id);
             let unavailable_reason = if !self.apple_mps() {
                 None
-            } else if !installable {
-                Some("missing_resources")
             } else if self.gpu_monitor.unified_memory_ready().is_err() {
                 Some("metal_unavailable")
+            } else if !self.catalog.meets_memory_requirement(&entry.id) {
+                Some("insufficient_unified_memory")
+            } else if !installable {
+                Some("missing_resources")
             } else if !status.installed {
                 Some("not_installed")
             } else if entry.stage != hinomo_core::domain::Stage::SpeechRecognition
                 && self
                     .validate_video_tools(
                         None,
-                        entry.id == hinomo_runtime::pipeline::MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID,
+                        matches!(
+                            entry.id.as_str(),
+                            hinomo_runtime::pipeline::MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID
+                                | hinomo_runtime::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID
+                        ),
                     )
                     .is_err()
             {
@@ -104,6 +110,9 @@ impl AppRuntime {
             self.gpu_monitor
                 .unified_memory_ready()
                 .map_err(|error| error.to_string())?;
+            if !self.catalog.meets_memory_requirement(&engine_id) {
+                return Err("kiyo-ltx requires at least 36 GiB of unified memory".into());
+            }
         }
         let (handle, cancel) = self.operations.start(
             OperationKind::Install,

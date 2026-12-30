@@ -163,6 +163,8 @@ pub enum VideoStageInput {
         min_free_vram_mb: Option<u64>,
         #[serde(default)]
         skip_check: bool,
+        #[serde(default = "default_true")]
+        allow_download: bool,
         #[serde(default)]
         dry_run_restore: bool,
     },

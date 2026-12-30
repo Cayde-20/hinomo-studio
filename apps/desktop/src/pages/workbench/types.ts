@@ -133,6 +133,7 @@ export interface WorkbenchPageProps {
   onCancelling: (id: string, pending: boolean) => void;
   engines: EngineCatalogItem[];
   enginesLoaded?: boolean;
+  engineLoadFailed?: boolean;
   jobs: JobSummary[];
   translationProfiles: TranslationProfileView[];
   termDictionaries: TermDictionary[];

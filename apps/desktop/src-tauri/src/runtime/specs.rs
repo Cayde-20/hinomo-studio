@@ -39,10 +39,10 @@ impl AppRuntime {
                 VideoStageInput::MosaicRestoration {
                     engine_id, model, ..
                 } => {
-                    let expected = if engine_id == MOSAIC_LADA_ENGINE_ID {
-                        "basicvsrpp-v1.2"
-                    } else {
-                        "kiyo-v4"
+                    let expected = match engine_id.as_str() {
+                        MOSAIC_LADA_ENGINE_ID => "basicvsrpp-v1.2",
+                        MOSAIC_KUKKIRI_LTX_ENGINE_ID => "kiyo-ltx-v1.2",
+                        _ => "kiyo-v4",
                     };
                     if model.as_deref().is_some_and(|name| name != expected) {
                         return Err("Unsupported mosaic model on Apple Silicon".into());
@@ -58,7 +58,7 @@ impl AppRuntime {
         }
         StageOrder::new(order).map_err(|error| error.to_string())?;
         Ok(stages.iter().any(|stage| matches!(stage,
-            VideoStageInput::MosaicRestoration { engine_id, .. } if engine_id == MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID)))
+            VideoStageInput::MosaicRestoration { engine_id, .. } if matches!(engine_id.as_str(), MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID | MOSAIC_KUKKIRI_LTX_ENGINE_ID))))
     }
 
     pub(super) fn build_stage_specs(
@@ -250,6 +250,17 @@ impl AppRuntime {
                         }
                         WATERMARK_DIFFUERASER_ENGINE_ID => {
                             let command = self.resolve_engine_command(&engine_id)?;
+                            let (crop_padding, chunk_frames, max_img_size, num_inference_steps) =
+                                if self.apple_mps() {
+                                    (Some(0), Some(22), Some(512), Some(2))
+                                } else {
+                                    (
+                                        crop_padding,
+                                        chunk_frames,
+                                        max_img_size,
+                                        num_inference_steps,
+                                    )
+                                };
                             let defaults = hardware_tier
                                 .map(|tier| {
                                     recommended_params(WATERMARK_DIFFUERASER_ENGINE_ID, tier)
@@ -295,6 +306,12 @@ impl AppRuntime {
                             .validate_settings()
                             .map_err(|error| error.to_string())?;
                             let mut params = mask_params;
+                            if self.apple_mps() {
+                                params.insert(
+                                    "allow_download".into(),
+                                    serde_json::json!(allow_download),
+                                );
+                            }
                             if let Some(padding) = crop_padding {
                                 params.insert("crop_padding".into(), serde_json::json!(padding));
                             }
@@ -339,6 +356,7 @@ impl AppRuntime {
                     staged_passes,
                     min_free_vram_mb,
                     skip_check,
+                    allow_download,
                     dry_run_restore,
                 } => match engine_id.as_str() {
                     MOSAIC_LADA_ENGINE_ID if self.apple_mps() => {
@@ -395,6 +413,9 @@ impl AppRuntime {
                         }
                         if let Some(sensitivity) = sensitivity {
                             params.insert("sensitivity".into(), serde_json::json!(sensitivity));
+                        }
+                        if self.apple_mps() && !allow_download {
+                            params.insert("allow_download".into(), serde_json::json!(false));
                         }
                         params.insert("skip_check".into(), serde_json::json!(skip_check));
                         params.insert("dry_run_restore".into(), serde_json::json!(dry_run_restore));
@@ -468,6 +489,9 @@ impl AppRuntime {
                         }
                         if let Some(min_vram) = min_free_vram_mb {
                             params.insert("min_free_vram_mb".into(), serde_json::json!(min_vram));
+                        }
+                        if self.apple_mps() && !allow_download {
+                            params.insert("allow_download".into(), serde_json::json!(false));
                         }
                         params.insert("skip_check".into(), serde_json::json!(skip_check));
                         params.insert("dry_run_restore".into(), serde_json::json!(dry_run_restore));

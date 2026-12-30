@@ -385,41 +385,56 @@ _APPLE_WEIGHTS = {
 }
 
 
-def _apple_hashes():
+def _apple_hashes(manifest=None, weight_map=_APPLE_WEIGHTS):
     import json
     import re
 
     try:
-        manifest = Path(__file__).with_name("macos-arm64") / "weights.json"
+        if manifest is None:
+            manifest = Path(__file__).with_name("macos-arm64") / "weights.json"
         hashes = json.loads(manifest.read_text(encoding="utf-8"))
-        if (isinstance(hashes, dict) and hashes.keys() == _APPLE_WEIGHTS.keys()
+        if (isinstance(hashes, dict) and hashes.keys() == weight_map.keys()
                 and all(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) for value in hashes.values())):
             return hashes
     except (OSError, ValueError):
         pass
-    raise EngineFailure("UNSUPPORTED", "Missing or invalid kiyo-v4 weight manifest. Reinstall the app.")
+    raise EngineFailure("UNSUPPORTED", "Missing or invalid Kukkiri weight manifest. Reinstall the app.")
 
 
-def _stage_apple_weight(source, destination, digest):
+def _stage_apple_weight(source, destination, digest, session):
     import hashlib
-    import shutil
+    from contextlib import nullcontext
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.link(source, destination)
+        copy = nullcontext()
     except OSError:
         # The workspace may live on a different volume from the model store.
-        with source.open("rb") as original, destination.open("xb") as copy:
-            shutil.copyfileobj(original, copy, 1024 * 1024)
-    with destination.open("rb") as handle:
-        if hashlib.file_digest(handle, "sha256").hexdigest() != digest:
-            raise EngineFailure("MODEL_MISSING", f"SHA-256 mismatch for kiyo-v4 {source.name}")
+        copy = destination.open("xb")
+    # The LTX transformer alone is over 13 GB. Allow cancellation while
+    # verifying or copying it, including on slower external drives.
+    sha = hashlib.sha256()
+    last_heartbeat = time.monotonic()
+    with copy as writer, (source if writer else destination).open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            if session.cancelled.is_set():
+                return
+            if time.monotonic() - last_heartbeat >= HEARTBEAT_INTERVAL_SECONDS:
+                session.emit("heartbeat")
+                last_heartbeat = time.monotonic()
+            sha.update(chunk)
+            if writer:
+                writer.write(chunk)
+    if sha.hexdigest() != digest:
+        raise EngineFailure("MODEL_MISSING", f"SHA-256 mismatch for Kukkiri {source.name}")
 
 
-def _prepare_apple_weights(session, request, tmp_dir):
+def _prepare_apple_weights(session, request, tmp_dir, *, manifest=None, weight_map=_APPLE_WEIGHTS):
     import seedvr2_runner as sdk
 
-    hashes = _apple_hashes()
+    hashes = _apple_hashes(manifest, weight_map)
+    model = request["model"]
     root = Path(os.environ.get("KUKKIRI_WEIGHTS", ""))
     # Match the installer's exceptions for macOS system directory aliases.
     if sys.platform == "darwin" and root.is_absolute() and len(root.parts) > 1:
@@ -430,7 +445,7 @@ def _prepare_apple_weights(session, request, tmp_dir):
               and os.getenv("HINOMO_OFFLINE") != "1" and os.getenv("HF_HUB_OFFLINE") != "1")
     # Only expose verified release files. Existing .pth, .sha256, .part and
     # custom detectors stay untouched. The CLI derives its own temporary cache.
-    staged = tmp_dir / "kiyo-v4"
+    staged = tmp_dir / model
     missing = []
     try:
         for name, digest in hashes.items():
@@ -441,27 +456,29 @@ def _prepare_apple_weights(session, request, tmp_dir):
                 missing.append(name)
                 continue
             if not path.is_file():
-                raise EngineFailure("MODEL_MISSING", f"Invalid kiyo-v4 weight: {name}")
-            _stage_apple_weight(path, staged / name, digest)
+                raise EngineFailure("MODEL_MISSING", f"Invalid {model} weight: {name}")
+            _stage_apple_weight(path, staged / name, digest, session)
+        if session.cancelled.is_set():
+            return None
         if missing and not online:
-            raise EngineFailure("MODEL_MISSING", f"Missing kiyo-v4 weight: {missing[0]}")
+            raise EngineFailure("MODEL_MISSING", f"Missing {model} weight: {missing[0]}")
         for name in missing:
             if session.cancelled.is_set():
                 return None
             path = sdk.checked_path(root / name)
             session.progress(0, 100, f"downloading {name}")
-            sdk.download_weight(path, _APPLE_RELEASE + _APPLE_WEIGHTS[name], hashes[name], session)
+            sdk.download_weight(path, _APPLE_RELEASE + weight_map[name], hashes[name], session)
             if session.cancelled.is_set():
                 return None
-            _stage_apple_weight(path, staged / name, hashes[name])
+            _stage_apple_weight(path, staged / name, hashes[name], session)
     except sdk.EngineFailure as error:
         raise EngineFailure(error.code, str(error)) from error
     except OSError as error:
-        raise EngineFailure("MODEL_MISSING", f"kiyo-v4 weight preparation failed: {type(error).__name__}") from error
-    return staged
+        raise EngineFailure("MODEL_MISSING", f"{model} weight preparation failed: {type(error).__name__}") from error
+    return None if session.cancelled.is_set() else staged
 
 
-def run_kukkiri_cli(session, request, modules):
+def run_kukkiri_cli(session, request, modules, *, prepare_weights=None):
     av, _, _ = modules
     if importlib.util.find_spec("kukkiri") is None:
         raise EngineFailure("MODEL_MISSING", "kukkiri package is not installed in the Engine environment")
@@ -485,7 +502,8 @@ def run_kukkiri_cli(session, request, modules):
     with tempfile.TemporaryDirectory(prefix=".kukkiri-", dir=str(output.parent)) as tmp_name:
         tmp_dir = Path(tmp_name)
         if apple:
-            weights = _prepare_apple_weights(session, request, tmp_dir)
+            prepare = prepare_weights or _prepare_apple_weights
+            weights = prepare(session, request, tmp_dir)
             if weights is None or session.cancelled.is_set():
                 return False
         cli_input = request["source"]

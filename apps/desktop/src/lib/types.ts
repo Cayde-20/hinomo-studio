@@ -95,6 +95,7 @@ export type VideoStageInput =
       staged_passes?: number;
       min_free_vram_mb?: number;
       skip_check?: boolean;
+      allow_download?: boolean;
       dry_run_restore: boolean;
     }
   | {
@@ -201,7 +202,7 @@ export type WeightsState = "unknown" | "missing" | "partial" | "ready";
 
 export interface EngineCatalogItem {
   compute_backend?: "cuda" | "apple_mps";
-  unavailable_reason?: "not_installed" | "missing_resources" | "metal_unavailable" | "missing_videotoolbox" | null;
+  unavailable_reason?: "not_installed" | "missing_resources" | "metal_unavailable" | "missing_videotoolbox" | "insufficient_unified_memory" | null;
   weights_status?: WeightsState;
   weights_managed?: boolean;
   estimated_weights_gb?: number | null;

@@ -44,6 +44,8 @@ pub enum InstallerError {
     UnknownEngine(String),
     #[error("the Engine license must be accepted before installation")]
     LicenseNotAccepted,
+    #[error("kiyo-ltx requires at least 36 GiB of unified memory on Apple Silicon")]
+    InsufficientUnifiedMemory,
     #[error("BYOB Engines are registered from a local SDK folder instead of being installed")]
     ByobRequiresRegistration,
     #[error("BYOB Engines have no Python environment")]
@@ -753,9 +755,14 @@ impl EngineInstaller {
     }
 
     pub fn installable(&self, engine_id: &str) -> bool {
-        let Ok(entry) = self.entry(engine_id) else {
-            return false;
-        };
+        self.catalog.meets_memory_requirement(engine_id)
+            && self
+                .entry(engine_id)
+                .is_ok_and(|entry| self.has_resources(entry))
+    }
+
+    fn has_resources(&self, entry: &CatalogEntry) -> bool {
+        let engine_id = entry.id.as_str();
         let source = self.manifest_dir(entry);
         !entry.byob
             && source.join("pyproject.toml").is_file()
@@ -776,12 +783,24 @@ impl EngineInstaller {
                     && (engine_id != "stt-whisperx"
                         || (source.join("whisperx_mps.py").is_file()
                             && source.join("weights.json").is_file()))
+                    && (engine_id != "watermark-diffueraser"
+                        || (source.join("video.py").is_file()
+                            && self.engines_root.join("sdk/apple_mps.py").is_file()
+                            && read_regular_file(&source.join("weights.json")).as_deref()
+                                == Some(weights::APPLE_DIFFUERASER_WEIGHTS.as_bytes())))
                     && (engine_id != "watermark-propainterx"
                         || (source.join("frames.py").is_file()
                             && self.engines_root.join("sdk/watermark_detect.py").is_file()))
                     && if is_kukkiri_engine(engine_id) {
                         self.engines_root.join("sdk/cli_progress.py").is_file()
-                            && source.join("weights.json").is_file()
+                            && read_regular_file(&source.join("weights.json")).is_some_and(
+                                |bytes| weights::matches_kukkiri_manifest(engine_id, &bytes),
+                            )
+                            && (engine_id != crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID
+                                || self
+                                    .engines_root
+                                    .join("mosaic-kukkiri-kiyo-v4/entrypoint.py")
+                                    .is_file())
                     } else {
                         self.engines_root.join("sdk/apple_mps.py").is_file()
                     }))
@@ -809,7 +828,7 @@ impl EngineInstaller {
         };
         venv_python(&directory.join(VENV_DIR)).is_file()
             && (self.catalog.backend() != ComputeBackend::AppleMps
-                || (self.installable(&entry.id)
+                || (self.has_resources(entry)
                     && self.fingerprint(entry).is_ok_and(|expected| {
                         marker.environment_fingerprint.as_ref() == Some(&expected)
                     })))
@@ -954,8 +973,11 @@ impl EngineInstaller {
         if entry.byob {
             return Err(InstallerError::ByobRequiresRegistration);
         }
+        if !self.catalog.meets_memory_requirement(engine_id) {
+            return Err(InstallerError::InsufficientUnifiedMemory);
+        }
         let source = self.manifest_dir(entry);
-        if self.catalog.backend() == ComputeBackend::AppleMps && !self.installable(engine_id) {
+        if self.catalog.backend() == ComputeBackend::AppleMps && !self.has_resources(entry) {
             return Err(InstallerError::EngineSourceMissing(
                 "incomplete macOS engine resources",
             ));
@@ -1215,6 +1237,9 @@ impl EngineInstaller {
 
     pub fn resolve_engine_command(&self, engine_id: &str) -> Result<EngineCommand, InstallerError> {
         let entry = self.entry(engine_id)?;
+        if !self.catalog.meets_memory_requirement(engine_id) {
+            return Err(InstallerError::InsufficientUnifiedMemory);
+        }
         if entry.byob {
             return Err(InstallerError::ByobNotPython);
         }
@@ -1256,13 +1281,9 @@ impl EngineInstaller {
             command
                 .env
                 .insert("PYTORCH_ENABLE_MPS_FALLBACK".into(), "0".into());
-            if is_kukkiri_engine(engine_id) {
-                let models = self
-                    .data_dir()
-                    .join("models")
-                    .join(engine_id)
-                    .join("kiyo-v4");
-                weights::verify_kukkiri_paths(&models)?;
+            if let Some(model) = weights::apple_kukkiri_model(engine_id) {
+                let models = self.data_dir().join("models").join(engine_id).join(model);
+                weights::verify_kukkiri_paths(&models, engine_id)?;
                 fs::create_dir_all(&models)?;
                 self.protect_external(&models)?;
                 command
@@ -1417,6 +1438,71 @@ else:
             provider,
         );
         Fixture { root, installer }
+    }
+
+    #[tokio::test]
+    async fn apple_ltx_checks_memory_before_uv_and_resolves_an_isolated_model_dir() {
+        use crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID as LTX;
+        let mut f = fixture(true);
+        let installer = &mut f.installer;
+        let apple = EngineCatalog::for_backend(ComputeBackend::AppleMps).unwrap();
+        installer.engines_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines");
+        for bytes in [None, Some(24 << 30), Some(32 << 30)] {
+            installer.catalog = apple.clone().with_unified_memory(bytes);
+            assert!(!installer.installable(LTX));
+            assert!(matches!(
+                installer
+                    .install(LTX, true, |_| panic!("must not start provisioning"))
+                    .await,
+                Err(InstallerError::InsufficientUnifiedMemory)
+            ));
+            assert!(matches!(
+                installer.resolve_engine_command(LTX),
+                Err(InstallerError::InsufficientUnifiedMemory)
+            ));
+            assert!(!installer.envs_root().exists());
+        }
+        installer.catalog = apple.clone().with_unified_memory(Some(36 << 30));
+        assert!(installer.installable(LTX));
+        assert!(matches!(
+            installer.install(LTX, false, |_| {}).await,
+            Err(InstallerError::LicenseNotAccepted)
+        ));
+
+        // Simulate a previously provisioned, licensed environment without
+        // installing packages, executing the stub or allocating MPS memory.
+        let dir = installer.envs_root().join(LTX);
+        let python = venv_python(&dir.join(VENV_DIR));
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        fs::write(&python, b"stub").unwrap();
+        write_json_atomically(&dir.join(MARKER_FILE), &serde_json::json!({
+            "engine_id": LTX, "version": "0.1.0", "installed_at_unix_secs": 0,
+            "python_relative": relative_python(), "python_absolute": python,
+            "accepted_license": true,
+            "environment_fingerprint": installer.fingerprint(installer.entry(LTX).unwrap()).unwrap()
+        })).unwrap();
+        let command = installer.resolve_engine_command(LTX).unwrap();
+        assert_eq!(
+            command.env[OsStr::new("HINOMO_COMPUTE_BACKEND")],
+            "apple_mps"
+        );
+        assert_eq!(command.env[OsStr::new("PYTORCH_ENABLE_MPS_FALLBACK")], "0");
+        let root = installer
+            .data_dir()
+            .join("models")
+            .join(LTX)
+            .join("kiyo-ltx-v1.2");
+        assert_eq!(command.env[OsStr::new("KUKKIRI_WEIGHTS")], root.as_os_str());
+        assert!(root.is_dir());
+
+        installer.catalog = apple.with_unified_memory(Some(24 << 30));
+        assert!(installer.status(LTX).unwrap().installed);
+        assert!(matches!(
+            installer.resolve_engine_command(LTX),
+            Err(InstallerError::InsufficientUnifiedMemory)
+        ));
+        installer.uninstall(LTX).unwrap();
+        assert!(f.calls().is_empty());
     }
 
     pub(super) fn make_directory_link(link: &Path, target: &Path) {

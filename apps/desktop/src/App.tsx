@@ -125,6 +125,7 @@ function AppView({ startup }: { startup: PortableStartup }) {
   };
   const [engines, setEngines] = useState<EngineCatalogItem[]>([]);
   const [enginesLoaded, setEnginesLoaded] = useState(false);
+  const [engineLoadFailed, setEngineLoadFailed] = useState(false);
   const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
   const mac = isMacBackend(engines, ffmpegStatus);
   const [ffmpegProgress, setFfmpegProgress] =
@@ -249,6 +250,7 @@ function AppView({ startup }: { startup: PortableStartup }) {
   const [{ refresh: refreshEngines, changePaths }] = useState(() =>
     createEngineCatalog(listEngines, saveEnginePaths, items => {
       setEngines(items);
+      setEngineLoadFailed(false);
       setEnginesLoaded(true);
     }, setPathLocks)
   );
@@ -303,12 +305,15 @@ function AppView({ startup }: { startup: PortableStartup }) {
 
   useEffect(() => {
     if (portable.recovery) return;
-    void refreshEngines();
+    void refreshEngines().catch(error => {
+      setEngineLoadFailed(true);
+      appendActivity(String(error));
+    });
     void refreshFfmpeg();
     void refreshJobs();
     void refreshProfiles();
     void refreshDictionaries();
-  }, [portable.recovery, refreshEngines, refreshFfmpeg, refreshJobs, refreshProfiles, refreshDictionaries]);
+  }, [portable.recovery, refreshEngines, refreshFfmpeg, refreshJobs, refreshProfiles, refreshDictionaries, appendActivity]);
 
   useEffect(() => {
     if (portable.recovery) return;
@@ -543,6 +548,7 @@ function AppView({ startup }: { startup: PortableStartup }) {
               isVisible={route === "workbench"}
               engines={engines}
               enginesLoaded={enginesLoaded}
+              engineLoadFailed={engineLoadFailed}
               jobs={jobs}
               translationProfiles={translationProfiles}
               termDictionaries={termDictionaries}

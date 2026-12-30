@@ -40,11 +40,37 @@ class BuildTests(unittest.TestCase):
 
     def test_configured_resources_and_metadata_are_accounted_for(self):
         files = build.bundle_files()
-        self.assertTrue(all(src is None or src.is_file() for src in files.values()))
+        missing = [name for name, source in files.items() if source is not None and not source.is_file()]
+        self.assertEqual(missing, [])
         for name in build.NOTICES | {"icon.icns"}:
             self.assertIn("Contents/Resources/" + name, files)
         for name in ("Info.plist", "MacOS/hinomo-desktop", "_CodeSignature/CodeResources"):
             self.assertIn("Contents/" + name, files)
+
+    def test_mac_engine_resources_match_the_supported_adapters(self):
+        extras = {
+            "mosaic-kukkiri-kiyo-v4": ("weights.json",),
+            "mosaic-kukkiri-kiyo-ltx-v12": ("weights.json",),
+            "mosaic-lada-basicvsrpp": (),
+            "watermark-lama": (),
+            "watermark-propainterx": ("frames.py",),
+            "watermark-diffueraser": ("video.py", "weights.json"),
+            "upscale-tspan": (),
+            "upscale-flashvsr-plus": (),
+            "upscale-seedvr2-3b": (),
+            "stt-kotoba-whisper": ("recognize.py",),
+            "stt-whisperx": ("whisperx_mps.py", "weights.json"),
+        }
+        expected = {
+            "sdk/apple_flashvsr.py", "sdk/apple_mps.py", "sdk/cli_progress.py", "sdk/hinomo_ipc.py",
+            "sdk/seedvr2_runner.py", "sdk/upscale_weights.json", "sdk/watermark_detect.py",
+        }
+        for engine, helpers in extras.items():
+            expected.add(f"{engine}/entrypoint.py")
+            expected.update(f"{engine}/macos-arm64/{name}" for name in ("pyproject.toml", "uv.lock", *helpers))
+        prefix = "Contents/Resources/engines/"
+        bundled = {name[len(prefix):] for name in build.bundle_files() if name.startswith(prefix)}
+        self.assertEqual(bundled, expected)
 
     def test_rejects_extra_missing_or_changed_bundle_entries(self):
         app = self.root / "sample.app"

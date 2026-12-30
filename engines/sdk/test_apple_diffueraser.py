@@ -87,7 +87,7 @@ class AppleDiffusersTests(unittest.TestCase):
 
     def test_private_local_only_and_frame_shapes(self):
         inpainter = self.build()
-        self.loader.assert_called_once_with(str(self.root), dtype="fp16", variant=None,
+        self.loader.assert_called_once_with(str(self.root), torch_dtype="fp16", variant=None,
                                             local_files_only=True, trust_remote_code=False, use_safetensors=True)
         self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
         self.assertEqual(os.environ["HF_HUB_DISABLE_TELEMETRY"], "1")

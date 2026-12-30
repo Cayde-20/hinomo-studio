@@ -1,5 +1,7 @@
 #!/bin/zsh
 # Use the verified test models without changing the user's default app library.
+# --check requires the nine original model directories and reports missing
+# optional Kiyo LTX and DiffuEraser directories without opening the app.
 emulate -LR zsh
 set -eu
 
@@ -25,6 +27,11 @@ for manifest in "$resources"/*/macos-arm64/pyproject.toml; do
         exit 1
     fi
     if [[ ${1:-} == "--check" && ! -d "$data/models/$engine" ]]; then
+        if [[ ! -e "$data/models/$engine" &&
+              ( "$engine" == mosaic-kukkiri-kiyo-ltx-v12 || "$engine" == watermark-diffueraser ) ]]; then
+            print "Optional model directory not installed: $engine"
+            continue
+        fi
         print -u2 "Missing local model directory for $engine."
         exit 1
     fi

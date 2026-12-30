@@ -47,7 +47,7 @@ export function ExportSettings({
             Apple MPS · {t("macMemory")} {resources?.total_ram_gb ? `${resources.total_ram_gb} GB` : t("detecting")}
           </Text>
           {resources?.unified_memory_ready === false && <Banner status="warning" title={t("macPressure")} />}
-          {macError && <Banner status="warning" title={t(macError)} />}
+          {macError && macError !== "macCheckingEngines" && <Banner status="warning" title={t(macError)} />}
         </VStack>
       ) : <VStack gap={2}>
         <HStack hAlign="between" vAlign="center">
@@ -118,16 +118,10 @@ export function ExportSettings({
             {t("active")}
           </Heading>
           <Badge
-            label={
-              missingActiveEngines.length === 0
-                ? t("ready")
-                : t("required")
-            }
-            variant={
-              missingActiveEngines.length === 0
-                ? "success"
-                : "warning"
-            }
+            label={macError === "macCheckingEngines" ? t(macError)
+              : missingActiveEngines.length || macError ? t("required") : t("ready")}
+            variant={macError === "macCheckingEngines" ? "neutral"
+              : missingActiveEngines.length || macError ? "warning" : "success"}
           />
         </HStack>
         <Text type="supporting" color="secondary">

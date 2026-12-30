@@ -1,5 +1,5 @@
 import { useTranslation } from "../../lib/language";
-import { defaultEnabled, macEnabled, exportCodecs, macSubtitles, macVideoError } from "../../lib/platform";
+import { defaultEnabled, macEnabled, exportCodecs, macSubtitles, macVideoError, needsMacH264 } from "../../lib/platform";
 import { clampTimecode, clipTime, parseTimecode, formatTimecode } from "../../lib/timecode";
 import { painterPreset, recommendPreset, type PresetGoal } from "../../lib/hardwarePresets";
 import { readPreferences, outputDirectoryBinding, updatePreferences, saveMaskPreset, deleteMaskPreset } from "../../lib/preferences";
@@ -21,8 +21,8 @@ import type {
 import { DEFAULT_STAGE_ORDER, ENGINE_LABELS, UPSCALE_ENGINE_OPTIONS, type WorkbenchPageProps } from "./types";
 import { isValidFourNPlusOne, pipelineError } from "./selectors";
 
-function macEngineOptions<T extends UpscaleEngineId | SttEngineId>(
-  catalog: ReadonlyMap<string, EngineCatalogItem>, stage: "upscaling" | "speech_recognition", ids: T[],
+function macEngineOptions<T extends WatermarkEngineId | MosaicEngineId | UpscaleEngineId | SttEngineId>(
+  catalog: ReadonlyMap<string, EngineCatalogItem>, stage: EngineCatalogItem["stage"], ids: T[],
 ) {
   return ids.flatMap(id => {
     const engine = catalog.get(id);
@@ -30,6 +30,15 @@ function macEngineOptions<T extends UpscaleEngineId | SttEngineId>(
       ? [{ label: engine.display_name, value: id }] : [];
   });
 }
+
+const macDiffuSettings = {
+  crop_padding: 0, chunk_frames: 22, max_img_size: 512, num_inference_steps: 2,
+  model_path: null, dry_run_inpaint: false,
+} as const;
+
+const macLtxSettings = {
+  staged_mode: "single", staged_passes: 1, skip_check: false, dry_run_restore: false,
+} as const;
 
 const macSeedSettings = {
   scale: 2, precision: "fp16", attention: "sdpa", color_correction: "none",
@@ -43,10 +52,10 @@ const macFlashSettings = {
 } as const;
 
 export function useWorkbenchDraft({
-  mac, ffmpegStatus, isVisible, operations, engines, translationProfiles, termDictionaries, privateMode,
+  mac, ffmpegStatus, isVisible, operations, engines, enginesLoaded, engineLoadFailed, translationProfiles, termDictionaries, privateMode,
   onAppendActivity,
 }: Pick<WorkbenchPageProps,
-  "isVisible" | "operations" | "engines" | "translationProfiles" | "termDictionaries" |
+  "isVisible" | "operations" | "engines" | "enginesLoaded" | "engineLoadFailed" | "translationProfiles" | "termDictionaries" |
   "privateMode" | "onAppendActivity" | "mac" | "ffmpegStatus"
 >) {
   const showToast = useToast();
@@ -128,8 +137,15 @@ export function useWorkbenchDraft({
   const enabledStages = userEnabled ?? platformDefaults;
   const maskReadOnly = mac && !enabledStages.watermark_removal;
 
-  const [watermarkEngineId, setWatermarkEngineId] =
+  const enginesById = useMemo(() => new Map(engines.map(engine => [engine.id, engine])), [engines]);
+  const macWatermarkOptions = useMemo(() =>
+    macEngineOptions(enginesById, "watermark_removal", ["watermark-propainterx", "watermark-lama", "watermark-diffueraser"]),
+  [enginesById]);
+  const [chosenWatermark, setWatermarkEngineId] =
     useState<WatermarkEngineId>("watermark-lama");
+  const watermarkEngineId = mac && !macWatermarkOptions.some(option => option.value === chosenWatermark)
+    ? "watermark-lama" : chosenWatermark;
+  const macDiffu = mac && watermarkEngineId === "watermark-diffueraser";
   const [maskRegions, setMaskRegions] = useState<NormalizedMaskRegion[]>([]);
   const autoDetect = detectionInput(detection, maskRegions.length > 0);
   const isPainter = watermarkEngineId === "watermark-propainterx";
@@ -144,19 +160,29 @@ export function useWorkbenchDraft({
   // ProPainterX can render the entire mask black with FP16 on MPS.
   const painter = mac ? { ...painterSettings, fp16: false } : painterSettings;
   const [otherCrop, setOtherCrop] = useState(64);
-  const cropPadding = isPainter ? painterCrop ?? recommendedCrop : otherCrop;
+  const cropPadding = macDiffu ? macDiffuSettings.crop_padding : isPainter ? painterCrop ?? recommendedCrop : otherCrop;
   const setCropPadding = isPainter ? setPainterCrop : setOtherCrop;
   const [diffuChunkFrames, setDiffuChunkFrames] = useState(16);
   const [diffuMaxImgSize, setDiffuMaxImgSize] = useState(960);
   const [diffuInferenceSteps, setDiffuInferenceSteps] = useState(2);
   const [diffuModelPath, setDiffuModelPath] = useState("");
-  const [dryRunInpaint, setDryRunInpaint] = useState(false);
+  const [userDryRunInpaint, setDryRunInpaint] = useState(false);
+  const dryRunInpaint = !macDiffu && userDryRunInpaint;
 
+  const macMosaicOptions = useMemo(() =>
+    macEngineOptions(enginesById, "mosaic_restoration", [
+      "mosaic-kukkiri-kiyo-v4", "mosaic-lada-basicvsrpp", "mosaic-kukkiri-kiyo-ltx-v12",
+    ]).map(option => {
+      const disabled = enginesById.get(option.value)?.unavailable_reason === "insufficient_unified_memory";
+      return { ...option, disabled, description: disabled ? t("macLtxBlocked")
+        : option.value === "mosaic-kukkiri-kiyo-ltx-v12" ? t("macExperimental") : undefined };
+    }), [enginesById, t]);
   const [chosenMosaic, setMosaicEngineId] = useState<MosaicEngineId>(
     "mosaic-kukkiri-kiyo-v4"
   );
-  const mosaicEngineId = (mac && chosenMosaic === "mosaic-kukkiri-kiyo-ltx-v12") ||
+  const mosaicEngineId = (mac && !macMosaicOptions.some(option => option.value === chosenMosaic)) ||
     (!mac && chosenMosaic === "mosaic-lada-basicvsrpp") ? "mosaic-kukkiri-kiyo-v4" : chosenMosaic;
+  const macLtx = mac && mosaicEngineId === "mosaic-kukkiri-kiyo-ltx-v12";
   const [mosaicSensitivity, setMosaicSensitivity] =
     useState<MosaicSensitivity>("high");
   const [ltxStagedMode, setLtxStagedMode] = useState<LtxStagedMode>("auto");
@@ -164,7 +190,6 @@ export function useWorkbenchDraft({
   const [mosaicSkipCheck, setMosaicSkipCheck] = useState(false);
   const [dryRunRestore, setDryRunRestore] = useState(false);
 
-  const enginesById = useMemo(() => new Map(engines.map(engine => [engine.id, engine])), [engines]);
   const engineName = (id: string) => (mac ? enginesById.get(id)?.display_name : ENGINE_LABELS[id]) ?? id;
   const upscaleOptions = useMemo(() => mac
     ? macEngineOptions(enginesById, "upscaling", ["upscale-tspan", "upscale-seedvr2-3b", "upscale-flashvsr-plus"])
@@ -802,6 +827,7 @@ export function useWorkbenchDraft({
         case "watermark_removal":
           const options = isPainter ? { keep_zones: keepZones, auto_detect: autoDetect } : {};
           if (watermarkEngineId === "watermark-diffueraser") {
+            if (mac) return { stage, engine_id: watermarkEngineId, mask_regions: maskRegions, ...macDiffuSettings };
             return {
               stage: "watermark_removal",
               ...options,
@@ -829,6 +855,10 @@ export function useWorkbenchDraft({
             return { stage, engine_id: mosaicEngineId, model: "basicvsrpp-v1.2", dry_run_restore: false };
           }
           if (mosaicEngineId === "mosaic-kukkiri-kiyo-ltx-v12") {
+            if (mac) return {
+              stage, engine_id: mosaicEngineId, model: "kiyo-ltx-v1.2",
+              sensitivity: mosaicSensitivity, ...macLtxSettings,
+            };
             return {
               stage: "mosaic_restoration",
               engine_id: "mosaic-kukkiri-kiyo-ltx-v12",
@@ -894,12 +924,22 @@ export function useWorkbenchDraft({
       }
     : null;
 
-  const needsH264 = enabledStages.mosaic_restoration && mosaicEngineId === "mosaic-kukkiri-kiyo-v4";
+  const needsH264 = enabledStages.mosaic_restoration && needsMacH264(mosaicEngineId);
+  const missingMacWatermark = mac && enabledStages.watermark_removal &&
+    !macWatermarkOptions.some(option => option.value === watermarkEngineId);
+  const missingMacMosaic = mac && enabledStages.mosaic_restoration &&
+    !macMosaicOptions.some(option => option.value === mosaicEngineId);
   const missingMacUpscaler = mac && enabledStages.upscaling &&
     !upscaleOptions.some(option => option.value === upscaleEngineId);
   const missingMacSpeech = mac && subtitleEnabled && !macSpeechOptions.length;
-  const macError = missingMacUpscaler || missingMacSpeech ? "macResources"
-    : mac ? macVideoError(ffmpegStatus, activeEngines, needsH264, activeStageOrder.length > 0) : null;
+  // The FFmpeg probe can finish before the first model inventory. An empty
+  // array during that interval says nothing about the files in the app.
+  const initialCheck = mac && !enginesLoaded && !engines.length
+    ? engineLoadFailed ? "macEngineCheckFailed" as const : "macCheckingEngines" as const
+    : null;
+  const macError = initialCheck ?? (missingMacWatermark || missingMacMosaic || missingMacUpscaler || missingMacSpeech
+    ? "macResources" as const
+    : mac ? macVideoError(ffmpegStatus, activeEngines, needsH264, activeStageOrder.length > 0) : null);
   const getPipelineError = () => macError ?? pipelineError({
     useClipRange, durationMs, activeStageOrder, subtitleEnabled, isPainter, detection,
     autoDetect, keepZones, maskRegions, clipStartMs, clipEndMs,
@@ -920,6 +960,7 @@ export function useWorkbenchDraft({
   return {
     t, privateOutputDirectory, sameAsSource, isProbing, isRunningPreview, hasAnyInstalledEngine,
     watermark: {
+      macWatermarkOptions, macDiffu,
       changeMode, watermarkEngineId, setWatermarkEngineId, detection, setDetection, setPainterEdits,
       maskRegions, autoDetect, isPainter, keepMode,
       painter, cropPadding, setCropPadding, diffuChunkFrames, setDiffuChunkFrames, diffuMaxImgSize,
@@ -927,6 +968,7 @@ export function useWorkbenchDraft({
       setDiffuModelPath, dryRunInpaint, setDryRunInpaint,
     },
     mosaic: {
+      macMosaicOptions, macLtx,
       sensitivityOptions, mosaicEngineId, setMosaicEngineId, mosaicSensitivity,
       setMosaicSensitivity, ltxStagedMode,
       setLtxStagedMode, ltxStagedPasses, setLtxStagedPasses, mosaicSkipCheck, setMosaicSkipCheck,
@@ -969,6 +1011,7 @@ export function useWorkbenchDraft({
     },
     preview: {
       mac, maskReadOnly, needsVideoStage,
+      blockReason: initialCheck ?? (macError === "macLtxBlocked" ? "macLtxBlocked" as const : undefined),
       t, keepZones, setFrameRequest, mediaInfo, frameDataUrl, frameTimestampMs, setFrameTimestampMs,
       isExtractingFrame, maskRegions, keepMode, selectedRegionIndex, setSelectedRegionIndex,
       previewDurationSec, setPreviewDurationSec, previewResult, previewFrameIndex,
@@ -1010,8 +1053,11 @@ export function useWorkbenchDraft({
     submission: {
       batch, endText, sameAsSource, outputDirectory, checkpointMode, codec, activeStageOrder,
       subtitleEnabled, sttLabel, sourceLanguage, targetLanguage, buildSubtitle,
-      privateRemote, setRemoteApproval, enabledStages, watermarkEngineId, diffuChunkFrames,
-      diffuMaxImgSize, diffuInferenceSteps, mosaicEngineId, ltxStagedPasses, upscaleEngineId,
+      privateRemote, setRemoteApproval, enabledStages, watermarkEngineId, mosaicEngineId, upscaleEngineId,
+      diffuChunkFrames: macDiffu ? macDiffuSettings.chunk_frames : diffuChunkFrames,
+      diffuMaxImgSize: macDiffu ? macDiffuSettings.max_img_size : diffuMaxImgSize,
+      diffuInferenceSteps: macDiffu ? macDiffuSettings.num_inference_steps : diffuInferenceSteps,
+      ltxStagedPasses: macLtx ? macLtxSettings.staged_passes : ltxStagedPasses,
       tspanTileSize, tspanTileOverlap,
       seedEncodeTile: seedSettings.vae_encode_tile_size, seedDecodeTile: seedSettings.vae_decode_tile_size,
       seedVaeOverlap: seedSettings.vae_overlap, seedBatchSize: seedSettings.batch_size,

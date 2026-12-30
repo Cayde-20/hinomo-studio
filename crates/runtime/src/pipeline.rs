@@ -780,6 +780,31 @@ pub fn resolve_video_params(
         .unwrap_or_default();
     if catalog.backend() == crate::catalog::ComputeBackend::AppleMps {
         // Saved CUDA presets cannot override the verified Apple GPU settings.
+        if id == WATERMARK_DIFFUERASER_ENGINE_ID
+            && options
+                .iter()
+                .any(|(key, value)| params.get(key).is_some_and(|default| value != default))
+        {
+            return Err(PipelineError::InvalidParams(
+                "DiffuEraser on Apple Silicon requires the 22-frame PCM 2-step preset",
+            ));
+        }
+        if id == MOSAIC_KUKKIRI_LTX_ENGINE_ID {
+            for (key, value) in options {
+                match key.as_str() {
+                    "staged_mode" if value == "auto" => continue,
+                    "sensitivity" if matches!(value.as_str(), Some("low" | "medium" | "high")) => {}
+                    "allow_download" | "skip_check" if value.is_boolean() => {}
+                    "device" if value == "auto" => {}
+                    _ if params.get(key) == Some(value) => continue,
+                    _ => return Err(PipelineError::InvalidParams(
+                        "kiyo-ltx on Apple Silicon requires single-pass restoration with automatic device selection",
+                    )),
+                }
+                params.insert(key.clone(), value.clone());
+            }
+            return Ok(params);
+        }
         if matches!(
             id,
             UPSCALE_SEEDVR2_3B_ENGINE_ID | UPSCALE_FLASHVSR_PLUS_ENGINE_ID
@@ -1609,6 +1634,80 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn apple_diffueraser_uses_its_temporal_preset_with_external_weights() {
+        let catalog = EngineCatalog::for_backend(crate::catalog::ComputeBackend::AppleMps).unwrap();
+        let resolve = |opts: Value| {
+            resolve_video_params(
+                &catalog,
+                WATERMARK_DIFFUERASER_ENGINE_ID,
+                Some(HardwareTier::Below8Gb),
+                opts.as_object().unwrap(),
+            )
+        };
+        let params = resolve(json!({
+            "mask_regions":[[0.25, 0.3, 0.2, 0.1]], "model_path":"/models/video", "allow_download":false
+        })).unwrap();
+        assert_eq!(params["device"], "mps");
+        assert_eq!(params["crop_padding"], 0);
+        assert_eq!(params["chunk_frames"], 22);
+        assert_eq!(params["max_img_size"], 512);
+        assert_eq!(params["num_inference_steps"], 2);
+        assert_eq!(params["model_path"], "/models/video");
+        assert_eq!(params["allow_download"], false);
+        assert_eq!(resolve(Value::Object(params.clone())).unwrap(), params);
+        for invalid in [
+            json!({"chunk_frames":16}),
+            json!({"max_img_size":960}),
+            json!({"device":"cpu"}),
+            json!({"num_inference_steps":4}),
+            json!({"crop_padding":64}),
+            json!({"dry_run_inpaint":true}),
+        ] {
+            assert!(resolve(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn apple_ltx_keeps_single_pass_and_rejects_cuda_or_checkpoint_options() {
+        let catalog = EngineCatalog::for_backend(crate::catalog::ComputeBackend::AppleMps).unwrap();
+        let resolve = |options: Value| {
+            resolve_video_params(
+                &catalog,
+                MOSAIC_KUKKIRI_LTX_ENGINE_ID,
+                Some(HardwareTier::Below8Gb),
+                options.as_object().unwrap(),
+            )
+        };
+        let params =
+            resolve(json!({"staged_mode":"auto", "allow_download":false, "sensitivity":"medium"}))
+                .unwrap();
+        assert_eq!(params["staged_mode"], "single");
+        assert_eq!(params["staged_passes"], 1);
+        assert_eq!(params["allow_download"], false);
+        assert_eq!(params["sensitivity"], "medium");
+        assert_eq!(
+            resolve(json!({"skip_check":true})).unwrap()["skip_check"],
+            true
+        );
+        assert!(!params.contains_key("min_free_vram_mb"));
+        assert_eq!(resolve(Value::Object(params.clone())).unwrap(), params);
+        for invalid in [
+            json!({"staged_mode":"staged"}),
+            json!({"staged_passes":3}),
+            json!({"min_free_vram_mb":7680}),
+            json!({"device":"cuda"}),
+            json!({"dry_run_restore":true}),
+            json!({"skip_check":"true"}),
+            json!({"model":"kiyo-v4"}),
+            json!({"resume_job_dir":"old"}),
+            json!({"allow_download":"false"}),
+            json!({"sensitivity":"invalid"}),
+        ] {
+            assert!(resolve(invalid).is_err());
+        }
     }
 
     #[test]

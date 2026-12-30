@@ -114,7 +114,7 @@ def load_pipeline(root, requested, failure, is_oom):
 
         cls = diffusers.StableDiffusionInpaintPipeline if name == _SD else diffusers.StableDiffusionXLInpaintPipeline
         pipe = cls.from_pretrained(
-            str(root), dtype=torch.float16, variant=variant, local_files_only=True,
+            str(root), torch_dtype=torch.float16, variant=variant, local_files_only=True,
             trust_remote_code=False, use_safetensors=True,
         ).to(device)
         # Reject partial placement as well as an entirely CPU-backed pipeline.

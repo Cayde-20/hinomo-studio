@@ -33,6 +33,7 @@ export default function WorkbenchPage({
   onCancelling,
   engines,
   enginesLoaded = false,
+  engineLoadFailed = false,
   jobs,
   translationProfiles,
   termDictionaries,
@@ -53,6 +54,8 @@ export default function WorkbenchPage({
     isVisible,
     operations,
     engines,
+    enginesLoaded,
+    engineLoadFailed,
     translationProfiles,
     termDictionaries,
     privateMode,
@@ -81,7 +84,7 @@ export default function WorkbenchPage({
   } = draft;
   const { isSubmittingJob, hasRunningJob, registerResumedJob } = jobsState;
   const { missingActiveEngines, handleRunPreviewSample, handleSubmitJob } = actions;
-  const previewButton = previewButtonState(isRunningPreview, hasRunningJob, draft.preview.needsVideoStage);
+  const previewButton = previewButtonState(isRunningPreview, hasRunningJob, draft.preview.needsVideoStage, draft.preview.blockReason);
 
   const installButton = (engine?: EngineCatalogItem) => engine && missingActiveEngines.includes(engine) && (
     <Button label={t("installInline")} size="sm" variant="secondary"
@@ -294,7 +297,8 @@ export default function WorkbenchPage({
                                   variant="primary"
                                   icon={<Icon icon={PlayIcon} size="sm" />}
                                   isLoading={isSubmittingJob}
-                                  isDisabled={runDisabled(isProbing, isSubmittingJob)}
+                                  isDisabled={Boolean(draft.preview.blockReason) || runDisabled(isProbing, isSubmittingJob)}
+                                  tooltip={draft.preview.blockReason && t(draft.preview.blockReason)}
                                   onClick={handleSubmitJob}
                                 />
                                 <Button

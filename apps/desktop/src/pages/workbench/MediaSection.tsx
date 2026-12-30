@@ -266,7 +266,7 @@ export function Preview({
     isRunningPreview, previewProgress, centerMode, setCenterMode, enginesById, durationMs,
     handleAddMaskRegion,
   } = preview;
-  const previewButton = previewButtonState(isRunningPreview, hasRunningJob, preview.needsVideoStage);
+  const previewButton = previewButtonState(isRunningPreview, hasRunningJob, preview.needsVideoStage, preview.blockReason);
 
   return (
     <StackItem

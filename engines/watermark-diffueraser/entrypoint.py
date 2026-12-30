@@ -1,4 +1,4 @@
-"""watermark-diffueraser Engine: frame-wise Diffusers image inpainting (IPC v1)."""
+"""Video DiffuEraser on Apple MPS and legacy frame-wise Diffusers (IPC v1)."""
 
 import sys
 from pathlib import Path
@@ -68,15 +68,17 @@ def parse_request(spec):
     if output.exists():
         _invalid("output path already exists")
 
-    padding = params.get("crop_padding", DEFAULT_CROP_PADDING)
+    video_mode = APPLE and (bool(os.environ.get("HINOMO_MANAGED_DIFFUERASER_DIR"))
+                            or os.environ.get("HINOMO_DIFFUSERS_COMPAT") != "1")
+    padding = params.get("crop_padding", 0 if video_mode else DEFAULT_CROP_PADDING)
     if type(padding) is not int or padding < 0:
         _invalid("params.crop_padding must be a non-negative integer")
 
-    chunk_frames = params.get("chunk_frames", DEFAULT_CHUNK_FRAMES)
+    chunk_frames = params.get("chunk_frames", 22 if video_mode else DEFAULT_CHUNK_FRAMES)
     if type(chunk_frames) is not int or not (MIN_CHUNK_FRAMES <= chunk_frames <= MAX_CHUNK_FRAMES):
         _invalid(f"params.chunk_frames must be an integer between {MIN_CHUNK_FRAMES} and {MAX_CHUNK_FRAMES}")
 
-    max_img_size = params.get("max_img_size", DEFAULT_MAX_IMG_SIZE)
+    max_img_size = params.get("max_img_size", 512 if video_mode else DEFAULT_MAX_IMG_SIZE)
     if type(max_img_size) is not int or not (MIN_IMG_SIZE <= max_img_size <= MAX_IMG_SIZE):
         _invalid(f"params.max_img_size must be an integer between {MIN_IMG_SIZE} and {MAX_IMG_SIZE}")
 
@@ -100,7 +102,14 @@ def parse_request(spec):
     if type(dry_run) is not bool:
         _invalid("params.dry_run_inpaint must be a boolean")
 
+    allow_download = params.get("allow_download", True)
+    private_mode = spec.get("private_mode", False)
+    if APPLE and (type(allow_download) is not bool or type(private_mode) is not bool):
+        _invalid("allow_download and private_mode must be booleans")
     return {
+        "video_mode": video_mode,
+        "allow_download": allow_download,
+        "private_mode": private_mode,
         "source": source,
         "output": output,
         "regions": _parse_regions(params.get("mask_regions")),
@@ -436,6 +445,26 @@ def encode_frames(session, request, modules, inpainter_factory):
 
 
 def run(session, request):
+    if request["video_mode"] and not request["dry_run"]:
+        import seedvr2_runner as sdk
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "macos-arm64"))
+        import video
+
+        finished = False
+        try:
+            finished = video.run(session, request)
+        except sdk.EngineFailure as failure:
+            raise EngineFailure(failure.code, str(failure)) from failure
+        finally:
+            if not finished:
+                request["output"].unlink(missing_ok=True)
+        if finished:
+            session.result(request["output"])
+        else:
+            session.emit("cancelled")
+        return 0
+
     modules = load_modules()
     _, cv2, numpy = modules
     if request["dry_run"]:
@@ -479,8 +508,7 @@ def main():
                 torch.mps.empty_cache()
             elif not APPLE and torch is not None and torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            session.error("OOM", "out of memory during Diffusers inpainting" if APPLE
-                          else "out of memory during DiffuEraser inpainting")
+            session.error("OOM", "out of memory during DiffuEraser inpainting")
         elif APPLE and isinstance(error, NotImplementedError):
             session.error("UNSUPPORTED", "An inpainting operation is unavailable on Apple MPS")
         elif type(error).__module__.startswith("av") and type(error).__name__ == "InvalidDataError":

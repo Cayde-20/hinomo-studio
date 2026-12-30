@@ -316,7 +316,8 @@ impl Scheduler {
         options: SubmitOptions,
         session: RecoverySession,
     ) -> Result<JobHandle, SchedulerError> {
-        if !request.job.private_mode.0
+        if self.inner.catalog.backend() == ComputeBackend::AppleMps
+            || !request.job.private_mode.0
             || request.stages.len() != 1
             || request.stages[0].engine_id != crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID
         {
@@ -747,13 +748,16 @@ impl SchedulerInner {
         installer: &EngineInstaller,
         stage: &VideoStage,
     ) -> Result<EngineCommand, SchedulerError> {
-        if stage.engine_id == crate::pipeline::MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID
-            && !self
-                .supervisor
-                .media_tools
-                .get()
-                .supported_codecs()
-                .contains(&VideoCodec::H264)
+        if matches!(
+            stage.engine_id.as_str(),
+            crate::pipeline::MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID
+                | crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID
+        ) && !self
+            .supervisor
+            .media_tools
+            .get()
+            .supported_codecs()
+            .contains(&VideoCodec::H264)
         {
             return Err(SchedulerError::AppleKiyoNeedsH264);
         }
@@ -800,6 +804,7 @@ impl SchedulerInner {
         // supported parameter (e.g. batch or tile size) can still be reduced.
         if self.catalog.backend() == ComputeBackend::AppleMps {
             policy.swap_step = 0;
+            policy.enable_staged_backoff = false;
         }
         policy.after_oom(attempt, current)
     }
@@ -1006,10 +1011,13 @@ impl SchedulerInner {
             None
         };
         let mut recovery_meta = if let Some(private) = private_workspace.as_ref().filter(|_| {
-            request
-                .stages
-                .iter()
-                .any(|stage| stage.engine_id == crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID)
+            // The Apple adapter uses a single pass. Never retain a private
+            // workspace for a CUDA staged checkpoint that cannot be resumed.
+            self.catalog.backend() == ComputeBackend::Cuda
+                && request
+                    .stages
+                    .iter()
+                    .any(|stage| stage.engine_id == crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID)
         }) {
             let contract = OutputContract {
                 final_codec: options

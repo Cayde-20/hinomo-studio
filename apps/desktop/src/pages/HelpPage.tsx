@@ -11,7 +11,7 @@ const sections = [
 
 const macSections = [
   { title: "macTitle", topics: ["macInstall", "macPreview", "macExport"] },
-  { title: "engineGuide", topics: ["macMask", "macMosaic", "macUpscale", "macSpeech", "macCodec", "macLimits"] },
+  { title: "engineGuide", topics: ["macMask", "macDiffuWarning", "macDiffuLicense", "macMosaic", "macLtxRequirements", "macUpscale", "macSpeech", "macCodec", "macLimits"] },
   { title: "macRecovery", topics: ["macPrivate", "macQueue"] },
   { title: "faq", topics: ["macFfmpeg", "macVideoMissing", "macPressure"] },
 ] as const;

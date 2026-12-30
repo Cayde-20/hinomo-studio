@@ -13,6 +13,23 @@ export function isMacBackend(engines: EngineCatalogItem[], ffmpeg: FfmpegStatus 
     engines.some(engine => engine.compute_backend === "apple_mps");
 }
 
+export function needsMacH264(id: string) {
+  return id === "mosaic-kukkiri-kiyo-v4" || id === "mosaic-kukkiri-kiyo-ltx-v12";
+}
+
+export function isMacDiffu(engine?: EngineCatalogItem | null) {
+  return engine?.compute_backend === "apple_mps" && engine.id === "watermark-diffueraser";
+}
+
+export function macExperimentHint(engine: EngineCatalogItem) {
+  if (isMacDiffu(engine)) return "macDiffuWarning";
+  if (engine.compute_backend !== "apple_mps") return null;
+  if (engine.id === "mosaic-kukkiri-kiyo-ltx-v12") {
+    return engine.unavailable_reason === "insufficient_unified_memory" ? "macLtxBlocked" : "macLtxRequirements";
+  }
+  return null;
+}
+
 export function exportCodecs(mac: boolean, status: FfmpegStatus | null): VideoCodec[] {
   if (!mac) return ["hevc", "av1", "h264"];
   if (!status?.available || status.video_backend !== "video_toolbox") return [];
@@ -30,6 +47,7 @@ export function macSubtitles(sttEngineId: SttEngineId = "stt-kotoba-whisper", so
 }
 
 export function macVideoError(status: FfmpegStatus | null, engines: EngineCatalogItem[], needsH264: boolean, hasVideo = true) {
+  if (engines.some(e => e.unavailable_reason === "insufficient_unified_memory")) return "macLtxBlocked" as const;
   if (engines.some(e => e.unavailable_reason === "missing_resources")) return "macResources" as const;
   if (engines.some(e => e.unavailable_reason === "metal_unavailable")) return "macMetalMissing" as const;
   if (!hasVideo) return null;

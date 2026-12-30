@@ -318,6 +318,7 @@ impl AppRuntime {
                 staged_passes: None,
                 min_free_vram_mb: None,
                 skip_check: true,
+                allow_download: false,
                 dry_run_restore: false,
             }],
             private_mode: true,

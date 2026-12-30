@@ -29,9 +29,11 @@ def tiny_pipeline(directory):
     torch.set_num_threads(1)
     torch.manual_seed(WEIGHT_SEED)
     # The adapter always sends an empty prompt. Only the two boundary tokens are needed.
-    tokenizer = CLIPTokenizer(
-        vocab={"<|startoftext|>": 0, "<|endoftext|>": 1}, merges=[], model_max_length=8,
-    )
+    vocab = directory.parent / "vocab.json"
+    merges = directory.parent / "merges.txt"
+    vocab.write_text(json.dumps({"<|startoftext|>": 0, "<|endoftext|>": 1}), encoding="utf8")
+    merges.write_text("#version: 0.2\n", encoding="utf8")
+    tokenizer = CLIPTokenizer(vocab_file=str(vocab), merges_file=str(merges), model_max_length=8)
     text_encoder = CLIPTextModel(CLIPTextConfig(
         vocab_size=2, bos_token_id=0, eos_token_id=1, pad_token_id=1, max_position_embeddings=8,
         hidden_size=32, intermediate_size=64, projection_dim=32, num_hidden_layers=1, num_attention_heads=4,
@@ -106,6 +108,7 @@ def main():
     require(args.timeout > 0, "Expected a positive timeout")
     os.environ.update(
         HINOMO_COMPUTE_BACKEND="apple_mps", PYTORCH_ENABLE_MPS_FALLBACK="0", HINOMO_OFFLINE="1",
+        HINOMO_DIFFUSERS_COMPAT="1",
         HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", HF_HUB_DISABLE_IMPLICIT_TOKEN="1",
         USE_HUB_KERNELS="0", TOKENIZERS_PARALLELISM="false", OMP_NUM_THREADS="1",
     )

@@ -19,6 +19,8 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
     const { SubtitleSettings } = await server.ssrLoadModule("/src/pages/workbench/SubtitleSettings.tsx");
     const { PipelineSettings } = await server.ssrLoadModule("/src/pages/workbench/PipelineSettings.tsx");
     const { ExportSettings } = await server.ssrLoadModule("/src/pages/workbench/ExportSettings.tsx");
+    const { InstallEstimates } = await server.ssrLoadModule("/src/components/OperationProgress.tsx");
+    const { installCandidates } = await server.ssrLoadModule("/src/lib/engineSettings.ts");
     const { useWorkbenchDraft } = await server.ssrLoadModule("/src/pages/workbench/useWorkbenchDraft.ts");
     const { previewButtonState } = await server.ssrLoadModule("/src/pages/workbench/selectors.ts");
     const { macSubtitles } = await server.ssrLoadModule("/src/lib/platform.ts");
@@ -57,6 +59,23 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
     });
     const seed = "upscale-seedvr2-3b";
     const flash = "upscale-flashvsr-plus";
+    const ltx = {
+      ...props.engines.find(e => e.id === "mosaic-kukkiri-kiyo-v4"),
+      id: "mosaic-kukkiri-kiyo-ltx-v12", display_name: "kukkiri kiyo-ltx-v1.2 (LTX-2.5)",
+      estimated_weights_gb: 16.5, license: "LTX-2.x Community License",
+    };
+    const diffu = {
+      ...props.engines.find(e => e.id === "watermark-lama"),
+      id: "watermark-diffueraser", display_name: "DiffuEraser (Video)",
+      non_commercial: true, license: "S-Lab 1.0", estimated_weights_gb: 11.2,
+      paths: {
+        settings: { custom_root: null, external_source_dir: null, custom_model_dir: null },
+        source_origin: "managed", source_dir: "/sources/diffu", default_source_dir: "/sources/diffu",
+        model_dir: "/models/diffu", default_model_dir: "/models/diffu",
+      },
+    };
+    const experimental = [...props.engines, ltx, diffu];
+    const mask = [0.2, 0.2, 0.6, 0.6];
     const windowsFlash = { mode: "full", sparse_ratio: 1.5, local_range: 7, color_fix: false };
     const cudaTier = { compute_backend: "cuda", recommended_params: {
       [seed]: { scale: 4, precision: "fp8", color_correction: "lab", batch_size: 9,
@@ -92,6 +111,27 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
       }, { mac });
       const stage = draft.media.buildStages().find(s => s.engine_id === "watermark-propainterx");
       return { panel, stage };
+    }
+    function renderExperiments(render, overrides = {}, addMask = true) {
+      return renderPanel(render, PipelineSettings, ({ pipeline, watermark, mosaic, source }) => {
+        pipeline.handleToggleStage("watermark_removal", true);
+        watermark.setWatermarkEngineId(diffu.id);
+        if (addMask) source.setMaskRegions([mask]);
+        mosaic.setMosaicEngineId(ltx.id);
+        // Mac stages ignore developer toggles and Windows-only tuning.
+        watermark.setCropPadding(128);
+        watermark.setDiffuChunkFrames(8);
+        watermark.setDiffuMaxImgSize(768);
+        watermark.setDiffuInferenceSteps(4);
+        watermark.setDiffuModelPath("custom");
+        watermark.setDryRunInpaint(true);
+        mosaic.setMosaicSensitivity("medium");
+        mosaic.setLtxStagedMode("staged");
+        mosaic.setLtxStagedPasses(5);
+        mosaic.setMosaicSkipCheck(true);
+        mosaic.setDryRunRestore(true);
+        pipeline.handleToggleStage("mosaic_restoration", true);
+      }, { engines: experimental, ...overrides });
     }
     function renderUpscale(render, id, overrides = {}) {
       const { panel, summary, draft } = renderPanel(render, PipelineSettings, ({ pipeline, upscale }) => {
@@ -144,6 +184,22 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
       const workbench = render(Workbench);
       const settings = render(Settings);
       assert.ok(workbench.includes(t("macTitle")));
+      const pending = renderPanel(render, PipelineSettings, () => {}, { engines: [], enginesLoaded: false });
+      assert.ok(pending.summary.includes(t("macCheckingEngines")));
+      assert.ok(!pending.summary.includes(t("macResources")));
+      assert.equal(pending.draft.media.getPipelineError(), "macCheckingEngines");
+      assert.deepEqual(previewButtonState(false, false, false, pending.draft.preview.blockReason),
+        { disabled: true, reason: "macCheckingEngines" });
+      const failed = renderPanel(render, PipelineSettings, () => {}, {
+        engines: [], enginesLoaded: false, engineLoadFailed: true,
+      });
+      assert.ok(failed.summary.includes(t("macEngineCheckFailed")));
+      assert.ok(!failed.summary.includes(t("macResources")));
+      const emptyCatalog = renderPanel(render, PipelineSettings, () => {}, { engines: [], enginesLoaded: true });
+      assert.ok(emptyCatalog.summary.includes(t("macResources")));
+      const cachedDiffu = render(InstallEstimates, { engine: { ...diffu, weights_ready: true, weights_bytes: 11176210825 } });
+      assert.ok(cachedDiffu.includes(t("ready")));
+      assert.ok(!cachedDiffu.includes(t("opFirstRun").split("{size}")[0]));
       assert.match(workbench, /H\.264 \/ AVC/);
       assert.match(settings, /kukkiri kiyo-v4/);
       assert.match(settings, /lada BasicVSR\+\+/);
@@ -207,7 +263,57 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
       assert.ok(help.includes(t("pipeline")));
       assert.ok(help.includes(t("macSpeech")));
       assert.ok(help.includes(t("macUpscale")));
-      assert.doesNotMatch(workbench + settings + help, /NVENC|DiffuEraser|kiyo-ltx|CUDA|FP8|SeedVR2 7B/);
+      assert.doesNotMatch(workbench + settings + help, /NVENC|CUDA|FP8|SeedVR2 7B/);
+      assert.doesNotMatch(workbench + settings, /DiffuEraser|kiyo-ltx/);
+      const catalog = render(Settings, { ...props, engines: experimental });
+      const both = renderExperiments(render);
+      for (const key of ["macDiffuWarning", "macDiffuLicense", "macLtxRequirements"]) {
+        for (const page of [help, catalog, both.panel]) assert.ok(page.includes(t(key)), key);
+      }
+      assert.ok(catalog.includes(t("macExperimental")));
+      assert.ok(catalog.includes(t("chooseModel")));
+      assert.ok(!catalog.includes(t("linkSource")));
+      assert.ok(!catalog.includes(t("manageRoot")));
+      assert.ok(both.panel.includes(t("macExperimental")));
+      assert.match(both.panel, /11\.2 GB/);
+      assert.ok(both.summary.includes(diffu.display_name));
+      assert.ok(both.summary.includes(ltx.display_name));
+      const estimates = render(InstallEstimates, { engine: ltx });
+      assert.match(estimates, /16\.5 GB/);
+      assert.match(estimates, /36 GiB/);
+      assert.doesNotMatch(estimates + both.panel + catalog,
+        /32 GB|model_index\.json|Chunk frames|Inference steps|Model weights path|Staged passes|Staged mode|VRAM/);
+      for (const key of ["dryWatermark", "dryMosaic", "skipCheck", "crop"]) {
+        assert.ok(!both.panel.includes(t(key)), key);
+      }
+      assert.equal(both.draft.media.getPipelineError(), null);
+      assert.equal(both.draft.media.dryRunInpaint, false);
+      assert.equal(both.draft.media.stageOptions.crop_padding, 0);
+      assert.deepEqual(both.draft.media.buildStages(), [
+        { stage: "watermark_removal", engine_id: diffu.id, mask_regions: [mask], crop_padding: 0,
+          chunk_frames: 22, max_img_size: 512, num_inference_steps: 2, model_path: null, dry_run_inpaint: false },
+        { stage: "mosaic_restoration", engine_id: ltx.id, model: "kiyo-ltx-v1.2",
+          sensitivity: "medium", staged_mode: "single", staged_passes: 1, skip_check: false, dry_run_restore: false },
+      ]);
+      const blocked = { ...ltx, unavailable_reason: "insufficient_unified_memory", installable: false };
+      const lowMemory = { engines: [...props.engines, blocked, diffu] };
+      const lowSettings = render(Settings, { ...props, ...lowMemory, initialEngineId: blocked.id });
+      assert.ok(lowSettings.includes(t("macLtxBlocked")));
+      assert.ok(!lowSettings.includes(t("macLtxRequirements")));
+      const stale = renderExperiments(render, lowMemory);
+      const disabled = stale.draft.mosaic.macMosaicOptions.find(option => option.value === ltx.id);
+      assert.equal(disabled.disabled, true);
+      assert.equal(disabled.description, t("macLtxBlocked"));
+      assert.ok(stale.summary.includes(t("macLtxBlocked")));
+      assert.equal(stale.draft.media.getPipelineError(), "macLtxBlocked");
+      assert.deepEqual(previewButtonState(false, false, false, stale.draft.preview.blockReason),
+        { disabled: true, reason: "macLtxBlocked" });
+      for (const action of ["preview", "job"]) {
+        assert.deepEqual(installCandidates(stale.draft.media.activeEngines, action, true, true), [diffu]);
+      }
+      const unaffected = renderPanel(render, PipelineSettings, () => {}, lowMemory);
+      assert.equal(unaffected.draft.media.getPipelineError(), null);
+      assert.equal(unaffected.draft.media.buildStages()[0].engine_id, "mosaic-kukkiri-kiyo-v4");
       const painter = renderPainter(render, true);
       assert.ok(painter.panel.includes(t("neighbor")));
       assert.ok(!painter.panel.includes(t("fp16")));
@@ -257,6 +363,21 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
         color_fix: true, model_path: null, dry_run_upscale: false,
       });
       if (language === "en") {
+        assert.equal(renderExperiments(render, {}, false).draft.media.getPipelineError(), "noMask");
+        const hevcOnly = { ffmpegStatus: { ...props.ffmpegStatus, supported_codecs: ["hevc"] } };
+        assert.equal(renderExperiments(render, hevcOnly).draft.media.getPipelineError(), "macVideoMissing");
+        const unavailable = renderExperiments(render, { engines: props.engines });
+        assert.doesNotMatch(unavailable.panel + unavailable.summary, /kiyo-ltx|DiffuEraser/);
+        const legacy = renderExperiments(render, { mac: false });
+        assert.match(legacy.panel, /Staged mode/);
+        assert.match(legacy.panel, /Model weights path/);
+        assert.deepEqual(legacy.draft.media.buildStages(), [
+          { stage: "watermark_removal", engine_id: diffu.id, mask_regions: [mask], crop_padding: 128,
+            chunk_frames: 8, max_img_size: 768, num_inference_steps: 4, model_path: "custom", dry_run_inpaint: true },
+          { stage: "mosaic_restoration", engine_id: ltx.id, model: "kiyo-ltx-v1.2",
+            sensitivity: "medium", staged_mode: "staged", staged_passes: 5, min_free_vram_mb: 7680,
+            skip_check: true, dry_run_restore: true },
+        ]);
         const noWhisperX = renderSubtitles(render, "stt-whisperx", {
           engines: props.engines.filter(engine => engine.id !== "stt-whisperx"),
         });

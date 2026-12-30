@@ -27,7 +27,11 @@ export function runDisabled(isProbing: boolean, isSubmittingJob: boolean) {
   return isProbing || isSubmittingJob;
 }
 
-export function previewButtonState(isRunningPreview: boolean, hasRunningJob: boolean, needsVideoStage: boolean) {
+export function previewButtonState(
+  isRunningPreview: boolean, hasRunningJob: boolean, needsVideoStage: boolean,
+  blockReason?: "macLtxBlocked" | "macCheckingEngines" | "macEngineCheckFailed",
+) {
+  if (blockReason) return { disabled: true, reason: blockReason };
   return {
     disabled: isRunningPreview || hasRunningJob || needsVideoStage,
     reason: hasRunningJob ? "busy" as const : needsVideoStage ? "noPreviewVideo" as const : undefined,

@@ -11,11 +11,11 @@ export function settingsDestination(previous: CategoryKey, target?: SettingsTarg
   return { category: target.stage, engineId: target.id };
 }
 
-export function installCandidates<T extends Pick<EngineCatalogItem, "installed" | "stage">>(
+export function installCandidates<T extends Pick<EngineCatalogItem, "installed" | "stage" | "unavailable_reason">>(
   active: T[], action: "job" | "preview", loaded: boolean, desktop: boolean
 ): T[] {
   if (!loaded || !desktop) return [];
-  return active.filter(engine => !engine.installed &&
+  return active.filter(engine => !engine.installed && engine.unavailable_reason !== "insufficient_unified_memory" &&
     (action === "job" || engine.stage !== "speech_recognition"));
 }
 

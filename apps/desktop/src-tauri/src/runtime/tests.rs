@@ -163,7 +163,7 @@ async fn missing_metal_prevents_package_download_and_marks_the_catalog() {
     )
     .unwrap();
     let catalog = app.list_engines().unwrap();
-    assert_eq!(catalog.len(), 9);
+    assert_eq!(catalog.len(), 11);
     assert!(catalog.iter().all(
         |engine| engine.unavailable_reason == Some("metal_unavailable") && !engine.installable
     ));
@@ -1670,6 +1670,57 @@ async fn power_guard_and_countdown_events() {
 }
 
 #[test]
+fn apple_kukkiri_honors_download_opt_out_in_preview_and_jobs() {
+    use hinomo_runtime::catalog::{ComputeBackend, EngineCatalog};
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = test_runtime(dir.path());
+    for id in [
+        MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID,
+        MOSAIC_KUKKIRI_LTX_ENGINE_ID,
+    ] {
+        runtime.engine_command_overrides.insert(
+            id.into(),
+            EngineCommand {
+                env: Default::default(),
+                program: "python".into(),
+                args: vec![],
+            },
+        );
+        for backend in [ComputeBackend::Cuda, ComputeBackend::AppleMps] {
+            runtime.catalog = EngineCatalog::for_backend(backend).unwrap();
+            for requested in [None, Some(true), Some(false)] {
+                let mut stage = serde_json::json!({"stage":"mosaic_restoration","engine_id":id});
+                if let Some(allowed) = requested {
+                    stage["allow_download"] = allowed.into();
+                }
+                let input: SubmitJobInput = serde_json::from_value(serde_json::json!({
+                    "source_path":"input.mp4","output_directory":"out","stages":[stage]
+                }))
+                .unwrap();
+                let (_, preview) = runtime.video_specs(input.stages.clone(), None).unwrap();
+                let (_, job) = runtime.build_stage_specs(&input).unwrap();
+                assert_eq!(preview[0].params, job[0].params);
+                let expected = (backend == ComputeBackend::AppleMps && requested == Some(false))
+                    .then_some(serde_json::Value::Bool(false));
+                assert_eq!(
+                    job[0].params.get("allow_download"),
+                    expected.as_ref(),
+                    "{id}"
+                );
+            }
+        }
+        for invalid in [serde_json::Value::Null, serde_json::json!("false")] {
+            assert!(
+                serde_json::from_value::<VideoStageInput>(serde_json::json!({
+                    "stage":"mosaic_restoration","engine_id":id,"allow_download":invalid
+                }))
+                .is_err()
+            );
+        }
+    }
+}
+
+#[test]
 fn propainter_new_requests_force_fp32_only_on_mps() {
     use hinomo_runtime::catalog::{ComputeBackend, EngineCatalog};
 
@@ -2241,6 +2292,7 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
                         staged_passes: None,
                         min_free_vram_mb: None,
                         skip_check: false,
+                        allow_download: true,
                         dry_run_restore: true,
                     },
                     VideoStageInput::Upscaling {
@@ -2355,6 +2407,7 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
                         staged_passes: None,
                         min_free_vram_mb: None,
                         skip_check: false,
+                        allow_download: true,
                         dry_run_restore: true,
                     },
                 ],
@@ -2545,6 +2598,7 @@ runpy.run_path({target:?}, run_name="__main__")
                         staged_passes: None,
                         min_free_vram_mb: None,
                         skip_check: false,
+                        allow_download: true,
                         dry_run_restore: true,
                     },
                     VideoStageInput::Upscaling {
@@ -2811,6 +2865,7 @@ runpy.run_path({target:?}, run_name="__main__")
                         staged_passes: None,
                         min_free_vram_mb: None,
                         skip_check: false,
+                        allow_download: true,
                         dry_run_restore: true,
                     },
                 ],
@@ -3135,6 +3190,7 @@ runpy.run_path({target:?}, run_name="__main__")
                             staged_passes: None,
                             min_free_vram_mb: None,
                             skip_check: false,
+                            allow_download: true,
                             dry_run_restore: true,
                         },
                     ],
@@ -3253,6 +3309,7 @@ async fn minor_4_list_jobs_preserves_deterministic_newest_first_order() {
                             staged_passes: None,
                             min_free_vram_mb: None,
                             skip_check: false,
+                            allow_download: true,
                             dry_run_restore: true,
                         }],
                         hardware_tier: Some(HardwareTier::Gb16),
@@ -4188,6 +4245,7 @@ async fn m3b_major1_app_runtime_resume_rejects_video_plus_subtitle_job_and_prese
                         staged_passes: None,
                         min_free_vram_mb: None,
                         skip_check: false,
+                        allow_download: true,
                         dry_run_restore: false,
                     },
                 ],
@@ -4379,6 +4437,7 @@ fn m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size() {
                 staged_passes: Some(3),
                 min_free_vram_mb: Some(7680),
                 skip_check: true,
+                allow_download: true,
                 dry_run_restore: true,
             },
             VideoStageInput::Upscaling {
@@ -4486,6 +4545,7 @@ fn m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size() {
         legacy_mosaic,
         VideoStageInput::MosaicRestoration {
             skip_check: false,
+            allow_download: true,
             ..
         }
     ));
@@ -4570,6 +4630,7 @@ async fn m4_submit_job_dry_run_e2e_diffueraser_ltx_seedvr2() {
                         staged_passes: Some(3),
                         min_free_vram_mb: Some(7680),
                         skip_check: true,
+                        allow_download: true,
                         dry_run_restore: true,
                     },
                     VideoStageInput::Upscaling {

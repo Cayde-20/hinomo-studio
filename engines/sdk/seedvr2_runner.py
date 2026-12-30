@@ -206,7 +206,8 @@ WEIGHT_SETS = json.loads(Path(__file__).with_name("upscale_weights.json").read_t
 def check_download_root(root):
     model = checked_path(root).resolve()
     for key in ("HINOMO_SEEDVR2_DIR", "HINOMO_MANAGED_SEEDVR2_DIR",
-                "HINOMO_PROPAINTERX_DIR", "HINOMO_MANAGED_PROPAINTERX_DIR"):
+                "HINOMO_PROPAINTERX_DIR", "HINOMO_MANAGED_PROPAINTERX_DIR",
+                "HINOMO_MANAGED_DIFFUERASER_DIR"):
         if key in os.environ:
             source = checked_path(Path(os.environ[key])).resolve()
             if model.is_relative_to(source) or source.is_relative_to(model):

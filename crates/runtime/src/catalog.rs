@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, HashSet};
 use thiserror::Error;
 
 pub const BUILTIN_CATALOG: &str = include_str!("../../../catalog/engines.toml");
+// kukkiri v0.19.9 cli.py MAC_LTX_MIN_GB uses physical bytes divided by 2**30.
+pub const APPLE_LTX_MIN_GIB: u64 = 36;
 
 /// Selected by the runtime, never by a saved job or an untrusted engine manifest.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -43,8 +45,14 @@ impl CatalogEntry {
     pub(crate) fn apple_module(&self) -> Option<&'static str> {
         match self.id.as_str() {
             "mosaic-kukkiri-kiyo-v4" => Some("kukkiri"),
+            crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID => {
+                Some("kukkiri.ltx, ltx_core.model.transformer, ltx_pipelines, safetensors")
+            }
             "mosaic-lada-basicvsrpp" => Some("lada, torchvision, cv2, av"),
             "watermark-lama" => Some("simple_lama_inpainting"),
+            crate::pipeline::WATERMARK_DIFFUERASER_ENGINE_ID => Some(
+                "diffusers, transformers, peft, einops, safetensors, scipy, cv2, av, torchvision",
+            ),
             "watermark-propainterx" => {
                 Some("torchvision, scipy.ndimage, einops, imageio, requests, tqdm")
             }
@@ -72,6 +80,8 @@ impl CatalogEntry {
 pub struct EngineCatalog {
     #[serde(skip)]
     backend: ComputeBackend,
+    #[serde(skip)]
+    unified_memory_bytes: Option<u64>,
     engines: Vec<CatalogEntry>,
 }
 
@@ -159,12 +169,38 @@ impl EngineCatalog {
         let mut catalog = Self::builtin()?;
         catalog.backend = backend;
         if backend == ComputeBackend::AppleMps {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                catalog.unified_memory_bytes = crate::supervisor::apple::unified_memory_bytes();
+            }
             catalog
                 .engines
                 .retain(|entry| entry.apple_module().is_some());
             for entry in &mut catalog.engines {
                 entry.pytorch_index.clear();
                 entry.min_vram_mb = 0;
+                if entry.id == crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID {
+                    let params = &mut entry.default_params;
+                    params.remove("min_free_vram_mb");
+                    params.insert("staged_mode".into(), "single".into());
+                    params.insert("staged_passes".into(), 1.into());
+                    params.insert("skip_check".into(), false.into());
+                    params.insert(
+                        "recommended_ram_gb".into(),
+                        (APPLE_LTX_MIN_GIB as i64).into(),
+                    );
+                    params.insert("weights_download_gb".into(), 16.5.into());
+                }
+                if entry.id == crate::pipeline::WATERMARK_DIFFUERASER_ENGINE_ID {
+                    entry.license = "DiffuEraser (Apache-2.0) · ProPainter (S-Lab License 1.0, non-commercial) · SD 1.5 (CreativeML OpenRAIL-M) · PCM 2-Step".into();
+                    entry.non_commercial = true;
+                    let params = &mut entry.default_params;
+                    params.insert("device".into(), "mps".into());
+                    params.insert("crop_padding".into(), 0.into());
+                    params.insert("chunk_frames".into(), 22.into());
+                    params.insert("max_img_size".into(), 512.into());
+                    params.insert("num_inference_steps".into(), 2.into());
+                }
                 if entry.id == crate::pipeline::WATERMARK_PROPAINTERX_ENGINE_ID {
                     // FP16 flow completion can produce NaNs on MPS.
                     entry.default_params.insert("fp16".into(), false.into());
@@ -229,6 +265,22 @@ impl EngineCatalog {
         self.backend
     }
 
+    /// Keep the engine visible for discovery and cleanup even when the Mac
+    /// cannot run it. Unknown physical memory must not trigger a large install.
+    pub fn meets_memory_requirement(&self, id: &str) -> bool {
+        self.backend != ComputeBackend::AppleMps
+            || id != crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID
+            || self
+                .unified_memory_bytes
+                .is_some_and(|bytes| bytes >= APPLE_LTX_MIN_GIB << 30)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_unified_memory(mut self, bytes: Option<u64>) -> Self {
+        self.unified_memory_bytes = bytes;
+        self
+    }
+
     pub fn entries(&self) -> &[CatalogEntry] {
         &self.engines
     }
@@ -258,6 +310,11 @@ impl EngineCatalog {
                 return Err(invalid("GPU execution requires a GPU Engine"));
             }
             if self.backend == ComputeBackend::AppleMps {
+                if !self.meets_memory_requirement(id) {
+                    return Err(invalid(
+                        "kiyo-ltx requires at least 36 GiB of unified memory",
+                    ));
+                }
                 return Ok(0);
             }
             entry.min_vram_mb.max(requested_mb)
@@ -280,7 +337,17 @@ mod tests {
     #[test]
     fn apple_catalog_allows_only_supported_stages_and_ignores_cuda_limits() {
         let catalog = EngineCatalog::for_backend(ComputeBackend::AppleMps).unwrap();
-        assert_eq!(catalog.entries().len(), 9);
+        assert_eq!(catalog.entries().len(), 11);
+        let diffusion = catalog.get("watermark-diffueraser").unwrap();
+        assert!(diffusion.non_commercial && diffusion.license.contains("OpenRAIL-M"));
+        assert_eq!(
+            diffusion.default_params["chunk_frames"].as_integer(),
+            Some(22)
+        );
+        assert_eq!(
+            diffusion.default_params["max_img_size"].as_integer(),
+            Some(512)
+        );
         let flash = catalog.get("upscale-flashvsr-plus").unwrap();
         assert_eq!(flash.default_params["mode"].as_str(), Some("tiny"));
         assert_eq!(flash.default_params["tile_size"].as_integer(), Some(128));
@@ -336,10 +403,39 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert!(catalog
-            .gpu_requirement("mosaic-kukkiri-kiyo-ltx-v12", None, 1)
-            .is_err());
         assert!(catalog.gpu_requirement("unknown", None, 6000).is_err());
+    }
+
+    #[test]
+    fn apple_ltx_requires_36_gib_of_physical_memory_even_for_saved_jobs() {
+        use crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID as LTX;
+        for bytes in [
+            None,
+            Some(24 << 30),
+            Some((36 << 30) - 1),
+            Some(36 << 30),
+            Some(64 << 30),
+        ] {
+            let apple = EngineCatalog::for_backend(ComputeBackend::AppleMps)
+                .unwrap()
+                .with_unified_memory(bytes);
+            let entry = apple.get(LTX).unwrap();
+            assert!(entry.entrypoint.is_some());
+            assert!(entry.license.contains("LTX-2.x Community License"));
+            assert_eq!(
+                entry.default_params["recommended_ram_gb"].as_integer(),
+                Some(36)
+            );
+            let supported = bytes >= Some(36 << 30);
+            assert_eq!(apple.meets_memory_requirement(LTX), supported);
+            assert_eq!(
+                apple.gpu_requirement(LTX, None, 7680).ok(),
+                supported.then_some(0)
+            );
+        }
+        let cuda = EngineCatalog::builtin().unwrap();
+        assert!(cuda.meets_memory_requirement(LTX));
+        assert_eq!(cuda.gpu_requirement(LTX, None, 0).unwrap(), 7680);
     }
 
     #[test]
