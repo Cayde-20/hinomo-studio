@@ -4,6 +4,8 @@ use hinomo_core::domain::HardwareTier;
 use hinomo_runtime::power::{
     OsPowerExecutor, PowerAction, PowerExecutionPlan, PowerExecutor, PowerOutcome,
 };
+#[cfg(target_os = "macos")]
+use hinomo_runtime::supervisor::apple::MacHardware;
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use std::fs;
@@ -14,6 +16,9 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Serialize)]
 pub struct SystemResourcesResponse {
     pub compute_backend: hinomo_runtime::catalog::ComputeBackend,
+    #[cfg(target_os = "macos")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac_hardware: Option<&'static MacHardware>,
     pub unified_memory_ready: Option<bool>,
     pub detected: bool,
     pub tier: HardwareTier,
@@ -124,6 +129,12 @@ impl AppRuntime {
         );
         SystemResourcesResponse {
             compute_backend: self.catalog.backend(),
+            #[cfg(target_os = "macos")]
+            mac_hardware: if self.apple_mps() {
+                Some(MacHardware::detect().await)
+            } else {
+                None
+            },
             unified_memory_ready: self.gpu_monitor.unified_memory_ready().ok(),
             detected: gpu.detected,
             tier: gpu.tier,

@@ -77,7 +77,7 @@ export function useWorkbenchDraft({
   const [painterEdits, setPainterEdits] = useState<typeof painterDefaults | null>(null);
   const [painterCrop, setPainterCrop] = useState<number | null>(null);
   const [flash, setFlash] = useState(flashDefaults);
-  const [resources, setResources] = useState<SystemResourcesInfo | null>(null);
+  const [resources, setResources] = useState<SystemResourcesInfo | null>();
   const [batch, setBatch] = useState<string[]>([]);
   const [startText, setStartText] = useState("00:00");
   const [endText, setEndText] = useState("00:03");

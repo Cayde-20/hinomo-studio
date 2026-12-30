@@ -183,7 +183,44 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
       };
       const workbench = render(Workbench);
       const settings = render(Settings);
-      assert.ok(workbench.includes(t("macTitle")));
+      assert.ok(workbench.includes(t("tier")));
+      assert.ok(!workbench.includes(t("macTitle")));
+      const { draft: { output } } = renderPanel(render, ExportSettings, () => {});
+      const hardware = (resources, overrides = {}) => render(ExportSettings, {
+        output: { ...output, resources, ...overrides }, missingActiveEngines: [],
+      });
+      const macInfo = {
+        device_name: "MacBook Pro", chip_name: "Apple M4 Pro", cpu_cores: 14, gpu_cores: 20,
+      };
+      const summary = hardware({ mac_hardware: macInfo, total_ram_gb: 24, unified_memory_ready: true });
+      const coreLabels = {
+        en: "14-core CPU · 20-core GPU",
+        ko: "14코어 CPU · 20코어 GPU",
+        "zh-CN": "14 核 CPU · 20 核 GPU",
+      };
+      assert.ok(summary.includes("MacBook Pro · Apple M4 Pro"));
+      assert.ok(summary.includes(coreLabels[language]));
+      assert.ok(summary.includes(`24 GB ${t("macMemory")}`));
+      assert.doesNotMatch(summary, /VRAM|Apple MPS|undefined|null/);
+      const partial = hardware({
+        mac_hardware: { ...macInfo, gpu_cores: null, device_name: null },
+        total_ram_gb: 24, unified_memory_ready: false,
+      });
+      assert.match(partial, /Apple M4 Pro/);
+      assert.ok(partial.includes(coreLabels[language].split(" · ")[0]));
+      assert.ok(partial.includes(t("macPressure")));
+      assert.doesNotMatch(partial, /GPU|undefined|null|· ·/);
+      assert.ok(hardware(undefined).includes(t("detecting")));
+      assert.ok(hardware(null).includes(t("unknown")));
+      assert.ok(!hardware({ total_ram_gb: 0 }).includes("0 GB"));
+      const windows = hardware({ total_ram_gb: 32 }, {
+        mac: false, hardwareTierInfo: {
+          tier_label: "16 GB", detected: true, total_vram_mb: 16384, available_vram_mb: 12288,
+        },
+      });
+      assert.ok(windows.includes(t("tier")));
+      assert.match(windows, /GPU VRAM: 16384 MiB total · 12288 MiB free/);
+      assert.ok(!windows.includes(t("macMemory")));
       const pending = renderPanel(render, PipelineSettings, () => {}, { engines: [], enginesLoaded: false });
       assert.ok(pending.summary.includes(t("macCheckingEngines")));
       assert.ok(!pending.summary.includes(t("macResources")));

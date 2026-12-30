@@ -18,6 +18,27 @@ import { styles, type WorkbenchPageProps } from "./types";
 import type { WorkbenchDraft } from "./useWorkbenchDraft";
 import type { WorkbenchActions } from "./useWorkbenchActions";
 
+function MacHardwareDetails({ resources, t }: Pick<WorkbenchDraft["output"], "resources" | "t">) {
+  const hardware = resources?.mac_hardware;
+  const model = [hardware?.device_name, hardware?.chip_name].filter(Boolean).join(" · ");
+  const coreLabel = (count: number | null | undefined, unit: "CPU" | "GPU") =>
+    count ? `${t("macCores").replace("{count}", String(count))} ${unit}` : null;
+  const cores = [coreLabel(hardware?.cpu_cores, "CPU"), coreLabel(hardware?.gpu_cores, "GPU")]
+    .filter(Boolean).join(" · ");
+  const memory = resources?.total_ram_gb ? `${resources.total_ram_gb} GB ${t("macMemory")}` : null;
+
+  return (
+    <VStack gap={1}>
+      {model && <Text>{model}</Text>}
+      {cores && <Text type="supporting" color="secondary">{cores}</Text>}
+      {memory && <Text type="supporting" color="secondary">{memory}</Text>}
+      {!model && !cores && !memory && (
+        <Text type="supporting" color="secondary">{t(resources === undefined ? "detecting" : "unknown")}</Text>
+      )}
+    </VStack>
+  );
+}
+
 export function ExportSettings({
   privateMode, powerEventsReady, onPrivateModeChange, onOpenEngineSettings, output,
   missingActiveEngines,
@@ -37,26 +58,20 @@ export function ExportSettings({
     applyPreset, lowVram,
   } = output;
   const showVideoOutput = !mac || activeStageOrder.length > 0;
+  const tierHeading = <Heading level={3} accessibilityLevel={2}>{t("tier")}</Heading>;
 
   return (
     <VStack gap={3}>
       {mac ? (
         <VStack gap={2}>
-          <Heading level={3} accessibilityLevel={2}>{t("macTitle")}</Heading>
-          <Text type="supporting" color="secondary">
-            Apple MPS · {t("macMemory")} {resources?.total_ram_gb ? `${resources.total_ram_gb} GB` : t("detecting")}
-          </Text>
+          {tierHeading}
+          <MacHardwareDetails resources={resources} t={t} />
           {resources?.unified_memory_ready === false && <Banner status="warning" title={t("macPressure")} />}
           {macError && macError !== "macCheckingEngines" && <Banner status="warning" title={t(macError)} />}
         </VStack>
       ) : <VStack gap={2}>
         <HStack hAlign="between" vAlign="center">
-          <Heading
-            level={3}
-            accessibilityLevel={2}
-          >
-            {t("tier")}
-          </Heading>
+          {tierHeading}
           <Badge
             label={
               hardwareTierInfo

@@ -445,6 +445,12 @@ export interface JobProgressEvent {
 
 export interface SystemResourcesInfo {
   compute_backend?: "cuda" | "apple_mps";
+  mac_hardware?: {
+    device_name: string | null;
+    chip_name: string | null;
+    cpu_cores: number | null;
+    gpu_cores: number | null;
+  };
   unified_memory_ready?: boolean | null;
   detected: boolean;
   tier: HardwareTier;

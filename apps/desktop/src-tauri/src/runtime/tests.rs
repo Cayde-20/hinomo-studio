@@ -2191,6 +2191,10 @@ async fn detect_hardware_tier_returns_presets_and_safe_fallback() {
     .unwrap();
     let detected = runtime.detect_hardware_tier().await;
     let resources = runtime.get_system_resources().await;
+    assert!(serde_json::to_value(&resources)
+        .unwrap()
+        .get("mac_hardware")
+        .is_none());
     assert_eq!(resources.total_vram_mb, 16384);
     assert_eq!(resources.tier, HardwareTier::Gb16);
     assert!(resources.total_ram_gb > 0);

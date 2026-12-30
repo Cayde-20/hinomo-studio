@@ -126,6 +126,21 @@ fn macos_finder_context() {
         assert_eq!(std::env::var_os("HINOMO_DATA_DIR").as_ref(), Some(&data));
         let app = AppRuntime::initialize_default().unwrap();
         check_fresh_catalog(&app);
+        let resources = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(app.get_system_resources());
+        let hardware = resources.mac_hardware.expect("Mac hardware details");
+        assert!(hardware.device_name.is_some() && hardware.chip_name.is_some());
+        assert!(hardware.cpu_cores.is_some() && hardware.gpu_cores.is_some());
+        assert_eq!(
+            resources.total_ram_gb,
+            unified_memory_bytes().unwrap().div_ceil(1 << 30)
+        );
+        assert_eq!(resources.total_vram_mb, 0);
+        eprintln!(
+            "Hardware tier {hardware:?}, {} GB unified memory",
+            resources.total_ram_gb
+        );
         let tools = app.get_ffmpeg_status();
         assert!(tools.available && !tools.auto_install_supported);
         assert!(tools.supported_codecs.contains(&VideoCodec::H264));
