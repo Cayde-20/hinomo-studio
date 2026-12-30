@@ -1199,6 +1199,17 @@ fn verify_japanese_subtitles(tools: &MediaTools, video: &Path, srt: &Path, soft_
     let sidecar = parse_srt(&std::fs::read_to_string(srt).unwrap()).unwrap();
     assert_eq!(sidecar.cues.len(), 2, "{sidecar:?}");
     assert!(sidecar.cues[0].text.contains("天気") && sidecar.cues[1].text.contains("東京"));
+    verify_subtitle_track(tools, video, srt, soft_mux, "ja", "jpn");
+}
+
+fn verify_subtitle_track(
+    tools: &MediaTools,
+    video: &Path,
+    srt: &Path,
+    soft_mux: bool,
+    language: &str,
+    tag: &str,
+) {
     let probe = Command::new(tools.ffprobe_path())
         .args([
             "-v",
@@ -1225,7 +1236,7 @@ fn verify_japanese_subtitles(tools: &MediaTools, video: &Path, srt: &Path, soft_
         return;
     }
     assert_eq!(tracks[0]["codec_name"], "mov_text");
-    assert_eq!(tracks[0]["tags"]["language"], "jpn");
+    assert_eq!(tracks[0]["tags"]["language"], tag);
     assert_eq!(tracks[0]["disposition"]["forced"], 0);
     let extracted = Command::new(tools.ffmpeg_path())
         .args(["-v", "error", "-nostdin", "-i"])
@@ -1239,6 +1250,7 @@ fn verify_japanese_subtitles(tools: &MediaTools, video: &Path, srt: &Path, soft_
         String::from_utf8_lossy(&extracted.stderr)
     );
     let embedded = parse_srt(std::str::from_utf8(&extracted.stdout).unwrap()).unwrap();
+    let sidecar = parse_srt(&std::fs::read_to_string(srt).unwrap()).unwrap();
     assert_eq!(
         embedded.cues, sidecar.cues,
         "subtitle text or timing changed"
@@ -1250,6 +1262,7 @@ fn verify_japanese_subtitles(tools: &MediaTools, video: &Path, srt: &Path, soft_
         .arg(script)
         .arg(video)
         .arg(srt)
+        .arg(language)
         .status()
         .unwrap()
         .success());
@@ -1281,11 +1294,6 @@ async fn check_japanese_subtitles(stt: &str, soft_mux: bool) {
         .submit_job(unsupported, |_| {})
         .unwrap_err()
         .contains("unsupported STT Engine"));
-    let remote = request(json!({"stt_engine_id":stt,"remote_profile_id":"unused"}));
-    assert!(app
-        .submit_job(remote, |_| {})
-        .unwrap_err()
-        .contains("local Japanese SRT"));
     install_one(&app, stt).await;
     let weights: serde_json::Value = if stt == WHISPERX {
         serde_json::from_str(include_str!(
@@ -1301,6 +1309,11 @@ async fn check_japanese_subtitles(stt: &str, soft_mux: bool) {
     for name in weights.as_object().unwrap().keys() {
         seed_weight(&data, stt, name);
     }
+    let remote = request(json!({"stt_engine_id":stt,"remote_profile_id":"unused"}));
+    assert!(app
+        .submit_job(remote, |_| {})
+        .unwrap_err()
+        .contains("remote Translation Profile not found"));
     let no_video = request(json!({"stt_engine_id":stt, "write_srt":true, "soft_mux":true}));
     assert!(app
         .submit_job(no_video, |_| {})
@@ -1410,6 +1423,188 @@ async fn check_japanese_subtitles(stt: &str, soft_mux: bool) {
     };
     assert!(app.clear_engine_weights(stt.into()).unwrap() > min_size);
     assert!(!engine(&app, stt).weights_ready);
+}
+
+/// The actual HTTP client talks only to a one-shot local OpenAI-compatible fixture.
+fn translation_fixture() -> (String, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let handle = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let mut reader = BufReader::new(&socket);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert!(reader.read_line(&mut headers).unwrap() != 0);
+        }
+        let headers = headers.to_ascii_lowercase();
+        assert!(headers.starts_with("post /v1/chat/completions "));
+        assert!(headers.contains("authorization: bearer test-only-key\r\n"));
+        let size = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap();
+        let mut bytes = vec![0; size.parse().unwrap()];
+        reader.read_exact(&mut bytes).unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["model"], "translation-test");
+        let messages = &payload["messages"];
+        assert!(messages[0]["content"].as_str().unwrap().contains("into ko"));
+        let prompt: serde_json::Value =
+            serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+        let lines: Vec<String> = serde_json::from_value(prompt["lines"].clone()).unwrap();
+        assert!(lines.join(" ").contains("Boston"));
+        let translated = lines
+            .iter()
+            .map(
+                |line| match (line.contains("weather"), line.contains("Boston")) {
+                    (true, true) => "오늘은 날씨가 좋습니다. 내일은 보스턴에 갑니다.",
+                    (true, false) => "오늘은 날씨가 좋습니다.",
+                    (false, true) => "내일은 보스턴에 갑니다.",
+                    _ => panic!("unexpected test transcript"),
+                },
+            )
+            .collect::<Vec<_>>()
+            .join("\n");
+        let response = json!({"choices":[{"message":{"content":translated}}]}).to_string();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",response.len(),response).unwrap();
+        lines
+    });
+    (endpoint, handle)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "Apple Silicon, Samantha voice, cached WhisperX and TSPAN weights, VideoToolbox and AVPlayer"]
+async fn macos_multilingual_subtitles() {
+    use hinomo_desktop::runtime::SaveTranslationProfileInput;
+    use hinomo_runtime::{keyring::MemorySecretStore, translate::OpenAiTransport};
+
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let tools = MediaTools::discover_verified(None, Some(&data)).unwrap().0;
+    let secrets = Arc::new(MemorySecretStore::default());
+    let client = OpenAiTransport::new(secrets.clone(), Duration::from_secs(20)).unwrap();
+    let app = AppRuntime::new_with_services(
+        data.clone(),
+        resolve_engines_dir(),
+        Arc::new(AppleSilicon::default()),
+        Arc::new(GithubUvProvider::new().unwrap()),
+        tools.clone(),
+        None,
+        secrets,
+        Arc::new(client),
+    )
+    .unwrap();
+    let weights: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../engines/stt-whisperx/macos-arm64/weights.json"
+    ))
+    .unwrap();
+    for name in weights.as_object().unwrap().keys() {
+        seed_weight(&data, WHISPERX, name);
+    }
+    seed_weight(&data, TSPAN, "tspan_2x.pth");
+    for id in [TSPAN, WHISPERX] {
+        install_one(&app, id).await;
+    }
+
+    let speech = temp.path().join("en.aiff");
+    let source = temp.path().join("en.mp4");
+    assert!(Command::new("/usr/bin/say")
+        .args(["-v", "Samantha", "-r", "160", "-o"])
+        .arg(&speech)
+        .arg("Today the weather is beautiful. Tomorrow we are going to Boston.")
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(tools.ffmpeg_path())
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-n",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x96:rate=2:duration=5",
+            "-i"
+        ])
+        .arg(&speech)
+        .args([
+            "-t",
+            "5",
+            "-af",
+            "apad",
+            "-c:v",
+            "h264_videotoolbox",
+            "-allow_sw",
+            "0",
+            "-c:a",
+            "aac"
+        ])
+        .arg(&source)
+        .status()
+        .unwrap()
+        .success());
+
+    let (endpoint, server) = translation_fixture();
+    app.save_translation_profile(SaveTranslationProfileInput {
+        id: Some("test-local".into()),
+        name: "local".into(),
+        base_url: endpoint,
+        model: "translation-test".into(),
+        is_local: true,
+        api_key: Some("test-only-key".into()),
+        clear_api_key: false,
+    })
+    .unwrap();
+    let input: SubmitJobInput = serde_json::from_value(json!({
+        "source_path":source, "output_directory":temp.path().join("out"), "private_mode":true,
+        "stages":[{"stage":"upscaling","engine_id":TSPAN,"scale":2,"tile_size":128,"tile_overlap":8}],
+        "subtitle":{"stt_engine_id":WHISPERX,"source_language":"auto","target_language":"ko",
+            "local_only":true,"local_profile_id":"test-local","write_srt":true,
+            "dual_subtitles":true,"soft_mux":true}
+    })).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.submit_job(input, move |e| {
+        let _ = tx.send(e);
+    })
+    .unwrap();
+    let event = terminal(&mut rx).await;
+    assert_eq!(event.state, "completed", "{event:?}");
+    assert_eq!(event.untranslated_count, 0);
+    assert_eq!(event.outputs.len(), 3);
+    let originals = server.join().unwrap();
+    let output = |suffix: &str| {
+        &event
+            .outputs
+            .iter()
+            .find(|o| o.path.to_string_lossy().ends_with(suffix))
+            .unwrap()
+            .path
+    };
+    let subtitles =
+        |suffix: &str| parse_srt(&std::fs::read_to_string(output(suffix)).unwrap()).unwrap();
+    let primary = subtitles(".ko.srt");
+    let dual = subtitles(".dual.srt");
+    assert_eq!(primary.cues.len(), originals.len());
+    assert_eq!(dual.cues.len(), originals.len());
+    for (i, line) in originals.iter().enumerate() {
+        assert_eq!(dual.cues[i].range, primary.cues[i].range);
+        assert_eq!(
+            dual.cues[i].text,
+            format!("{}\n{}", primary.cues[i].text, line)
+        );
+    }
+    assert!(primary.cues.iter().any(|cue| cue.text.contains("보스턴")));
+    assert_eq!(hash(&source, true), hash(output(".mp4"), true));
+    verify_subtitle_track(&tools, output(".mp4"), output(".ko.srt"), true, "ko", "kor");
 }
 
 fn rgb_crop(path: &Path, crop: &str) -> Vec<u8> {

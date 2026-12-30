@@ -686,7 +686,6 @@ function EngineSettingsContent({
           );
         })}
       </List>
-      {!mac && <>
       <Divider />
       <Heading level={4} accessibilityLevel={2} style={sideNavHeading}>
         {t("subtitlesAndTranslation")}
@@ -745,7 +744,6 @@ function EngineSettingsContent({
           }}
         />
       </List>
-      </>}
       <Divider />
       <VStack gap={2} style={sideNavHeading}>
         <Text type="supporting" color="secondary">
@@ -1345,7 +1343,7 @@ function EngineSettingsContent({
         }
       />
 
-      {!mac && <Dialog
+      <Dialog
         isOpen={profileDialogOpen}
         onOpenChange={(open) => {
           if (!open) {
@@ -1443,9 +1441,9 @@ function EngineSettingsContent({
             />
           </HStack>
         </VStack>
-      </Dialog>}
+      </Dialog>
 
-      {!mac && <Dialog
+      <Dialog
         isOpen={dictDialogOpen}
         onOpenChange={(open) => {
           if (!open) setDictDialogOpen(false);
@@ -1543,7 +1541,7 @@ function EngineSettingsContent({
             />
           </HStack>
         </VStack>
-      </Dialog>}
+      </Dialog>
 
       <Dialog
         isOpen={licenseDialogEngine !== null}

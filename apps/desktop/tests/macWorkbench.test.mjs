@@ -23,7 +23,6 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
     const { installCandidates } = await server.ssrLoadModule("/src/lib/engineSettings.ts");
     const { useWorkbenchDraft } = await server.ssrLoadModule("/src/pages/workbench/useWorkbenchDraft.ts");
     const { previewButtonState } = await server.ssrLoadModule("/src/pages/workbench/selectors.ts");
-    const { macSubtitles } = await server.ssrLoadModule("/src/lib/platform.ts");
     const { LanguageContext } = await server.ssrLoadModule("/src/lib/language");
     const { translate } = await server.ssrLoadModule("/src/lib/i18n");
     const props = {
@@ -94,7 +93,7 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
           return null;
         }
         return createElement(component, {
-          ...draft, missingActiveEngines: [], installButton: engine => engine?.id,
+          ...draft, privateMode: values.privateMode, missingActiveEngines: [], installButton: engine => engine?.id,
         });
       }
       const panel = render(Panel, { ...props, ...overrides });
@@ -152,22 +151,36 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
       return { panel, summary, stage, options: draft.upscale.upscaleOptions,
         submission: draft.submission, error: draft.media.getPipelineError() };
     }
-    function renderSubtitles(render, id, { video = false, mux, ...overrides } = {}) {
+    function renderSubtitles(render, id, { video = false, mux, translate = false, localOnly = false,
+      noOutput = false, dual = translate, source, target, ...overrides } = {}) {
       return renderPanel(render, SubtitleSettings, ({ pipeline, subtitles }) => {
         pipeline.handleToggleStage("mosaic_restoration", video);
         subtitles.setSubtitleEnabled(true);
         if (id) subtitles.setSttEngineId(id);
         if (mux !== undefined) subtitles.setSoftMux(mux);
-        // Stale Windows controls must not change Mac jobs, even in developer mode.
-        subtitles.setSourceLanguage("en");
-        subtitles.setTargetLanguage("ko");
-        subtitles.setRemoteProfileId("previous-profile");
-        subtitles.setLocalOnly(false);
-        subtitles.setDualSubtitles(true);
-        subtitles.setWriteSrt(false);
+        if (translate) {
+          subtitles.setSourceLanguage("en");
+          subtitles.setTargetLanguage("ko");
+          subtitles.setRemoteProfileId("previous-profile");
+          subtitles.setLocalProfileId("local");
+          subtitles.setDictionaryName("glossary");
+          subtitles.setLocalOnly(localOnly);
+        }
+        if (source !== undefined) subtitles.setSourceLanguage(source);
+        if (target !== undefined) subtitles.setTargetLanguage(target);
+        subtitles.setDualSubtitles(dual);
+        subtitles.setWriteSrt(!noOutput);
         subtitles.setDryRunStt(true);
       }, { privateMode: true, ...overrides });
     }
+    const defaultSpeech = {
+      stt_engine_id: "stt-kotoba-whisper", source_language: "ja", target_language: "ko",
+      dry_run_stt: false, remote_profile_id: null, local_profile_id: null, local_only: false,
+      local_required_vram_mb: 2048, dictionary_name: null, write_srt: true, dual_subtitles: false,
+      soft_mux: false, approve_private_remote: false, approved_private_remote_origin: null,
+      private_remote_approval_id: null,
+    };
+    const multilingual = { ...defaultSpeech, stt_engine_id: "stt-whisperx", source_language: "auto" };
     for (const language of ["en", "ko", "zh-CN"]) {
       const t = key => translate(language, key);
       const markup = (component, values = props) => renderToStaticMarkup(
@@ -178,8 +191,8 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
       const muxInput = ({ draft }) => {
         const html = markup(SubtitleSettings, { subtitles: draft.subtitles, installButton: () => null });
         const switches = html.match(/<input\b[^>]*role="switch"[^>]*>/g);
-        assert.equal(switches?.length, 2);
-        return switches[1];
+        assert.ok(switches.length >= 5);
+        return switches.at(-1);
       };
       const workbench = render(Workbench);
       const settings = render(Settings);
@@ -248,13 +261,14 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
       assert.match(settings, /FlashVSR\+ Turbo/);
       assert.match(settings, /Kotoba-Whisper v2\.0/);
       assert.match(settings, /WhisperX large-v3/);
-      assert.ok(workbench.includes(t("subtitles")));
+      assert.ok(settings.includes(t("profile")));
+      assert.ok(settings.includes(t("dictionary")));
       const kotoba = renderSubtitles(render);
       assert.match(kotoba.panel, /stt-kotoba-whisper/);
       assert.match(kotoba.panel, /1\.5\s*GB/);
       assert.match(kotoba.summary, /Kotoba-Whisper v2\.0/);
       assert.ok(kotoba.summary.includes(t("macSrtOnly")));
-      assert.deepEqual(kotoba.draft.submission.buildSubtitle(), macSubtitles());
+      assert.deepEqual(kotoba.draft.submission.buildSubtitle(), defaultSpeech);
       const speech = renderSubtitles(render, "stt-whisperx", { mux: true });
       assert.equal(speech.draft.previewActions.needsVideoStage, true);
       assert.deepEqual(previewButtonState(false, false, speech.draft.preview.needsVideoStage),
@@ -267,8 +281,8 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
       assert.ok(speech.summary.includes(t("macSrtOnly")));
       assert.ok(!speech.summary.includes(t("passthrough")));
       assert.doesNotMatch(speech.panel + speech.summary, /1\.5\s*GB|stt-kotoba-whisper|CPU|faster-whisper|CUDA|NVENC|silero-vad/);
-      for (const label of ["sourceLang", "targetLang", "remoteProfile", "dualSubtitles", "writeSrt"]) {
-        assert.ok(!speech.panel.includes(t(label)));
+      for (const label of ["sourceLang", "targetLang", "remoteProfile", "localProfile", "termDict", "dualSubtitles", "writeSrt"]) {
+        assert.ok(speech.panel.includes(t(label)), label);
       }
       assert.deepEqual(speech.draft.subtitles.macSpeechOptions, [
         { value: "stt-kotoba-whisper", label: "Kotoba-Whisper v2.0" },
@@ -277,7 +291,30 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
       assert.deepEqual(speech.draft.media.activeEngines.map(e => e.id), ["stt-whisperx"]);
       assert.equal(speech.draft.media.getPipelineError(), null);
       assert.equal(speech.draft.submission.privateRemote, false);
-      assert.deepEqual(speech.draft.submission.buildSubtitle(), macSubtitles("stt-whisperx"));
+      assert.deepEqual(speech.draft.submission.buildSubtitle(), multilingual);
+      const translated = renderSubtitles(render, "stt-whisperx", { translate: true });
+      assert.ok(translated.panel.includes(t("approveRemoteOnce")));
+      assert.equal(translated.draft.submission.privateRemote, true);
+      const translationJob = {
+        ...multilingual, source_language: "en", remote_profile_id: "previous-profile",
+        local_profile_id: "local", dictionary_name: "glossary", dual_subtitles: true,
+      };
+      assert.deepEqual(translated.draft.submission.buildSubtitle(), translationJob);
+      const local = renderSubtitles(render, "stt-whisperx", { translate: true, localOnly: true, noOutput: true });
+      assert.deepEqual(local.draft.submission.buildSubtitle(), {
+        ...translationJob, local_only: true, remote_profile_id: null, write_srt: false,
+      });
+      assert.equal(local.draft.media.getPipelineError(), null);
+      assert.equal(local.draft.submission.privateRemote, false);
+      assert.ok(!local.panel.includes(t("approveRemoteOnce")));
+      assert.equal(renderSubtitles(render, undefined, { translate: true }).draft.submission.buildSubtitle().source_language, "ja");
+      assert.equal(renderSubtitles(render, undefined, { noOutput: true }).draft.media.getPipelineError(), "chooseSubtitleOutput");
+      assert.equal(renderSubtitles(render, undefined, { dual: true }).draft.media.getPipelineError(), "dualNeedsTranslation");
+      const invalid = renderSubtitles(render, "stt-whisperx", { video: true, source: "en-us" });
+      assert.equal(invalid.draft.media.getPipelineError(), "chooseSpeechLanguage");
+      assert.equal(invalid.draft.media.getPipelineError("preview"), null);
+      assert.equal(renderSubtitles(render, "stt-whisperx", { target: "" }).draft.media.getPipelineError(), null);
+      assert.equal(renderSubtitles(render, "stt-whisperx", { target: "", translate: true }).draft.media.getPipelineError(), "chooseTranslationLanguage");
       assert.ok(speech.panel.includes(t("macSoftMux")));
       assert.ok(speech.panel.includes(t("softMuxDisabledDesc")));
       assert.match(muxInput(speech), /aria-disabled="true"/);
@@ -289,11 +326,11 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
       assert.deepEqual(previewButtonState(false, false, videoDefault.draft.preview.needsVideoStage),
         { disabled: false, reason: undefined });
       assert.doesNotMatch(muxInput(videoDefault), /aria-disabled="true"|\schecked\b/);
-      assert.deepEqual(videoDefault.draft.submission.buildSubtitle(), macSubtitles());
+      assert.deepEqual(videoDefault.draft.submission.buildSubtitle(), defaultSpeech);
       const muxed = renderSubtitles(render, "stt-whisperx", { video: true, mux: true });
       assert.ok(muxed.panel.includes(t("macSoftMuxDesc")));
       assert.match(muxInput(muxed), /\schecked\b/);
-      assert.deepEqual(muxed.draft.submission.buildSubtitle(), macSubtitles("stt-whisperx", true));
+      assert.deepEqual(muxed.draft.submission.buildSubtitle(), { ...multilingual, soft_mux: true });
       assert.match(settings, /Apple MPS/);
       assert.ok(settings.includes(t("engineEnvironment")));
       const help = render(Help);
@@ -418,14 +455,14 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
         const noWhisperX = renderSubtitles(render, "stt-whisperx", {
           engines: props.engines.filter(engine => engine.id !== "stt-whisperx"),
         });
-        assert.doesNotMatch(noWhisperX.panel + noWhisperX.summary, /WhisperX|4\.4\s*GB/);
-        assert.deepEqual(noWhisperX.draft.submission.buildSubtitle(), macSubtitles());
+        assert.doesNotMatch(noWhisperX.panel + noWhisperX.summary, /stt-whisperx|4\.4\s*GB/);
+        assert.deepEqual(noWhisperX.draft.submission.buildSubtitle(), defaultSpeech);
         const noMpsSpeech = renderSubtitles(render, "stt-whisperx", {
           engines: props.engines.map(e => e.stage === "speech_recognition" ? { ...e, compute_backend: "cuda" } : e),
         });
         assert.deepEqual(noMpsSpeech.draft.subtitles.macSpeechOptions, []);
         assert.equal(noMpsSpeech.draft.media.getPipelineError(), "macResources");
-        const windowsSpeech = renderSubtitles(render, "stt-whisperx", { mac: false, privateMode: false, mux: true });
+        const windowsSpeech = renderSubtitles(render, "stt-whisperx", { mac: false, video: true, privateMode: false, mux: true, translate: true });
         assert.equal(windowsSpeech.draft.preview.needsVideoStage, false);
         assert.ok(windowsSpeech.panel.includes(t("sourceLang")));
         assert.ok(windowsSpeech.panel.includes(t("targetLang")));

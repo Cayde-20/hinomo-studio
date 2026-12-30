@@ -24,7 +24,7 @@
 | SeedVR2 7B | 의존성 및 장치 확인 | 3B와 같은 패키지로 MPS 선택까지 확인했다. 가중치만 약 17GB이며 실제 추론은 미검증 |
 | NVIDIA RTX Video SDK | 대상 하드웨어 없음 | Windows용 BYOB 항목이다. 원본에 실행 어댑터가 없고 Apple GPU에서 RTX SDK를 사용할 수 없다. |
 | Kotoba-Whisper | 앱 통과 | [공식 v2.0 모델](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0)과 Transformers로 일본어 원문 SRT와 MP4의 선택형 자막 트랙을 생성했다. Windows는 기존 faster-whisper를 사용한다. |
-| WhisperX | 앱 통과 | [Silero VAD, large-v3 전사와 일본어 Wav2Vec2 정렬](MACOS-WHISPERX.md)을 MPS에서 실행했다. 일본어 원문 SRT와 MP4 자막의 문구·시각이 일치했다. 화자 분리는 제외했다. |
+| WhisperX | 앱 통과 | [Silero VAD, large-v3 전사와 일본어 Wav2Vec2 정렬](MACOS-WHISPERX.md)을 MPS에서 실행했다. 일본어 원문 SRT와 MP4 자막의 문구·시각이 일치했다. 영어·한국어·중국어도 large-v3의 단어별 시간 정보를 사용해 인식했다. 화자 분리는 제외했다. |
 
 ## 실제 앱 창에서 확인한 작업
 

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { translations } from "../i18n.ts";
 import {
-  defaultEnabled, exportCodecs, isMacBackend, macEnabled, macExperimentHint, macSubtitles, macVideoError, needsMacH264,
+  defaultEnabled, exportCodecs, isMacBackend, macEnabled, macExperimentHint, macVideoError, needsMacH264,
 } from "../platform.ts";
 import type { EngineCatalogItem, FfmpegStatus } from "../types.ts";
 
@@ -37,18 +37,7 @@ test("Mac exports require a successful hardware probe for each codec", () => {
   assert.deepEqual(exportCodecs(false, null), ["hevc", "av1", "h264"]);
 });
 
-test("Japanese SRT output stays local and a standalone job can run without a video encoder", () => {
-  assert.equal(macSubtitles().stt_engine_id, "stt-kotoba-whisper");
-  for (const id of ["stt-kotoba-whisper", "stt-whisperx"] as const) {
-    assert.deepEqual(macSubtitles(id), {
-      stt_engine_id: id, source_language: "ja", target_language: "ja",
-      local_only: true, write_srt: true, dual_subtitles: false, soft_mux: false, dry_run_stt: false,
-      remote_profile_id: null, local_profile_id: null, local_required_vram_mb: 0,
-      dictionary_name: null, approve_private_remote: false, approved_private_remote_origin: null,
-      private_remote_approval_id: null,
-    });
-    assert.deepEqual(macSubtitles(id, true), { ...macSubtitles(id), soft_mux: true });
-  }
+test("Mac subtitle-only jobs need an available engine but no video encoder", () => {
   assert.equal(macVideoError(null, [engine], false, false), null);
   assert.equal(macVideoError(null, [{ ...engine, unavailable_reason: "metal_unavailable" }], false, false), "macMetalMissing");
   assert.equal(macVideoError(null, [engine], false, true), "macFfmpeg");

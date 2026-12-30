@@ -84,8 +84,11 @@ def parse_request(spec):
         _invalid("params.model_id must be a non-empty string")
     model_id = model_id.strip()
     if APPLE:
-        if (model_id, language, compute_type) != ("large-v3", "ja", "float16"):
-            raise EngineFailure("UNSUPPORTED", "Apple WhisperX requires Japanese large-v3 FP16")
+        language = language.lower()
+        if not re.fullmatch(r"[a-z]{2,3}|auto", language):
+            _invalid("Use a Whisper language code or auto")
+        if (model_id, compute_type) != ("large-v3", "float16"):
+            raise EngineFailure("UNSUPPORTED", "Apple WhisperX requires large-v3 FP16")
         if diarize or vad_method != "silero":
             raise EngineFailure("UNSUPPORTED", "Apple WhisperX requires Silero VAD without diarization")
         if type(params.get("allow_download", True)) is not bool:
@@ -392,9 +395,10 @@ def run(session, request):
             from whisperx_mps import transcribe
 
             audio = extract_mono_audio(av, numpy, request["source"], request["clip_range"])
-            cues = transcribe(session, request, audio, EngineFailure)
-            if cues is not None and not session.cancelled.is_set():
-                write_track_json(request["output"], request["language"], cues)
+            track = transcribe(session, request, audio, EngineFailure)
+            if track is not None and not session.cancelled.is_set():
+                language, cues = track
+                write_track_json(request["output"], language, cues)
                 finished = True
         else:
             finished = run_whisperx(session, request, av, numpy)

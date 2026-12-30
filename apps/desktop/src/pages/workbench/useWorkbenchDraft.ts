@@ -1,5 +1,5 @@
 import { useTranslation } from "../../lib/language";
-import { defaultEnabled, macEnabled, exportCodecs, macSubtitles, macVideoError, needsMacH264 } from "../../lib/platform";
+import { defaultEnabled, macEnabled, exportCodecs, macVideoError, needsMacH264 } from "../../lib/platform";
 import { clampTimecode, clipTime, parseTimecode, formatTimecode } from "../../lib/timecode";
 import { painterPreset, recommendPreset, type PresetGoal } from "../../lib/hardwarePresets";
 import { readPreferences, outputDirectoryBinding, updatePreferences, saveMaskPreset, deleteMaskPreset } from "../../lib/preferences";
@@ -229,10 +229,10 @@ export function useWorkbenchDraft({
   const sttEngineId = mac && !macSpeechOptions.some(option => option.value === chosenStt)
     ? macSpeechOptions[0]?.value ?? "stt-kotoba-whisper" : chosenStt;
   const sttLabel = mac ? engineName(sttEngineId) : sttEngineId;
-  const [userSourceLanguage, setSourceLanguage] = useState("ja");
-  const [userTargetLanguage, setTargetLanguage] = useState("ko");
-  const sourceLanguage = mac ? "ja" : userSourceLanguage;
-  const targetLanguage = mac ? "ja" : userTargetLanguage;
+  const [userSourceLanguage, setSourceLanguage] = useState<string | null>(null);
+  const [targetLanguage, setTargetLanguage] = useState("ko");
+  const sourceLanguage = mac && sttEngineId === "stt-kotoba-whisper"
+    ? "ja" : userSourceLanguage ?? (mac ? "auto" : "ja");
   const [dryRunStt, setDryRunStt] = useState(false);
   const [remoteProfileId, setRemoteProfileId] = useState("");
   const [localProfileId, setLocalProfileId] = useState("");
@@ -243,7 +243,7 @@ export function useWorkbenchDraft({
   const [softMux, setSoftMux] = useState(false);
   const [remoteApproval, setRemoteApproval] = useState<RemoteApproval | null>(null);
   const remoteOrigin = httpsOrigin(translationProfiles.find(p => p.id === remoteProfileId && !p.is_local)?.base_url ?? "");
-  const privateRemote = !mac && privateMode && subtitleEnabled && !localOnly && !!remoteProfileId;
+  const privateRemote = privateMode && subtitleEnabled && !localOnly && !!remoteProfileId;
   const approval = privateRemote && isVisible
     ? approvedFor(remoteApproval, remoteProfileId, remoteOrigin, batch.length ? batch : [sourcePath.trim()])
     : null;
@@ -905,12 +905,12 @@ export function useWorkbenchDraft({
   const muxWithVideo = softMux && activeStageOrder.length > 0;
   const needsVideoStage = mac && activeStageOrder.length === 0;
   const buildSubtitle = (): SubtitleJobInput | null => subtitleEnabled
-    ? mac ? macSubtitles(sttEngineId, muxWithVideo) : {
+    ? {
         stt_engine_id: sttEngineId,
         source_language: sourceLanguage.trim(),
         target_language: targetLanguage.trim(),
-        dry_run_stt: dryRunStt,
-        remote_profile_id: remoteProfileId || null,
+        dry_run_stt: !mac && dryRunStt,
+        remote_profile_id: mac && localOnly ? null : remoteProfileId || null,
         local_profile_id: localProfileId || null,
         local_only: localOnly,
         local_required_vram_mb: 2048,
@@ -940,11 +940,23 @@ export function useWorkbenchDraft({
   const macError = initialCheck ?? (missingMacWatermark || missingMacMosaic || missingMacUpscaler || missingMacSpeech
     ? "macResources" as const
     : mac ? macVideoError(ffmpegStatus, activeEngines, needsH264, activeStageOrder.length > 0) : null);
-  const getPipelineError = () => macError ?? pipelineError({
-    useClipRange, durationMs, activeStageOrder, subtitleEnabled, isPainter, detection,
-    autoDetect, keepZones, maskRegions, clipStartMs, clipEndMs,
-    watermarkEnabled: enabledStages.watermark_removal,
-  });
+  const subtitleError = () => {
+    if (!subtitleEnabled) return null;
+    if (!sourceLanguage.trim() || (mac && !/^(auto|[a-z]{2,3})$/i.test(sourceLanguage.trim()))) {
+      return "chooseSpeechLanguage" as const;
+    }
+    const translating = !!localProfileId || (!localOnly && !!remoteProfileId);
+    if ((!mac || translating) && !targetLanguage.trim()) return "chooseTranslationLanguage" as const;
+    if (mac && !writeSrt && !dualSubtitles && !muxWithVideo) return "chooseSubtitleOutput" as const;
+    if (mac && dualSubtitles && !translating) return "dualNeedsTranslation" as const;
+    return null;
+  };
+  const getPipelineError = (action: "job" | "preview" = "job") =>
+    macError ?? (action === "job" ? subtitleError() : null) ?? pipelineError({
+      useClipRange, durationMs, activeStageOrder, subtitleEnabled, isPainter, detection,
+      autoDetect, keepZones, maskRegions, clipStartMs, clipEndMs,
+      watermarkEnabled: enabledStages.watermark_removal,
+    });
 
   const stageOptions = {
     hardware_tier: mac ? null : hardwareTierInfo?.tier ?? null,
@@ -1052,7 +1064,7 @@ export function useWorkbenchDraft({
     },
     submission: {
       batch, endText, sameAsSource, outputDirectory, checkpointMode, codec, activeStageOrder,
-      subtitleEnabled, sttLabel, sourceLanguage, targetLanguage, buildSubtitle,
+      subtitleEnabled, sttLabel, buildSubtitle,
       privateRemote, setRemoteApproval, enabledStages, watermarkEngineId, mosaicEngineId, upscaleEngineId,
       diffuChunkFrames: macDiffu ? macDiffuSettings.chunk_frames : diffuChunkFrames,
       diffuMaxImgSize: macDiffu ? macDiffuSettings.max_img_size : diffuMaxImgSize,

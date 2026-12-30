@@ -1,4 +1,4 @@
-// Check a short Japanese subtitle export against Hinomo's sidecar, without opening a window.
+// Check a short subtitle export against Hinomo's sidecar, without opening a window.
 // xcrun swift scripts/check-macos-subtitles.swift video.mp4 video.ja.srt
 import AVFoundation
 import CoreVideo
@@ -73,15 +73,16 @@ final class Receiver: NSObject, AVPlayerItemLegibleOutputPushDelegate,
     }
 }
 
-guard CommandLine.arguments.count == 3 else {
-    fail("pass an MP4 and its Japanese SRT")
+guard (3...4).contains(CommandLine.arguments.count) else {
+    fail("pass an MP4, its SRT and optionally a language code (default ja)")
 }
+let language = CommandLine.arguments.count == 4 ? CommandLine.arguments[3] : "ja"
 let cues = try readCues(CommandLine.arguments[2])
 let asset = AVURLAsset(url: URL(fileURLWithPath: CommandLine.arguments[1]))
 guard let group = try await asset.loadMediaSelectionGroup(for: .legible),
-      let option = group.options.first(where: { $0.extendedLanguageTag?.split(separator: "-").first == "ja" }),
+      let option = group.options.first(where: { $0.extendedLanguageTag?.split(separator: "-").first.map(String.init) == language }),
       let video = try await asset.loadTracks(withMediaType: .video).first else {
-    fail("missing selectable Japanese subtitles or video")
+    fail("missing selectable \(language) subtitles or video")
 }
 let duration = try await asset.load(.duration).seconds
 let size = try await video.load(.naturalSize)
@@ -124,4 +125,4 @@ for (index, cue) in cues.enumerated() {
         fail("cue \(index + 1) text, end time or rendered image differs")
     }
 }
-print("AVPlayer rendered \(cues.count) Japanese cues matching the SRT text and timings.")
+print("AVPlayer rendered \(cues.count) \(language) cues matching the SRT text and timings.")

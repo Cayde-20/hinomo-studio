@@ -1,4 +1,4 @@
-"""Japanese WhisperX using the CTranslate2, Silero and wav2vec2 MPS backends."""
+"""Multilingual WhisperX with offline MPS inference and Japanese Wav2Vec2 alignment."""
 
 import json
 import logging
@@ -117,13 +117,55 @@ def make_vad(torch, device, failure, progress):
     return LocalSilero()
 
 
-def _recognize(session, torch, device, root, audio, failure):
+def _speech_windows(speech, max_seconds):
+    # Keep short pauses for context. Decoding across long gaps can move the
+    # next cue into the silence even when Silero found the correct onset.
+    windows = []
+    for region in speech:
+        if (windows and region.start - windows[-1][1] <= 1.0
+                and region.end - windows[-1][0] <= max_seconds):
+            windows[-1] = (windows[-1][0], region.end)
+        else:
+            windows.append((region.start, region.end))
+    return windows
+
+
+def _timed_segments(session, model, vad, audio, language):
+    # WhisperX's batched decoder disables timestamps. Use the same loaded
+    # large-v3 model's native word alignment outside the Japanese CTC path.
+    speech = vad({"waveform": vad.preprocess_audio(audio), "sample_rate": SAMPLE_RATE})
+    chunks = _speech_windows(speech, vad.chunk_size)
+    progress = _progress(session, 100, "transcribing audio")
+    segments = []
+    for i, (start, end) in enumerate(chunks):
+        _check_cancel(session)
+        first = round(start * SAMPLE_RATE)
+        last = round(end * SAMPLE_RATE)
+        decoded, _ = model.transcribe(
+            audio[first:last], language=language, word_timestamps=True,
+            condition_on_previous_text=False, vad_filter=False,
+        )
+        for segment in decoded:
+            _check_cancel(session)
+            if segment.text.strip():
+                segments.append({
+                    "start": first / SAMPLE_RATE + segment.start,
+                    "end": min(last / SAMPLE_RATE, first / SAMPLE_RATE + segment.end),
+                    "text": segment.text,
+                })
+        progress(100 * (i + 1) / len(chunks))
+    progress(100)
+    return segments
+
+
+def _recognize(session, torch, device, root, audio, language, failure):
     import whisperx
 
     vad = make_vad(torch, device, failure, _progress(session, 0, "detecting speech"))
     _check_cancel(session)
     pipeline = whisperx.load_model(
-        str(root / "asr"), device="mps", compute_type="float16", language="ja",
+        str(root / "asr"), device="mps", compute_type="float16",
+        language="ja" if language == "ja" else None,
         local_files_only=True, vad_model=vad,
     )
     runtime = pipeline.model.model
@@ -131,11 +173,17 @@ def _recognize(session, torch, device, root, audio, failure):
         raise failure("UNSUPPORTED", "CTranslate2 did not load Whisper large-v3 on Apple MPS in FP16")
     _check_cancel(session)
     with torch.inference_mode():
+        if language == "auto":
+            language = pipeline.detect_language(audio)
+        if language not in pipeline.model.supported_languages:
+            raise failure("INVALID_INPUT", "Unsupported Whisper language code")
+        if language != "ja":
+            return language, _timed_segments(session, pipeline.model, vad, audio, language)
         result = pipeline.transcribe(
             audio, language="ja", batch_size=1, num_workers=0,
             progress_callback=_progress(session, 100, "transcribing audio"),
         )
-    return [s for s in result["segments"] if s["text"].strip()]
+    return language, [s for s in result["segments"] if s["text"].strip()]
 
 
 class _JapaneseSentences:
@@ -250,9 +298,9 @@ def transcribe(session, request, audio, failure):
             raise failure("UNSUPPORTED", "CTranslate2 MPS requires FP16 support")
         session.progress(0, 300, "loading model")
         root = _prepare(session, request, failure)
-        segments = _recognize(session, torch, device, root, audio, failure)
+        language, segments = _recognize(session, torch, device, root, audio, request["language"], failure)
         _check_cancel(session)
-        if segments:
+        if segments and language == "ja":
             session.progress(200, 300, "aligning subtitle timestamps")
             segments = _align(session, device, root, audio, segments, failure)
             _check_cancel(session)
@@ -262,7 +310,7 @@ def transcribe(session, request, audio, failure):
             duration = min(duration, clip["end_ms"] - clip["start_ms"])
         cues = _cues(segments, duration, failure)
         session.progress(300, 300, "transcribing and aligning audio")
-        return cues
+        return language, cues
     except _Cancelled:
         return None
     except ImportError as error:

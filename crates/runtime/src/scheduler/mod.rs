@@ -864,12 +864,11 @@ impl SchedulerInner {
                     .stages
                     .iter()
                     .any(|stage| stage.params.contains_key(CHECKPOINT_PARAM))
-                || request.stt_translation.is_some()
                 || request.translation.is_some()
                 || request.subtitle_output.as_ref().is_some_and(|opts| {
                     request.stt.is_none()
-                        || opts.dual_subtitles
-                        || !opts.write_srt
+                        || !(opts.write_srt || opts.dual_subtitles || opts.soft_mux)
+                        || (opts.dual_subtitles && request.stt_translation.is_none())
                         || (opts.soft_mux
                             && (request.stages.is_empty() || options.final_encode.is_none()))
                 }))

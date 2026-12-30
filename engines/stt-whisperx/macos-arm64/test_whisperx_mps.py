@@ -71,7 +71,7 @@ class MacWhisperXTests(unittest.TestCase):
     def test_only_supported_mac_options_reach_the_models(self):
         self.assertEqual(self.request["device"], "mps")
         for key, val in (("device", "cpu"), ("device", "cuda"), ("compute_type", "int8"),
-                         ("diarize", True), ("language", "en"), ("vad_method", "pyannote"),
+                         ("diarize", True), ("language", "English"), ("vad_method", "pyannote"),
                          ("model_id", "other"), ("model_path", "external"), ("allow_download", 1)):
             with self.subTest(key=key), self.assertRaises(self.failure):
                 self.engine.parse_request({**self.spec, "params": {key: val}})
@@ -79,6 +79,61 @@ class MacWhisperXTests(unittest.TestCase):
         choices = dict(device="cpu", language="en", model_id="small", vad_method="pyannote")
         parsed = legacy.parse_request({**self.spec, "params": choices})
         self.assertEqual({k: parsed[k] for k in choices}, choices)
+
+    def test_mps_language_codes_and_auto(self):
+        for code in ("en", "KO", "zh", "de", "yue", "auto"):
+            parsed = self.engine.parse_request({**self.spec, "params": {"language": code}})
+            self.assertEqual(parsed["language"], code.lower())
+        for code in ("../en", "e1", "ja,en", "auto!", "", None):
+            with self.assertRaises(self.failure):
+                self.engine.parse_request({**self.spec, "params": {"language": code}})
+
+    def test_speech_windows_preserve_long_pauses_and_limit_context(self):
+        regions = [SimpleNamespace(start=a, end=b) for a, b in (
+            (0, 3.4), (16, 17), (17.2, 19.5), (33.5, 53), (53.1, 64),
+        )]
+        self.assertEqual(wx._speech_windows(regions, 30), [
+            (0, 3.4), (16, 19.5), (33.5, 53), (53.1, 64),
+        ])
+
+    def test_native_timing_uses_speech_offsets_and_the_detected_language(self):
+        self.fixtures()
+        self.request.update(language="auto", clip_range={"start_ms": 4000, "end_ms": 4800})
+        runtime = SimpleNamespace(device="mps", compute_type="float16")
+        model = Mock(model=runtime, supported_languages=["ko", "ja"])
+        pipeline = Mock(model=model)
+        pipeline.detect_language.return_value = "ko"
+        vad = Mock(chunk_size=0.5, return_value=[
+            SimpleNamespace(start=0.10, end=0.40), SimpleNamespace(start=0.60, end=0.95),
+        ])
+        model.transcribe.return_value = ([SimpleNamespace(start=0.02, end=0.5, text=" 안녕하세요 ")], None)
+        with patch.dict(sys.modules, whisperx=SimpleNamespace(load_model=Mock(return_value=pipeline))), \
+                patch.object(wx, "make_vad", return_value=vad), patch.object(wx, "_align") as align:
+            language, cues = self.run_adapter()
+            self.assertEqual(language, "ko")
+            self.assertEqual(cues, [
+                {"start_ms": 120, "end_ms": 400, "text": "안녕하세요"},
+                {"start_ms": 620, "end_ms": 800, "text": "안녕하세요"},
+            ])
+            align.assert_not_called()
+            self.assertEqual([len(c.args[0]) for c in model.transcribe.call_args_list], [4800, 5600])
+            self.assertTrue(all(c.kwargs["language"] == "ko" and c.kwargs["word_timestamps"]
+                                for c in model.transcribe.call_args_list))
+            self.request["language"] = "zz"
+            with self.assertRaisesRegex(self.failure, "language code"):
+                self.run_adapter()
+            self.assertEqual(pipeline.detect_language.call_count, 1)
+            self.fetch.assert_not_called()
+
+    def test_native_timing_stops_on_cancellation_and_handles_silence(self):
+        model, vad = Mock(), Mock(chunk_size=30, return_value=[])
+        self.assertEqual(wx._timed_segments(self.session, model, vad, self.audio, "en"), [])
+        model.transcribe.assert_not_called()
+        vad.return_value = [SimpleNamespace(start=0.0, end=1.0)]
+        self.session.cancelled.set()
+        with self.assertRaises(wx._Cancelled):
+            wx._timed_segments(self.session, model, vad, self.audio, "en")
+        model.transcribe.assert_not_called()
 
     def test_private_and_offline_jobs_never_fetch(self):
         for private, allow, offline in ((True, True, "0"), (False, False, "0"), (False, True, "1")):
@@ -168,7 +223,7 @@ class MacWhisperXTests(unittest.TestCase):
     def test_ct2_device_and_alignment_are_mandatory(self):
         self.fixtures()
         runtime = SimpleNamespace(device="cpu", compute_type="float16")
-        pipeline = Mock(model=SimpleNamespace(model=runtime))
+        pipeline = Mock(model=SimpleNamespace(model=runtime, supported_languages=["ja"]))
         load = Mock(return_value=pipeline)
         vad = Mock()
         segments = [{"start": 0, "end": 1, "text": "テスト"}]
@@ -181,7 +236,7 @@ class MacWhisperXTests(unittest.TestCase):
             runtime.device = "mps"
             align.return_value = [{"start": 0.1, "end": 0.85, "text": "テスト"}]
             self.request.update(clip_range=dict(start_ms=200, end_ms=950))
-            self.assertEqual(self.run_adapter(), [{"start_ms": 100, "end_ms": 750, "text": "テスト"}])
+            self.assertEqual(self.run_adapter(), ("ja", [{"start_ms": 100, "end_ms": 750, "text": "テスト"}]))
             load.assert_called_with(str(self.root / "asr"), device="mps", compute_type="float16",
                                     language="ja", local_files_only=True, vad_model=vad)
             self.assertEqual(align.call_args.args[4], segments)

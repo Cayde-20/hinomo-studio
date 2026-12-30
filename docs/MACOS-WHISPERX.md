@@ -2,6 +2,24 @@
 
 **실제 앱 창에서 WhisperX로 일본어 자막을 생성하고 MP4와 별도 SRT로 내보냈다.** M4 Pro 24GB, macOS 27.3.1 arm64에서 MPS 전사와 정렬을 확인했다. 한 건의 합성 음성을 사용했으므로 실제 대화의 인식률이나 단어별 타임스탬프 정확도는 평가하지 않았다.
 
+## 다국어 음성 인식
+
+작업대의 원본 언어를 `auto`로 두면 large-v3가 오디오 앞부분에서 언어를 한 번 감지한다. 여러 언어가 섞인 영상에는 주된 언어의 코드를 직접 지정할 수 있다. 자막 데이터에는 감지한 코드를 기록한다.
+
+- 일본어는 아래의 Wav2Vec2 정렬과 문장 경계 보정을 적용한다.
+- 다른 언어는 Silero가 찾은 음성 구간을 최대 30초로 묶되 1초가 넘는 무음이 있으면 나눈다. WhisperX에 로드된 large-v3로 각 묶음을 전사하고 단어별 시간 정보를 사용해 자막의 시작과 끝을 구한다. 각 묶음의 원래 위치를 더하고 선택 구간 길이로 제한한다. 언어별 정렬 모델을 추가로 받지 않는다.
+- M4 Pro에서 약 4초의 합성 음성으로 영어·중국어 직접 지정, 한국어·일본어 자동 감지를 확인했다. 네 경우에 모두 예상 문구가 들어 있었고 자막 구간이 겹치거나 오디오 길이를 넘지 않았다. 이 검사는 긴 대화나 번역 품질을 평가하지 않는다.
+
+37.25초짜리 영어 샘플은 0초, 16초, 33.5초에 같은 음성을 배치했다. 각 구간의 첫 자막이 0초, 15.970초, 33.506초에 시작했다. 31초부터 잘라서 인식했을 때 마지막 구간의 첫 자막은 잘라낸 영상의 2.498초에 시작했다.
+
+## 번역과 이중 자막 검증
+
+[번역과 이중 자막](MACOS.md#자막-생성-및-번역)은 음성 인식 후 앱의 공용 번역 단계에서 처리한다. 엔진에는 번역 키를 전달하지 않는다.
+
+[실기 검사](../apps/desktop/src-tauri/tests/macos_mps.rs)의 `macos_multilingual_subtitles`는 영어 합성 음성을 자동 감지하고 앱의 HTTP 클라이언트로 로컬 모의 서버에 번역을 요청한다. TSPAN 2배 확대 후 AVPlayer에서 한국어 자막 두 개의 문구·표시 시각이 `.ko.srt`와 일치했다. `.dual.srt`에는 같은 시각에 한국어 번역문과 영어 원문이 차례로 들어갔다. 원본과 출력의 AAC 패킷 해시도 일치했다.
+
+[작업 대기열 검사](../apps/desktop/src-tauri/src/runtime/tests/apple_subtitles.rs)는 원격 응답을 모의해 원격 번역, 로컬 재시도, 비공개 모드의 작업별 승인과 재사용 차단을 확인한다. 외부 서비스에 실제 자막이나 API 키를 보내지 않는다. 번역 품질과 각 서비스의 호환성은 별도 검증이 필요하다.
+
 ## 앱에서 내보낸 자막과 재생 결과
 
 [엔진별 이용 조건에 동의하고 앱에서 Python 환경을 새로 설치](MACOS-MODELS.md)했다. 가중치는 사전 검증한 로컬 캐시를 재사용했다. ProPainterX → [Lada](MACOS-LADA.md) 영상 처리와 WhisperX를 함께 선택하고 **MP4에 자막 트랙 포함**을 켰다. 160×96, 2fps, 5초 영상이 VideoToolbox 하드웨어 H.264로 저장됐다. 원본과 출력의 AAC 패킷 해시가 일치했다.
@@ -44,7 +62,7 @@ PyAV 디코딩과 리샘플링, 음향 특성 추출, 구간 병합, 정렬 경�
 
 ## 실행 조건과 비공개 모드
 
-- 엔진 실행 환경에서 `HINOMO_COMPUTE_BACKEND=apple_mps`, `PYTORCH_ENABLE_MPS_FALLBACK=0`을 사용한다. `device=mps`, `model_id=large-v3`, `compute_type=float16`, `language=ja`, `vad_method=silero`, `diarize=false`로 제한한다. 요청의 `device=auto`도 MPS를 지정한다. 화자 분리와 pyannote VAD는 지원하지 않는다.
+- 엔진 실행 환경에서 `HINOMO_COMPUTE_BACKEND=apple_mps`, `PYTORCH_ENABLE_MPS_FALLBACK=0`을 사용한다. `device=mps`, `model_id=large-v3`, `compute_type=float16`, `vad_method=silero`, `diarize=false`로 제한한다. 요청의 `device=auto`도 MPS를 지정한다. 화자 분리와 pyannote VAD는 지원하지 않는다.
 - [잠금 파일](../engines/stt-whisperx/macos-arm64/uv.lock)은 arm64용 Python 3.12 환경에 맞췄다. [WhisperX 안정판의 의존성](https://github.com/m-bain/whisperX/blob/v3.8.6/pyproject.toml)은 PyTorch와 torchaudio 2.8 계열을 요구한다. 다른 엔진과 가상환경을 공유하지 않는다.
 - 모델 경로는 `$HINOMO_DATA_DIR/models/stt-whisperx`다. [파일 목록과 SHA-256](../engines/stt-whisperx/macos-arm64/weights.json)에 따라 `asr/`와 `ja/`의 파일 10개(약 4.36 GB)를 확인한다. `asr/model.bin`은 CTranslate2에서 직접 읽으며, 일본어 정렬 모델에는 safetensors만 사용한다. 두 폴더의 추가 파일과 심볼릭 링크는 거부한다.
 - 비공개 모드, `allow_download=false`, `HINOMO_OFFLINE=1`에서는 누락이나 해시 불일치가 있으면 다운로드 없이 중단한다.
@@ -95,7 +113,7 @@ OMP_NUM_THREADS=1 "$HINOMO_DATA_DIR/engines-env/envs/stt-whisperx/.venv/bin/pyth
   sample.wav "$HINOMO_DATA_DIR/models/stt-whisperx" --expect 東京
 ```
 
-검사기는 CPU 요청 거부, MPS 전사·정렬 완료 이벤트, 일본어 자막 형식과 시간 범위를 확인한다. 화면에는 자막 원문을 제외한 시간 구간과 일치 개수 등을 출력한다. 실제 앱에서의 작업 취소와 파일 정리는 별도 확인이 필요하다.
+영어 음성은 `--language en --expect Boston`처럼 검사한다. 한국어 자동 감지는 `--auto --language ko --expect 서울`처럼 예상 언어를 지정한다. 검사기는 CPU 요청 거부, MPS 완료 이벤트, 자막 언어·형식과 시간 범위를 확인한다. 화면에는 자막 원문을 제외한 시간 구간과 일치 개수 등을 출력한다. 실제 앱에서의 작업 취소와 파일 정리는 별도 확인이 필요하다.
 
 Rust 통합 검사는 [Apple Silicon 실기 검사](MACOS.md#apple-silicon-실기)의 준비 조건과 macOS Kyoko 음성이 필요하다. 로컬 가중치를 사용하려면 WhisperX와 TSPAN 2배 모델이 있는 `models` 폴더의 절대 경로를 `HINOMO_TEST_MODELS_DIR`에 지정한다. 엔진 설치에는 네트워크가 필요할 수 있다. 이미 내보낸 영상만 확인할 때는 두 번째 명령의 파일명을 해당 MP4와 SRT로 바꿔 실행한다.
 

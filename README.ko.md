@@ -22,6 +22,8 @@
 
 Apple Silicon Mac(macOS 15 이상)의 엔진 목록에는 11개가 표시됩니다. M4 Pro 24GiB에서 [기존 9개 엔진](docs/MACOS-MODELS.md)을 앱에서 설치하고 미리 검증한 가중치로 영상이나 일본어 자막을 내보냈습니다. 대상은 kukkiri kiyo-v4, Lada BasicVSR++, LaMa, ProPainterX, TSPAN, SeedVR2 3B, FlashVSR+ Turbo, Kotoba-Whisper v2.0과 WhisperX large-v3입니다. 1초짜리 영상에서 SeedVR2는 최대 5프레임, FlashVSR+는 최대 20프레임을 검사했습니다. ProPainterX는 비상업용 조건에 별도 동의해야 합니다.
 
+[자막 생성 및 번역](docs/MACOS.md#자막-생성-및-번역)에서 일본어는 Kotoba-Whisper, 다국어는 WhisperX large-v3를 선택하세요. WhisperX는 원본 언어를 자동으로 감지하거나 언어 코드로 지정할 수 있습니다. 로컬·원격 번역 프로필과 용어 사전을 사용해 번역 SRT, 이중 자막(`.dual.srt`), MP4의 선택형 자막 트랙을 만들 수 있습니다. 비공개 모드의 원격 번역에는 작업별 승인이 필요합니다.
+
 새로 추가한 두 엔진은 실험 단계입니다. 설치 전에 [엔진별 이용 조건](THIRD-PARTY-NOTICES-macOS.md)을 확인하세요.
 
 - **kukkiri kiyo-ltx-v1.2**는 통합 메모리 36GiB 이상과 모델 저장 공간 약 16.5GB가 필요하며 단일 패스로 처리합니다. 24GiB Mac에서는 다운로드 전에 설치가 차단됐습니다. 조건을 충족한 기기에서의 추론은 아직 검증하지 않았습니다.

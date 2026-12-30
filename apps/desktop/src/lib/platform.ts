@@ -1,4 +1,4 @@
-import type { EngineCatalogItem, FfmpegStatus, SttEngineId, SubtitleJobInput, VideoCodec } from "./types";
+import type { EngineCatalogItem, FfmpegStatus, VideoCodec } from "./types";
 
 export const macEnabled = { watermark_removal: false, mosaic_restoration: true, upscaling: false };
 export const defaultEnabled = { watermark_removal: true, mosaic_restoration: false, upscaling: false };
@@ -34,16 +34,6 @@ export function exportCodecs(mac: boolean, status: FfmpegStatus | null): VideoCo
   if (!mac) return ["hevc", "av1", "h264"];
   if (!status?.available || status.video_backend !== "video_toolbox") return [];
   return (["h264", "hevc"] as const).filter(codec => status.supported_codecs?.includes(codec));
-}
-
-export function macSubtitles(sttEngineId: SttEngineId = "stt-kotoba-whisper", softMux = false): SubtitleJobInput {
-  return {
-    stt_engine_id: sttEngineId, source_language: "ja", target_language: "ja",
-    dry_run_stt: false, remote_profile_id: null, local_profile_id: null, local_only: true,
-    local_required_vram_mb: 0, dictionary_name: null, write_srt: true, dual_subtitles: false,
-    soft_mux: softMux, approve_private_remote: false, approved_private_remote_origin: null,
-    private_remote_approval_id: null,
-  };
 }
 
 export function macVideoError(status: FfmpegStatus | null, engines: EngineCatalogItem[], needsH264: boolean, hasVideo = true) {

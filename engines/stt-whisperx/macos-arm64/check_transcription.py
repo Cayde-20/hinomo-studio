@@ -1,4 +1,4 @@
-"""Run the private, offline Japanese WhisperX IPC check using the engine's Python."""
+"""Run the private, offline WhisperX IPC check using the engine's Python."""
 
 import argparse
 import json
@@ -20,10 +20,10 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def run_engine(source, output, data_dir, clip, device, timeout):
+def run_engine(source, output, data_dir, clip, device, timeout, language):
     identity = dict(protocol_version="1", job_id="check", stage_id=ENGINE, attempt_id=device)
     params = dict(
-        model_id="large-v3", language="ja", device=device, compute_type="float16",
+        model_id="large-v3", language=language, device=device, compute_type="float16",
         vad_method="silero", diarize=False, allow_download=False, dry_run_stt=False,
     )
     spec = dict(
@@ -75,17 +75,18 @@ def run_engine(source, output, data_dir, clip, device, timeout):
         completed = report["completed"]
         phases.add((completed, report.get("message")))
     require({(100, "detecting speech"), (200, "transcribing audio"),
-             (300, "aligning subtitle timestamps")} <= phases,
-            "Missing Silero, transcription or alignment completion")
+             (300, "transcribing and aligning audio")} <= phases, "Missing speech progress")
+    if json.loads(output.read_bytes())["language"] == "ja":
+        require((300, "aligning subtitle timestamps") in phases, "Missing Japanese alignment")
 
 
 def normalize(text):
     return "".join(unicodedata.normalize("NFKC", text).split())
 
 
-def check_track(track, duration_ms, expected):
-    require(isinstance(track, dict) and set(track) == {"language", "cues"} and track["language"] == "ja"
-            and isinstance(track["cues"], list) and track["cues"], "Expected a nonempty Japanese subtitle track")
+def check_track(track, duration_ms, expected, language):
+    require(isinstance(track, dict) and set(track) == {"language", "cues"} and track["language"] == language
+            and isinstance(track["cues"], list) and track["cues"], "Wrong language or empty subtitle track")
     previous = 0
     for cue in track["cues"]:
         require(isinstance(cue, dict) and set(cue) == {"start_ms", "end_ms", "text"}
@@ -102,10 +103,12 @@ def check_track(track, duration_ms, expected):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("wav", type=Path, help="Japanese PCM WAV containing speech")
+    parser.add_argument("wav", type=Path, help="PCM WAV containing speech")
+    parser.add_argument("--language", default="ja", help="Expected Whisper language code")
+    parser.add_argument("--auto", action="store_true", help="Detect the language and verify it")
     parser.add_argument("model_dir", type=Path, help="Verified application folder ending in models/stt-whisperx")
     parser.add_argument("--clip-ms", type=int, nargs=2, metavar=("START", "END"), help="Check this source interval")
-    parser.add_argument("--expect", action="append", default=[], help="Required Japanese phrase, repeatable")
+    parser.add_argument("--expect", action="append", default=[], help="Required phrase, repeatable")
     parser.add_argument("--timeout", type=int, default=600, help="Maximum seconds per engine invocation")
     args = parser.parse_args()
     source = args.wav.expanduser().absolute()
@@ -125,9 +128,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="whisperx-check-") as work:
         for device in ("cpu", "mps"):
             output = Path(work) / f"{device}.json"
-            run_engine(source, output, root.parents[1], clip, device, args.timeout)
-        intervals = check_track(json.loads(output.read_bytes()), duration, args.expect)
-    print(json.dumps(dict(device="mps", cpu_rejected=True, aligned=True, language="ja",
+            run_engine(source, output, root.parents[1], clip, device, args.timeout,
+                       "auto" if args.auto else args.language)
+        intervals = check_track(json.loads(output.read_bytes()), duration, args.expect, args.language)
+    print(json.dumps(dict(device="mps", cpu_rejected=True, language=args.language, auto=args.auto,
                           duration_ms=duration, cue_ranges_ms=intervals, matched=len(args.expect))))
 
 

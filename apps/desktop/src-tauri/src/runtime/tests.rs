@@ -4709,3 +4709,5 @@ fn update_reservation_excludes_work_and_power() {
     drop(update);
     assert!(runtime.reserve_job_start().is_ok());
 }
+
+mod apple_subtitles;

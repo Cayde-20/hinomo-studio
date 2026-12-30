@@ -102,7 +102,7 @@ printf '%s\n' 'torch==2.14.0' 'torchvision==0.29.0' 'numpy>=2' \
 ## 첫 실험판 이후의 진행 상황
 
 1. **LaMa·TSPAN**은 kiyo-v4와 함께 실행해 MPS 다단계 처리, FFV1 재개와 내보내기를 확인했다.
-2. **자막·번역**은 Kotoba-Whisper와 WhisperX로 일본어 원문 자막까지 검증했다. 키 저장을 제공하기 전에 [현재 메모리 저장소](../apps/desktop/src-tauri/src/runtime/mod.rs)를 [macOS Keychain](https://docs.rs/keyring/3.6.3/keyring/)으로 연결해 재시작·삭제·접근 거부를 시험한다. 프라이빗 모드의 원격 전송 기본 차단을 유지한다.
+2. **자막·번역**은 [다국어 WhisperX, 로컬·원격 번역과 이중 자막](MACOS.md#자막-생성-및-번역)을 지원한다. 앱은 번역 API 키를 [macOS 키체인](../apps/desktop/src-tauri/src/runtime/mod.rs)에 보관한다. 실제 배포 빌드에서 키체인 접근 거부·재시작 후 조회와 외부 번역 서비스별 호환성을 별도로 점검한다. 비공개 모드는 작업별 승인 전 원격 전송을 차단한다.
 3. **SeedVR2, FlashVSR+, ProPainterX와 Lada**는 짧은 합성 영상에서 실제 앱 대기열과 내보내기를 확인했다.
 4. **kiyo-ltx-v1.2**는 36GiB 이상 실기에서 설치·속도·메모리·취소를 별도로 검증해야 한다. **[DiffuEraser](MACOS-DIFFUERASER.md)**는 공식 영상 모델의 MPS 추론과 하드웨어 출력을 확인했다. 새 엔진에 동의한 뒤 앱에서 설치·내보내기를 검증하는 단계가 남았다.
 

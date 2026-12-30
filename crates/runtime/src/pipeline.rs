@@ -1032,19 +1032,23 @@ impl SttEngineParams {
             let supported = match self.engine_id.as_str() {
                 STT_KOTOBA_WHISPER_ENGINE_ID => {
                     self.model_id == KOTOBA_MPS_MODEL_ID
+                        && self.language == "ja"
                         && self.vad_method.is_none()
                         && self.diarize.is_none()
                 }
                 STT_WHISPERX_ENGINE_ID => {
                     self.model_id == "large-v3"
+                        && (self.language == "auto"
+                            || ((2..=3).contains(&self.language.len())
+                                && self.language.bytes().all(|b| b.is_ascii_lowercase())))
                         && self.vad_method.as_deref() == Some("silero")
                         && self.diarize == Some(false)
                 }
                 _ => false,
             };
-            if !supported || self.language != "ja" || self.compute_type != "float16" {
+            if !supported || self.compute_type != "float16" {
                 return Err(PipelineError::InvalidParams(
-                    "Apple MPS requires Japanese FP16 Kotoba-Whisper v2.0 or WhisperX large-v3 with Silero and no diarization",
+                    "Apple MPS requires FP16 and either Japanese Kotoba-Whisper v2.0 or WhisperX large-v3 with a language code or auto, Silero and no diarization",
                 ));
             }
         } else if !matches!(self.device.as_str(), "auto" | "cuda" | "cpu") {
@@ -1788,7 +1792,7 @@ mod tests {
     }
 
     #[test]
-    fn apple_speech_requires_japanese_fp16_and_local_whisperx_alignment() {
+    fn apple_speech_supports_multilingual_whisperx_and_japanese_kotoba() {
         for mut params in [
             SttEngineParams::kotoba_whisper_mps(),
             SttEngineParams::whisperx_mps(),
@@ -1797,8 +1801,18 @@ mod tests {
             assert_eq!(ipc["device"], "mps");
             assert_eq!(ipc["language"], "ja");
             assert_eq!(ipc["compute_type"], "float16");
-            params.language = "en".into();
-            assert!(params.validate().is_err());
+            for lang in ["en", "ko", "zh", "de", "yue", "auto"] {
+                params.language = lang.into();
+                if params.engine_id == STT_WHISPERX_ENGINE_ID {
+                    assert_eq!(params.to_ipc_params().unwrap()["language"], lang);
+                } else {
+                    assert!(params.validate().is_err());
+                }
+            }
+            for invalid in ["", "EN!", "../ja", "auto ", "unknown"] {
+                params.language = invalid.into();
+                assert!(params.validate().is_err());
+            }
             params.language = "ja".into();
             params.compute_type = "float32".into();
             assert!(params.validate().is_err());

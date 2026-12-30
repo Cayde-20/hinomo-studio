@@ -1,6 +1,6 @@
 # Hinomo Studio macOS 실험판
 
-Apple Silicon에서 영상 복원, 수동 마스크 제거, 확대, 일본어 자막 생성을 지원하는 로컬 실험판이다. 영상 추론은 PyTorch MPS에서 실행한다. WhisperX는 PyTorch와 CTranslate2의 MPS 경로를 함께 사용한다. MP4 출력은 Apple VideoToolbox의 하드웨어 인코더를 사용한다. Windows 빌드의 NVIDIA 설정은 그대로 유지된다. 카탈로그 전체의 상태는 [모델별 검증 기록](MACOS-MODELS.md)에서 확인할 수 있다.
+Apple Silicon에서 영상 복원, 수동 마스크 제거, 확대, 다국어 음성 인식과 자막 번역을 지원하는 실험판이다. 영상 추론은 PyTorch MPS에서 실행한다. WhisperX는 PyTorch와 CTranslate2의 MPS 경로를 함께 사용한다. MP4 출력은 Apple VideoToolbox의 하드웨어 인코더를 사용한다. Windows 빌드의 NVIDIA 설정은 그대로 유지된다. 카탈로그 전체의 상태는 [모델별 검증 기록](MACOS-MODELS.md)에서 확인할 수 있다.
 
 ## 처음 실행하기
 
@@ -23,9 +23,15 @@ Apple Silicon에서 영상 복원, 수동 마스크 제거, 확대, 일본어 �
 | 모자이크 복원 | 기본값은 kukkiri kiyo-v4다. 첫 실행에서 약 321MB를 받는다. 사전 검사로 건너뛴 구간은 내용을 확인하고 필요할 때만 사전 검사를 끈다. [lada BasicVSR++](MACOS-LADA.md)는 별도 엔진으로 약 84MB를 받는다. |
 | 수동 영역 제거 | 워터마크 제거를 켜고 원본 위에서 지울 영역을 그린다. LaMa는 한 프레임씩, ProPainterX는 주변 프레임도 참고해 채운다. Mac의 ProPainterX는 FP32를 사용하며 S-Lab 비상업용 조건에 동의해야 한다. 보호 영역은 지정할 수 있고 자동 탐지는 지원하지 않는다. |
 | 영상 확대 | TSPAN은 2배 또는 4배를 지원한다. [SeedVR2 3B](MACOS-SEEDVR2.md)(약 7.3GB)와 [FlashVSR+ Turbo](MACOS-FLASHVSR.md)(약 7GB)는 2배 고정이다. 두 모델은 24GB Mac에서도 로딩 중 메모리 경고가 발생했다. 1초 입력으로 각각 최대 5프레임과 20프레임을 내보냈다. 메모리와 중간 영상 크기를 줄이려면 확대를 마지막 단계로 둔다. |
-| 일본어 자막 | **자막**에서 기본 Kotoba-Whisper v2.0(약 1.5GB) 또는 [WhisperX large-v3](MACOS-WHISPERX.md)(약 4.4GB)를 선택한다. WhisperX는 Silero 음성 구간 검출과 일본어 Wav2Vec2 정렬을 포함한다. 화자 분리는 지원하지 않는다. |
+| 자막 | Kotoba-Whisper v2.0(약 1.5GB)은 일본어 전용이다. [WhisperX large-v3](MACOS-WHISPERX.md)(약 4.4GB)는 다국어 음성 인식과 원본 언어 자동 감지를 지원한다. 화자 분리는 지원하지 않는다. |
 
-두 모델 모두 일본어 원문을 별도 SRT 파일로 저장한다. 영상과 함께 내보낼 때 **MP4에 자막 트랙 포함**을 켜면 플레이어에서 켜고 끌 수 있는 일본어 `mov_text` 트랙도 넣는다. 기본값은 꺼짐이다. 영상 처리 단계를 모두 끄면 자막 삽입과 영상 미리보기가 비활성화된다. 이때 **작업 실행**으로 SRT만 생성할 수 있다. 이 경우 비디오 인코더가 없어도 된다.
+### 자막 생성 및 번역
+
+1. 작업대에서 **자막 생성 및 번역**을 켠다. WhisperX의 **원본 언어**는 `auto`가 기본이다. 앞부분에 말소리가 적거나 첫 언어와 주 언어가 다르면 `ko`, `en`, `ja`, `zh` 같은 Whisper 언어 코드를 직접 입력한다. Kotoba-Whisper의 원본 언어는 `ja`로 고정된다.
+2. 원문만 저장할 때는 번역 프로필을 비워 둔다. 번역하려면 **프로필 및 사전 관리**에서 OpenAI 호환 서버의 전체 요청 주소와 모델 이름을 등록한다. 로컬 주소는 `http://127.0.0.1:11434/v1/chat/completions`처럼 경로까지 입력한다. API 키가 필요한 서버라면 키도 입력한다. 앱은 키를 macOS 키체인에 따로 보관한다. 작업대에서 번역 언어와 프로필을 선택하고 필요하면 용어 사전을 지정한다.
+3. 로컬 번역에는 실행 중인 로컬 서버가 필요하다. **로컬 전용**은 원격 API를 사용하지 않는다. 원격 HTTPS 프로필과 로컬 프로필을 함께 선택하면 원격 실패 시 로컬로 재시도한다. 번역하지 못한 줄은 원문을 유지하며 미번역 수를 표시한다.
+4. 원격 번역 시 자막 텍스트, 주변 문맥과 용어 사전을 선택한 서버로 보낸다. 비공개 모드에서는 기본적으로 전송을 차단한다. 원격 번역이 필요한 경우 주소를 확인하고 파일 하나에 한해 **이번 작업만 원격 번역 허용**을 켠다. 승인 없이 로컬 프로필을 선택하면 로컬에서 처리한다.
+5. **외부 .srt 파일 저장**은 원문 또는 번역문을 저장한다. **이중 자막**은 같은 표시 시각에 번역문과 원문을 두 줄로 배치해 `.dual.srt`로 따로 저장한다. 영상 처리 단계가 있을 때 **MP4에 자막 트랙 포함**을 켜면 기본 자막을 재생 중에 선택할 수 있다. 영상 단계를 모두 끄면 인코더 없이 SRT만 만들 수 있다.
 
 ### 추가 실험 엔진
 
@@ -40,9 +46,9 @@ Apple Silicon에서 영상 복원, 수동 마스크 제거, 확대, 일본어 �
 |---|---|
 | 대상 | arm64. 번들 최소 버전은 macOS 15.0이다. 잠금 파일의 OpenCV arm64 휠이 이 버전부터 제공된다. 검증은 M4 Pro 24GB, macOS 27.3.1, SDK 27.3에서 진행했다. |
 | 입력 | 720p·1080p SDR, 30fps 고정 프레임률, AAC 또는 무음으로 검증했다. 저프레임률 및 불규칙 시각의 짧은 합성 영상도 별도로 확인했다. HDR·4K·다른 오디오 형식과 모든 엔진의 가변 프레임률 처리는 미검증이다. |
-| 작업 | 여러 영상 단계의 순차 처리, 1–5초 미리보기, 구간 자르기, 취소, 영상 작업 복구, 비공개 모드, 일본어 SRT를 지원한다. |
+| 작업 | 여러 영상 단계의 순차 처리, 1–5초 미리보기, 구간 자르기, 취소, 영상 작업 복구, 비공개 모드, 다국어 음성 인식, 로컬·원격 번역과 이중 자막을 지원한다. |
 | 인코더 | 이 M4 Pro에서 H.264와 HEVC는 하드웨어 인코딩에 성공했다. |
-| 제외 | Intel Mac, SeedVR2 7B, NVIDIA RTX Video SDK, 자막 번역·이중 자막, Windows 전용 프리셋과 NVENC 체크포인트, 전원 예약, 앱 자동 교체는 제공하지 않는다. |
+| 제외 | Intel Mac, SeedVR2 7B, NVIDIA RTX Video SDK, Windows 전용 프리셋과 NVENC 체크포인트, 전원 예약, 앱 자동 교체는 제공하지 않는다. |
 | 배포 | 앱과 DMG에 로컬용 ad hoc 서명을 적용한다. Developer ID 서명, Apple 공증, 공개 업로드는 수행하지 않는다. 다른 Mac에서 다운로드한 사본은 Gatekeeper가 차단할 수 있다. |
 
 ## 저장 위치와 문제 해결
@@ -133,7 +139,10 @@ xcrun swift scripts/check-macos-video.swift
 export HINOMO_ENGINES_DIR="$PWD/target/release/bundle/macos/Hinomo Studio.app/Contents/Resources/engines"
 cargo test -p hinomo-desktop --locked --test macos_mps -- --ignored --test-threads=1 --nocapture \
   --skip macos_propainterx --skip macos_seedvr2_3b --skip macos_flashvsr --skip macos_whisperx \
-  --skip macos_cached_model_inventory --skip macos_kiyo_ltx --skip macos_diffueraser
+  --skip macos_multilingual_subtitles --skip macos_cached_model_inventory --skip macos_kiyo_ltx --skip macos_diffueraser
+# 캐시한 WhisperX와 TSPAN 가중치, Samantha 음성, 로컬 HTTP 테스트 서버로 한국어 자막 출력 검사
+HINOMO_TEST_MODELS_DIR="$PWD/tmp/mac-port/engines-arm64/data/models" \
+  cargo test -p hinomo-desktop --locked --test macos_mps -- --ignored --exact macos_multilingual_subtitles --nocapture
 # WhisperX 일본어 음성 인식 및 시간 정렬
 cargo test -p hinomo-desktop --locked --test macos_mps -- --ignored --test-threads=1 --nocapture macos_whisperx
 # 통합 메모리와 디스크에 여유가 있을 때만 실행
@@ -166,7 +175,7 @@ HINOMO_TEST_MODELS_DIR="$PWD/tmp/mac-port/engines-arm64/data/models" \
 
 ## 실측 기록
 
-M4 Pro 24GB에서 FFmpeg 9.1과 Python 3.12를 사용했다. 영상 엔진과 Kotoba-Whisper는 torch 2.14.0을 사용한다. [WhisperX 전용 환경](MACOS-WHISPERX.md)은 torch·torchaudio 2.8.0과 CTranslate2 4.9.5를 사용한다. 입력은 움직이는 색상 패턴에 픽셀화 영역을 넣은 합성 영상과 일본어 합성 음성이다. 실제 영상의 복원 품질이나 처리 속도를 보장하는 벤치마크로 사용할 수 없다.
+M4 Pro 24GB에서 FFmpeg 9.1과 Python 3.12를 사용했다. 영상 엔진과 Kotoba-Whisper는 torch 2.14.0을 사용한다. [WhisperX 전용 환경](MACOS-WHISPERX.md)은 torch·torchaudio 2.8.0과 CTranslate2 4.9.5를 사용한다. 입력은 움직이는 색상 패턴에 픽셀화 영역을 넣은 합성 영상과 일본어·영어·한국어·중국어 합성 음성이다. 실제 영상의 복원 품질이나 처리 속도를 보장하는 벤치마크로 사용할 수 없다.
 
 [모델별 검증표](MACOS-MODELS.md)의 **앱 통과** 기준을 충족한 엔진은 Mac 목록 11개 중 9개다. 별도로 [공식 DiffuEraser](MACOS-DIFFUERASER.md)는 합성 영상 4종으로 MPS 추론과 VideoToolbox 출력을 각각 확인했다. 신규 엔진을 앱에 설치하고 대기열에서 내보내는 검사는 남아 있다. LTX는 24GiB에서 설치 차단을 확인했다.
 

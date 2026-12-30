@@ -68,34 +68,9 @@ export function SubtitleSettings({
     />
   );
 
-  if (mac) {
-    const engine = enginesById.get(sttEngineId);
-    const size = engine?.estimated_weights_gb ?? (sttEngineId === "stt-whisperx" ? 4.4 : 1.5);
-    return (
-      <VStack gap={3}>
-        <Heading level={3} accessibilityLevel={2}>{t("subtitles")}</Heading>
-        <Switch
-          label={t("enableSubtitles")}
-          description={t("macSpeech")}
-          value={subtitleEnabled}
-          onChange={manualChange(setSubtitleEnabled)}
-          labelPosition="start"
-          labelSpacing="spread"
-          size="sm"
-        />
-        {subtitleEnabled && macSpeechOptions.length > 0 && (
-          <VStack gap={2}>
-            {engineSelector}
-            <Text type="supporting" color="secondary">
-              {t("macSpeechWeights").replace("{size}", size.toFixed(1))}
-            </Text>
-            {!engine?.installed && installButton(engine)}
-            {muxSwitch}
-          </VStack>
-        )}
-      </VStack>
-    );
-  }
+  const engine = enginesById.get(sttEngineId);
+  const weightSize = engine?.estimated_weights_gb ?? (sttEngineId === "stt-whisperx" ? 4.4 : 1.5);
+  const japaneseOnly = mac && sttEngineId === "stt-kotoba-whisper";
 
   return (
     <VStack gap={3}>
@@ -104,20 +79,25 @@ export function SubtitleSettings({
       </Heading>
       <Switch
         label={t("enableSubtitles")} labelTooltip={t("speechHint")}
-        description={t("subtitleSectionDesc")}
+        description={t(mac ? "macSpeech" : "subtitleSectionDesc")}
         value={subtitleEnabled}
         onChange={manualChange(setSubtitleEnabled)}
         labelPosition="start"
         labelSpacing="spread"
         size="sm"
       />
-      {subtitleEnabled && (
+      {subtitleEnabled && speechOptions.length > 0 && (
         <VStack gap={3}>
           {engineSelector}
-          {missingActiveEngines.some(engine => engine.id === sttEngineId) && (
+          {mac && (
+            <Text type="supporting" color="secondary">
+              {t("macSpeechWeights").replace("{size}", weightSize.toFixed(1))}
+            </Text>
+          )}
+          {(mac ? !engine?.installed : missingActiveEngines.some(item => item.id === sttEngineId)) && (
             <HStack gap={2} vAlign="center">
               <Text type="supporting">{t("status")} {t("required")}</Text>
-              {installButton(enginesById.get(sttEngineId))}
+              {installButton(engine)}
             </HStack>
           )}
           <HStack gap={2}>
@@ -126,7 +106,8 @@ export function SubtitleSettings({
                 label={t("sourceLang")}
                 value={sourceLanguage}
                 onChange={manualChange(setSourceLanguage)}
-                placeholder="ja"
+                isDisabled={japaneseOnly}
+                placeholder={mac && !japaneseOnly ? "auto" : "ja"}
                 size="sm"
               />
             </StackItem>
@@ -140,7 +121,7 @@ export function SubtitleSettings({
               />
             </StackItem>
           </HStack>
-          {showDeveloperOptions && (
+          {!mac && showDeveloperOptions && (
             <Switch
               label={t("dryStt")}
               labelTooltip={t("dryHint")}
@@ -205,11 +186,11 @@ export function SubtitleSettings({
             <VStack gap={2}>
               <Banner
                 status="warning"
-                title="Remote translation blocked in Private Mode"
-                description={batch.length > 1 ? t("privateBatch") : "Allow this destination for one job only: " + (remoteOrigin ?? "Invalid HTTPS origin")}
+                title={t("privateRemoteBlocked")}
+                description={batch.length > 1 ? t("privateBatch") : t("privateDestination").replace("{origin}", remoteOrigin ?? t("invalidDestination"))}
               />
               <Switch
-                label="Allow Remote Translation for This Job Only (Not Saved)"
+                label={t("approveRemoteOnce")}
                 value={!!approval}
                 isDisabled={!remoteOrigin || batch.length > 1 || !sourcePath.trim() || isSubmittingJob}
                 onChange={enabled => setRemoteApproval(enabled && remoteOrigin ? {
