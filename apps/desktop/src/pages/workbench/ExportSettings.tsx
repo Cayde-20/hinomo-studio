@@ -33,7 +33,7 @@ export function ExportSettings({
     persist, outputDirectory, setOutputDirectory, sourcePath, hardwareTierInfo, subtitleEnabled,
     sttEngineId, codec, setCodec, codecOptions, markManualEdit, manualChange,
     selectedEngineIdForStage, activeStageOrder, handleApplyTierPresets, handleBrowseOutputDir,
-    applyPreset, lowVram,
+    applyPreset, lowVram, outputSize,
   } = output;
 
   return (
@@ -131,6 +131,11 @@ export function ExportSettings({
               : []),
           ].join(" -> ") || t("inactive")}
         </Text>
+        {outputSize && (
+          <Text type="supporting">
+            {t("upscaleOutput")} · {outputSize.width} × {outputSize.height}
+          </Text>
+        )}
         {missingActiveEngines.length > 0 && (
           <Button
             label={t("engines")}

@@ -40,7 +40,7 @@ These screenshots show the actual frontend with simulated desktop responses. The
 |---|---|
 | Mosaic restoration | Choose a kukkiri model and adjust sensitivity. |
 | Watermark removal | Draw a mask or use ProPainterX detection and keep zones. |
-| Upscaling | Choose an engine and adjust tile size or batch settings. |
+| Upscaling | Choose 1.5×, 2×, 3×, 4× or an exact output resolution. Adjust tile size or batch settings. |
 | Subtitles and translation | Transcribe speech, translate subtitle tracks and apply a glossary. A configured local profile can retry failed remote chunks. |
 | Media pipeline | Reorder stages, select a clip and compare a 1–5 second sample. Resume from lossless FFV1 checkpoints and export with NVENC and original audio passthrough. |
 | Engine settings | One-click setup suggests default paths. Choose custom locations, link existing folders and check upstream update alerts. |
@@ -175,6 +175,7 @@ Hinomo Studio/
 |   |   |-- seedvr2_runner.py
 |   |   |-- test_cli_progress.py
 |   |   |-- test_watermark_detect.py
+|   |   |-- upscale_output.py
 |   |   |-- upscale_weights.json
 |   |   `-- watermark_detect.py
 |   |-- stt-kotoba-whisper/
@@ -243,6 +244,12 @@ The [catalog](catalog/engines.toml) covers 11 executable adapters, a user-provid
 | Speech | Kotoba-Whisper (faster-whisper) | 4,096 | Adapter |
 | Speech | WhisperX | 6,144 | Adapter |
 
+### Upscaling output resolution
+
+Open **Pipeline → Upscaling → Output resolution** for TSPAN, FlashVSR+ or SeedVR2 (3B or 7B). For 1280×720 → 1920×1080 choose **1.5×**. The engine runs at 2×, then reduces the complete frame with Lanczos. **3×** uses a 4× pass the same way. Native 2× and 4× skip resampling. Plan for the memory cost of the AI pass.
+
+**Custom resolution** accepts positive even dimensions up to 4× each input dimension. The engine picks the smallest model scale that covers both. Load a video to link width and height or turn off **Keep source aspect ratio** to stretch the frame. In a batch, scale factors apply per file and round to the nearest even pixel. A custom size is fixed across the batch.
+
 ### Additional engine setup
 
 - **SeedVR2 3B and 7B** — One-click setup installs the pinned source (Apache-2.0) under `<data_dir>/sources/seedvr2/<commit>/` and verifies the SHA-256 of the weights before saving them to `<data_dir>/models/upscale-seedvr2-3b/` or `<data_dir>/models/upscale-seedvr2-7b/`.
@@ -305,7 +312,7 @@ Run the [packaging script](scripts/package-portable-zip.ps1) from the repository
 powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 ```
 
-The script remaps build paths, scans for local paths and account names, checks the 34-file allowlist, extracts the archive and verifies SHA-256. Release maintainers can pass `-SigningKeyPath` to generate and verify `update-manifest.json` and `update-manifest.json.sig` alongside the ZIP and checksum. Keep the private key outside the repository and release directory.
+The script remaps build paths, scans for local paths and account names, checks the 35-file allowlist, extracts the archive and verifies SHA-256. Release maintainers can pass `-SigningKeyPath` to generate and verify `update-manifest.json` and `update-manifest.json.sig` alongside the ZIP and checksum. Keep the private key outside the repository and release directory.
 
 ## Verification Scope & Platform Support
 
