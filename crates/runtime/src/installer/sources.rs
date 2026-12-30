@@ -425,13 +425,13 @@ impl EngineInstaller {
             )?;
             view.check(spec)?;
             let _lock = self.lock_engine(id)?;
-            let directory = self.envs_root().join(id);
+            let directory = self.engine_dir(self.entry(id)?);
             self.verify_owned(&directory)?;
             let mut marker = self
                 .load_marker(&directory, id)
                 .ok_or(InstallerError::NotInstalled)?;
             let previous = marker.clone();
-            marker.set_source(Some(&view));
+            marker.set_source(Some(&view), &self.compute_backend);
             if previous != marker {
                 write_json_atomically(&directory.join(MARKER_FILE), &marker)?;
             }

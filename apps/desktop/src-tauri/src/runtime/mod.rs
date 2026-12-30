@@ -20,7 +20,7 @@ use hinomo_runtime::catalog::EngineCatalog;
 use hinomo_runtime::ffmpeg::{
     detect_ffmpeg_status, install_managed_ffmpeg, FfmpegInstallProgress, FfmpegStatus,
 };
-use hinomo_runtime::installer::{EngineInstaller, GithubUvProvider, UvProvider};
+use hinomo_runtime::installer::{ComputeBackend, EngineInstaller, GithubUvProvider, UvProvider};
 use hinomo_runtime::keyring::{MemorySecretStore, SecretStore};
 use hinomo_runtime::persistence::SqliteStore;
 use hinomo_runtime::pipeline::WATERMARK_LAMA_ENGINE_ID;
@@ -203,6 +203,10 @@ impl AppRuntime {
     ) -> Self {
         self.engine_command_overrides.extend(overrides);
         self
+    }
+
+    pub fn compute_backend(&self) -> &ComputeBackend {
+        self.installer.compute_backend()
     }
 
     fn current_media_tools(&self) -> MediaTools {
