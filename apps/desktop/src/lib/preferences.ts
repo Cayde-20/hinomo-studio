@@ -14,6 +14,7 @@ export interface Preferences {
   checkpointMode: CheckpointMode;
   powerAction: PowerAction;
   onlyIfAllSucceeded: boolean;
+  skipHistoryConfirmation: boolean;
   maskPresets: MaskPreset[];
 }
 
@@ -25,6 +26,7 @@ const defaults: Preferences = {
   checkpointMode: "near_lossless_nvenc",
   powerAction: "none",
   onlyIfAllSucceeded: true,
+  skipHistoryConfirmation: false,
   maskPresets: [],
 };
 
@@ -51,6 +53,7 @@ export function readPreferences(): Preferences {
         saved.checkpointMode === "lossless_ffv1" ? saved.checkpointMode : defaults.checkpointMode,
       powerAction: ["sleep", "shutdown"].includes(saved.powerAction) ? saved.powerAction : "none",
       onlyIfAllSucceeded: saved.onlyIfAllSucceeded !== false,
+      skipHistoryConfirmation: saved.skipHistoryConfirmation === true,
       maskPresets: Array.isArray(saved.maskPresets)
         ? saved.maskPresets.filter(
             (p: MaskPreset) =>
