@@ -822,10 +822,38 @@ impl Supervisor {
 
     pub async fn execute_with_events(
         &self,
-        mut request: AttemptRequest,
+        request: AttemptRequest,
         cancel: CancellationToken,
         observer: Option<broadcast::Sender<IpcEvent>>,
     ) -> Result<AttemptReport, SupervisorError> {
+        let seedvr2 = matches!(
+            request.spec.engine_id.as_str(),
+            "upscale-seedvr2-3b" | "upscale-seedvr2-7b"
+        );
+        let retry = seedvr2.then(|| request.clone());
+        let (first, native_failed) = self
+            .execute_once(request, cancel.clone(), observer.clone(), seedvr2)
+            .await?;
+        let Some(mut retry) = retry.filter(|_| native_failed && !cancel.is_cancelled()) else {
+            return Ok(first);
+        };
+        retry
+            .command
+            .env
+            .insert("HINOMO_SEEDVR2_RETRY_2D".into(), "1".into());
+        // execute_once has joined the old process tree. Use a new attempt
+        // directory and the original stage input, never the partial video.
+        let (second, _) = self.execute_once(retry, cancel, observer, false).await?;
+        Ok(second)
+    }
+
+    async fn execute_once(
+        &self,
+        mut request: AttemptRequest,
+        cancel: CancellationToken,
+        observer: Option<broadcast::Sender<IpcEvent>>,
+        check_native_failure: bool,
+    ) -> Result<(AttemptReport, bool), SupervisorError> {
         if request.job_id.is_empty()
             || request.stage_id.is_empty()
             || !matches!(
@@ -867,7 +895,7 @@ impl Supervisor {
                 monitor, request.required_vram_mb, catalog_minimum,
                 self.config.recovery_timeout, self.config.recovery_interval,
             ) => result?,
-            _ = cancel.cancelled() => return Ok(cancelled_before_spawn(attempt_id)),
+            _ = cancel.cancelled() => return Ok((cancelled_before_spawn(attempt_id), false)),
         };
         if let (Some(_), Some(index)) = (bundled, hip_index) {
             request
@@ -877,7 +905,7 @@ impl Supervisor {
         }
         let available_before_mb = Some(available);
         if cancel.is_cancelled() {
-            return Ok(cancelled_before_spawn(attempt_id));
+            return Ok((cancelled_before_spawn(attempt_id), false));
         }
         let root = request.work_root.canonicalize()?;
         let mut work = tempfile::Builder::new()
@@ -1029,6 +1057,25 @@ impl Supervisor {
         } else {
             failed("Stage completion gate rejected the attempt")
         };
+        // The scheduler removes failed workspaces below. Consume the ROCm marker
+        // after the process tree has stopped, while the attempt still exists.
+        let marker = work.path().join(".seedvr2-native-active");
+        let native_failed = check_native_failure
+            && matches!(
+                disposition,
+                AttemptDisposition::Failed {
+                    code: EngineErrorCode::EngineCrash | EngineErrorCode::Oom,
+                    ..
+                }
+            )
+            && marker
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && !is_link(&m))
+            && work.path().canonicalize()? == root.join(&attempt_id);
+        if native_failed {
+            let _ = std::fs::remove_file(marker);
+            let _ = std::fs::remove_file(&expected_path);
+        }
         if self.cleanup_failed_attempts
             && !private
             && !matches!(disposition, AttemptDisposition::Completed(_))
@@ -1038,19 +1085,22 @@ impl Supervisor {
                 eprintln!("attempt cleanup failed id={attempt_id}: {error}");
             }
         }
-        Ok(AttemptReport {
-            attempt_id,
-            disposition,
-            events: events.recent.into(),
-            stale_events: events.stale,
-            stderr_tail,
-            stderr_bytes,
-            tree_terminated: true,
-            available_before_mb,
-            oom_backoff: None,
-            started_at,
-            finished_at,
-        })
+        Ok((
+            AttemptReport {
+                attempt_id,
+                disposition,
+                events: events.recent.into(),
+                stale_events: events.stale,
+                stderr_tail,
+                stderr_bytes,
+                tree_terminated: true,
+                available_before_mb,
+                oom_backoff: None,
+                started_at,
+                finished_at,
+            },
+            native_failed,
+        ))
     }
 }
 

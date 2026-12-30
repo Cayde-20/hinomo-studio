@@ -5,6 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk"))
 import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every native library)
+import hinomo_device  # noqa: E402
 
 import hashlib  # noqa: E402
 import json  # noqa: E402
@@ -14,10 +15,11 @@ import tempfile  # noqa: E402
 import time  # noqa: E402
 import urllib.request  # noqa: E402
 from fractions import Fraction  # noqa: E402
+from functools import lru_cache  # noqa: E402
 
 CODECS = {".mkv": "ffv1", ".mp4": "libx264"}
 SCALES = (2, 4)
-DEVICES = ("auto", "cuda", "cpu")
+DEVICES = hinomo_device.DEVICES
 MIN_TILE_SIZE = 64
 MAX_TILE_SIZE = 2048
 DEFAULT_SCALE = 2
@@ -79,7 +81,7 @@ def parse_request(spec):
 
     device = params.get("device", "auto")
     if type(device) is not str or device not in DEVICES:
-        _invalid("params.device must be auto, cuda or cpu")
+        _invalid("params.device must be auto, cuda, rocm or cpu")
 
     model_path = params.get("model_path")
     if model_path is not None:
@@ -111,9 +113,7 @@ def parse_request(spec):
 
 
 def is_out_of_memory(error):
-    torch = sys.modules.get("torch")
-    oom_type = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
-    return isinstance(error, MemoryError) or (oom_type is not None and isinstance(error, oom_type))
+    return hinomo_device.is_gpu_oom(error)
 
 
 def load_modules():
@@ -239,6 +239,56 @@ def resolve_weights(request):
     return weights
 
 
+def build_gfx1030_span(model, torch, device, numpy, tile_size, overlap):
+    """Run the verified SPAN 2x network in FP16, keeping tile blending in FP32."""
+    # Spandrel's Conv3XC recomputes the same inference kernel on every call.
+    # Fuse once in FP32 before converting the frozen network to half precision.
+    for name, block in list(model.named_modules()):
+        if (type(block).__name__ == "Conv3XC" and getattr(block, "has_relu", True) is False
+                and hasattr(block, "update_params") and hasattr(block, "eval_conv")):
+            block.update_params()
+            model.set_submodule(name, block.eval_conv)
+    model.half()
+
+    @lru_cache(maxsize=64)
+    def weights(length, start, end):
+        size = (end - start) * 2
+        feather = min(overlap * 2, size // 2)
+        ramp = blend_weight_1d(size, feather if start else 0, feather if end < length else 0, numpy)
+        return torch.from_numpy(ramp).to(device)
+
+    @torch.inference_mode()
+    def upscale(frame_rgb, session):
+        if session.cancelled.is_set():
+            return None
+        h, w = frame_rgb.shape[:2]
+        pixels = torch.from_numpy(frame_rgb).to(device).permute(2, 0, 1).unsqueeze(0)
+        pixels = pixels.contiguous().half().div_(255)
+        if max(h, w) <= tile_size:
+            result = model(pixels)[0].float().clamp_(0, 1)
+        else:
+            result = torch.zeros((3, h * 2, w * 2), device=device, dtype=torch.float32)
+            norm = torch.zeros_like(result[0])
+            for y in tile_starts(h, tile_size, overlap):
+                bottom = min(y + tile_size, h)
+                wy = weights(h, y, bottom)
+                for x in tile_starts(w, tile_size, overlap):
+                    if session.cancelled.is_set():
+                        return None
+                    right = min(x + tile_size, w)
+                    tile = pixels[:, :, y:bottom, x:right].contiguous()
+                    pred = model(tile)[0].float().clamp_(0, 1)
+                    mask = wy[:, None] * weights(w, x, right)[None, :]
+                    rows, cols = slice(2 * y, 2 * bottom), slice(2 * x, 2 * right)
+                    result[:, rows, cols].addcmul_(pred, mask)
+                    norm[rows, cols].add_(mask)
+            result.div_(norm.clamp_min_(1e-6))
+        output = result.mul_(255).add_(0.5).clamp_(0, 255).to(torch.uint8)
+        return output.permute(1, 2, 0).contiguous().cpu().numpy()
+
+    return upscale
+
+
 def build_spandrel_upscaler(request, numpy, weights=None):
     if weights is None:
         weights = resolve_weights(request)
@@ -248,12 +298,10 @@ def build_spandrel_upscaler(request, numpy, weights=None):
     except ImportError as error:
         raise EngineFailure("UNSUPPORTED", "torch is not installed in the Engine environment") from error
 
-    cuda_available = torch.cuda.is_available()
-    if request["device"] == "cuda" and not cuda_available:
-        raise EngineFailure("UNSUPPORTED", "CUDA was requested but is not available")
-    torch_device = torch.device(
-        "cuda" if request["device"] == "cuda" or (request["device"] == "auto" and cuda_available) else "cpu"
-    )
+    try:
+        torch_device = torch.device(hinomo_device.select_torch_device(torch, request["device"]))
+    except RuntimeError as error:
+        raise EngineFailure("UNSUPPORTED", str(error)) from error
 
     try:
         import spandrel
@@ -277,6 +325,13 @@ def build_spandrel_upscaler(request, numpy, weights=None):
     scale = request["scale"]
     tile_size = request["tile_size"]
     overlap = request["tile_overlap"]
+
+    if (torch_device.type == "cuda" and hinomo_device.is_rocm(torch)
+            and request["model_path"] is None and scale == 2
+            and weights.name == DEFAULT_MODEL_SOURCES[2]["filename"]
+            and descriptor.architecture.id == "SPAN" and descriptor.supports_half
+            and getattr(torch.cuda.get_device_properties(torch_device), "gcnArchName", "").split(":")[0] == "gfx1030"):
+        return build_gfx1030_span(model, torch, torch_device, numpy, tile_size, overlap)
 
     def upscale(frame_rgb, session):
         height, width = frame_rgb.shape[:2]
