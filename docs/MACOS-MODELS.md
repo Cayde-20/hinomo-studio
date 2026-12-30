@@ -2,9 +2,9 @@
 
 [Mac 실험판 사용법](MACOS.md) · [포팅 계획](MACOS-PORT-PLAN.md) · [전체 엔진 목록](../catalog/engines.toml)
 
-카탈로그에서 LTX를 제외한 12개 항목을 추적한다. 같은 모델의 배율, 정밀도, 인코더별 설정은 따로 세지 않는다. Apple GPU에서 지원하지 않는 NVIDIA RTX Video SDK도 분모에 포함한다.
+카탈로그 13개 중 11개가 Mac 앱에 표시된다. SeedVR2 7B와 NVIDIA RTX Video SDK는 Mac 설치 목록에서 제외한다. 같은 모델의 배율, 정밀도, 인코더별 설정은 따로 세지 않는다.
 
-**Mac 앱에 포함한 9개 엔진 모두 실제 앱 창에서 설치부터 내보내기까지 확인했다.** 공식 DiffuEraser와 SeedVR2 7B는 실제 추론을 확인하지 않았다. RTX Video SDK는 대상 하드웨어가 다르다.
+**기존 9개 엔진은 실제 앱 창에서 설치부터 내보내기까지 확인했다.** 두 실험 엔진은 별도로 기록한다. DiffuEraser는 공식 영상 모델의 MPS 추론을 확인했고 kiyo-ltx-v1.2는 메모리 부족 시의 설치 차단을 확인했다.
 
 **앱 통과**는 Apple Silicon에서 실제 가중치로 추론하고 앱 창에서 대기열에 제출한 작업의 영상이나 자막을 확인한 경우다. 2026년 12월 30일 각 엔진의 [이용 조건](../THIRD-PARTY-NOTICES-macOS.md)에 개별 동의하고 앱에서 관리하는 Python 환경을 새로 설치했다. 가중치와 설정 파일은 사전에 검증한 캐시를 재사용했다. 모든 파일을 처음부터 다운로드하는 절차는 이 검사에 포함되지 않았다.
 
@@ -13,9 +13,10 @@
 | 카탈로그 항목 | Mac 검증 단계 | 근거 또는 남은 제약 |
 |---|---|---|
 | kukkiri kiyo-v4 | 앱 통과 | kukkiri v0.19.9로 MPS 복원, 미리보기, 취소·복구, 720p·1080p MP4와 원본 AAC 및 무음 출력 |
+| kukkiri kiyo-ltx-v1.2 | 실험 · 메모리 제한 확인 | [kukkiri v0.19.9](../engines/mosaic-kukkiri-kiyo-ltx-v12/macos-arm64/pyproject.toml)에서 장치 자동 선택과 단일 패스만 허용한다. 24GiB M4 Pro에서 다운로드 전에 설치를 차단했다. 36GiB 이상 기기의 실제 추론은 미검증 |
 | LaMa | 앱 통과 | 수동 마스크 안의 픽셀 변화, TSPAN으로 중간 영상 전달, 비공개 모드의 로컬 모델 |
 | ProPainterX | 앱 통과 | [FP32](#propainterx-정밀도), RAFT, 수동 마스크 및 보호 영역, H.264와 AAC, 비공개 작업의 재시작 검사. S-Lab 비상업용 동의 필요. 자동 탐지는 제외 |
-| DiffuEraser | 호환 경로 연산 검사 | [기존 이미지 어댑터](MACOS-DIFFUERASER.md)에서 미학습 소형 모델로 MPS 연산과 마스크 밖 픽셀 보존을 확인했다. 공식 BrushNet 및 영상 처리의 실추론은 미검증 |
+| DiffuEraser | 실험 · 영상 추론 확인 | [공식 영상 경로](MACOS-DIFFUERASER.md)에서 ProPainter FP32와 BrushNet, UNetMotion, PCM 2단계로 합성 영상 4종을 MPS에서 처리했다. 두 구간을 잇는 25프레임과 다중 마스크를 확인했다. 수동 사각형 마스크, 추론 시 긴 변 최대 512픽셀. S-Lab 개인 비상업용 동의 필요 |
 | Lada BasicVSR++ | 앱 통과 | [YOLO 자동 탐지와 BasicVSR++ 복원·합성](MACOS-LADA.md)을 합성 정물 영상으로 확인했다. 앱에서 H.264·AAC, Rust 통합 검사에서 비공개 HEVC·AAC를 저장했다. |
 | TSPAN | 앱 통과 | MPS에서 2배·4배 단독 추론. 앱에서 2배·4배 확대, H.264와 HEVC 저장 및 2배 복구. 채도가 높은 합성 색상 막대 경계에서 잔무늬가 발생했다. |
 | FlashVSR+ | 앱 통과 | [Turbo tiny 모드](MACOS-FLASHVSR.md)에서 96×64 입력 20프레임을 192×128 HEVC와 AAC로 저장했다. 타일과 프레임 묶음 경계에서 화질이 달라질 수 있다. |
@@ -48,6 +49,7 @@ Kotoba-Whisper 작업과 WhisperX 작업 모두 원본과 출력의 AAC 패킷 �
 
 ## 엔진 단독 검사와 Rust 통합 검사
 
+- 두 실험 엔진의 파일은 앱 외부에서 관리하고 SHA-256을 확인한다. [LTX 명세](../engines/mosaic-kukkiri-kiyo-ltx-v12/macos-arm64/weights.json)의 9개 파일은 총 16,454,934,124바이트다. [DiffuEraser 명세](../engines/watermark-diffueraser/macos-arm64/weights.json)에 따라 내려받은 21개 파일은 총 11,176,210,825바이트다. 이 수치는 기존 9개 엔진의 캐시 용량과 별도다.
 - kiyo-v4는 H.264 720p 300프레임, HEVC 1080p 90프레임, 무음 H.264 1080p 1,800프레임으로 확인했다. 모델별 출력의 의미적 복원 품질이나 전체 처리 속도를 보증하지 않는다.
 - kiyo-v4 가중치 관리 방식 변경 후 160×96 4프레임 입력으로 추가 검사했다. 비공개 작업은 첫 다운로드 전과 검출기 파일 손상 후 모두 중단됐다. 일반 모드에서 준비한 가중치로 일반·비공개 작업 모두 H.264와 원본 AAC를 저장했다.
 - LaMa → TSPAN은 160×96 입력 4프레임으로 미리보기와 복구를 검사했다. 두 단계가 모두 끝난 다음 최종 파일 저장만 실패시켰다. 임시 데이터 폴더에서 두 엔진을 제거하고 앱 런타임을 재시작해 두 FFV1 중간 영상으로 320×192 HEVC를 저장했다. 원본 영상 파일과 AAC 패킷의 해시를 각각 대조했다. 개별 엔진은 80×64 입력 2프레임으로도 검사했다.

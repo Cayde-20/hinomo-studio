@@ -20,7 +20,12 @@ The portable ZIP includes both guides and the license files. Screenshots and sou
 
 ## Apple Silicon preview
 
-The experimental arm64 build targets macOS 15 or later. On an M4 Pro with 24 GB of memory, we installed all nine supported engines in the app and exported video or Japanese subtitles with pre-verified weights. The [per-model record](docs/MACOS-MODELS.md) covers kukkiri kiyo-v4, Lada BasicVSR++, LaMa, ProPainterX, TSPAN, SeedVR2 3B, FlashVSR+ Turbo, Kotoba-Whisper v2.0 and WhisperX large-v3. The one-second tests covered up to five frames with SeedVR2 and 20 with FlashVSR+. ProPainterX requires a separate non-commercial opt-in.
+The arm64 preview for macOS 15 or later lists 11 engines. On an M4 Pro with 24 GiB of unified memory, we installed [nine engines](docs/MACOS-MODELS.md) in the app and exported video or Japanese subtitles using pre-verified weights. These were kukkiri kiyo-v4, Lada BasicVSR++, LaMa, ProPainterX, TSPAN, SeedVR2 3B, FlashVSR+ Turbo, Kotoba-Whisper v2.0 and WhisperX large-v3. One-second tests covered up to five frames with SeedVR2 and 20 with FlashVSR+. ProPainterX requires a separate non-commercial opt-in.
+
+Two more engines are experimental. Review their [terms](THIRD-PARTY-NOTICES-macOS.md) before installing.
+
+- **kukkiri kiyo-ltx-v1.2** requires at least 36 GiB of unified memory and about 16.5 GB for model files. It runs in a single pass. The 24 GiB Mac blocked installation before download. Inference on eligible hardware remains unverified.
+- **[DiffuEraser](docs/MACOS-DIFFUERASER.md)** uses the official video models to fill manually marked areas using nearby frames. Four short synthetic clips passed MPS inference and separate VideoToolbox export checks. In-app installation and queue export remain unverified. Model files take about 11.2 GB. The included ProPainter step requires acceptance of personal, non-commercial use terms.
 
 Video inference uses Apple MPS. MP4 export uses H.264 (default) or HEVC. The app shows each codec only after a successful VideoToolbox hardware encode test. Both codecs passed on the M4 Pro.
 
@@ -231,7 +236,7 @@ Hinomo Studio/
 | `scripts/` | Windows packaging, path and account checks, file allowlist and archive verification. |
 | `tests/` | Shared synthetic fixtures and a mock engine. Crate-specific integration tests live beside their crates. |
 
-## Supported Engines & Hardware Presets
+## Windows Engines & Hardware Presets
 
 The [catalog](catalog/engines.toml) covers 11 executable adapters, a user-provided NVIDIA RTX Video SDK (BYOB) and one planned engine. Engine Settings hides the planned entry by default.
 
@@ -256,7 +261,7 @@ The [catalog](catalog/engines.toml) covers 11 executable adapters, a user-provid
 - **SeedVR2 3B and 7B** — One-click setup installs the pinned source (Apache-2.0) under `<data_dir>/sources/seedvr2/<commit>/` and verifies the SHA-256 of the weights before saving them to `<data_dir>/models/upscale-seedvr2-3b/` or `<data_dir>/models/upscale-seedvr2-7b/`.
 - **ProPainterX** — After you accept the non-commercial terms (S-Lab License 1.0), setup installs the pinned source under `<data_dir>/sources/propainterx/<commit>/` and verifies the SHA-256 of each of the three weight files before saving them to `<data_dir>/models/watermark-propainterx/`.
 - **Installation paths** — For both engines, use the setup dialog or Engine Settings to change the suggested paths or link existing folders. The source overrides `HINOMO_SEEDVR2_DIR` and `HINOMO_PROPAINTERX_DIR` take precedence over saved UI paths.
-- **DiffuEraser (experimental)** — Supply a compatible Diffusers model folder with `model_index.json` and safetensors weights. Place it at `<data_dir>/models/watermark-diffueraser/` or select it in the GUI.
+- **DiffuEraser (experimental)** — The Windows adapter processes individual frames. Supply a compatible Diffusers model folder with `model_index.json` and safetensors weights. Place it at `<data_dir>/models/watermark-diffueraser/` or select it in the GUI.
 - **NVIDIA RTX Video SDK (BYOB, advanced option)** — Register your SDK only if you want to re-encode files with it. Real-time upscaling in players such as MPC-BE requires no SDK setup here.
 - **Hinomo Studio updates** — In Engine Settings, check for releases manually or enable automatic checks. When no jobs, previews, installs or power actions are active, select **Update now** to verify the Ed25519 signature and the SHA-256 hashes of the ZIP and its files. The helper backs up managed files, replaces them and checks that the new app starts. If startup fails, it rolls back after confirming the new process has exited. Private mode disables automatic checks and in-app replacement. Manual check results stay in memory. Do not install a release that fails verification.
 - **Upstream update alerts** — Engine Settings checks for new commits in kukkiri, SeedVR2, ProPainterX and FlashVSR+. Open the changelog link or keep the current verified version. Private mode blocks automatic checks and allows manual checks only.

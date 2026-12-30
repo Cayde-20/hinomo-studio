@@ -20,7 +20,12 @@
 
 ## Apple Silicon 실험판
 
-Apple Silicon Mac(macOS 15 이상)에서 9개 엔진을 지원합니다. M4 Pro 24GB에서 kukkiri kiyo-v4, Lada BasicVSR++, LaMa, ProPainterX, TSPAN, SeedVR2 3B, FlashVSR+ Turbo, 일본어 자막용 Kotoba-Whisper v2.0과 WhisperX large-v3를 앱에서 설치하고 실제 영상이나 자막을 내보냈습니다. 미리 검증한 가중치를 재사용했습니다. 1초짜리 영상에서 SeedVR2는 최대 5프레임, FlashVSR+는 최대 20프레임을 검사했습니다. ProPainterX는 비상업용 조건에 별도 동의해야 합니다. [모델별 검증표](docs/MACOS-MODELS.md)에서 검사 범위를 확인하세요.
+Apple Silicon Mac(macOS 15 이상)의 엔진 목록에는 11개가 표시됩니다. M4 Pro 24GiB에서 [기존 9개 엔진](docs/MACOS-MODELS.md)을 앱에서 설치하고 미리 검증한 가중치로 영상이나 일본어 자막을 내보냈습니다. 대상은 kukkiri kiyo-v4, Lada BasicVSR++, LaMa, ProPainterX, TSPAN, SeedVR2 3B, FlashVSR+ Turbo, Kotoba-Whisper v2.0과 WhisperX large-v3입니다. 1초짜리 영상에서 SeedVR2는 최대 5프레임, FlashVSR+는 최대 20프레임을 검사했습니다. ProPainterX는 비상업용 조건에 별도 동의해야 합니다.
+
+새로 추가한 두 엔진은 실험 단계입니다. 설치 전에 [엔진별 이용 조건](THIRD-PARTY-NOTICES-macOS.md)을 확인하세요.
+
+- **kukkiri kiyo-ltx-v1.2**는 통합 메모리 36GiB 이상과 모델 저장 공간 약 16.5GB가 필요하며 단일 패스로 처리합니다. 24GiB Mac에서는 다운로드 전에 설치가 차단됐습니다. 조건을 충족한 기기에서의 추론은 아직 검증하지 않았습니다.
+- **[DiffuEraser](docs/MACOS-DIFFUERASER.md)**는 공식 영상 모델로 주변 프레임을 참고해 직접 표시한 영역을 채웁니다. 짧은 합성 영상 4종에서 MPS 추론과 VideoToolbox 내보내기를 각각 확인했습니다. 앱 내 설치와 대기열 내보내기는 아직 검증하지 않았습니다. 모델 파일은 약 11.2GB이며 ProPainter의 개인 비상업용 조건에 동의해야 합니다.
 
 영상 추론은 MPS를 사용하고, MP4는 VideoToolbox 하드웨어로만 인코딩합니다. H.264(기본값)와 HEVC 중 해당 Mac에서 실제 인코딩 검사를 통과한 항목만 표시합니다. 검증한 M4 Pro에서는 둘 다 통과했습니다. 앱과 DMG는 로컬용으로 서명하고 Apple 공증은 포함하지 않습니다.
 
@@ -231,7 +236,7 @@ Hinomo Studio/
 | `scripts/` | Windows 패키징, 경로·계정명 검사, 파일 허용 목록 및 압축 해제 검증을 담당합니다. |
 | `tests/` | 공용 합성 시험 자료와 모의 엔진이 있습니다. 크레이트별 통합 테스트는 각 크레이트의 tests 폴더에 있습니다. |
 
-## 지원 엔진 및 하드웨어 프리셋
+## Windows 지원 엔진 및 하드웨어 프리셋
 
 [카탈로그](catalog/engines.toml)에는 실행 어댑터 11개, 사용자가 직접 준비하는 NVIDIA RTX Video SDK(BYOB), 계획 항목 1개가 포함되어 있습니다. 엔진 설정에서는 기본적으로 계획 항목을 숨깁니다.
 
@@ -256,7 +261,7 @@ Hinomo Studio/
 - **SeedVR2 3B·7B** — 원클릭 설치 시 고정 커밋의 소스(Apache-2.0)를 `<data_dir>/sources/seedvr2/<commit>/`에 설치하고 SHA-256을 검증한 가중치를 `<data_dir>/models/upscale-seedvr2-3b/` 또는 `<data_dir>/models/upscale-seedvr2-7b/`에 저장합니다.
 - **ProPainterX** — 비상업용 조건(S-Lab License 1.0)에 동의하면 고정 커밋의 소스를 `<data_dir>/sources/propainterx/<commit>/`에 설치하고 가중치 3종의 SHA-256을 검증해 `<data_dir>/models/watermark-propainterx/`에 저장합니다.
 - **설치 위치** — 두 엔진 모두 설치 창이나 엔진 설정에서 기본 추천 경로를 변경하거나 기존 폴더를 연결할 수 있습니다. 소스 경로는 각각 `HINOMO_SEEDVR2_DIR`과 `HINOMO_PROPAINTERX_DIR` 환경변수가 UI에 저장한 경로보다 우선합니다.
-- **DiffuEraser (실험적)** — 호환 Diffusers 모델을 직접 준비해 주세요. `model_index.json`과 safetensors 가중치를 포함한 폴더를 `<data_dir>/models/watermark-diffueraser/`에 두거나 GUI에서 모델 폴더를 선택합니다.
+- **DiffuEraser (실험적)** — Windows 어댑터는 프레임을 한 장씩 처리합니다. 호환 Diffusers 모델을 직접 준비해 주세요. `model_index.json`과 safetensors 가중치를 포함한 폴더를 `<data_dir>/models/watermark-diffueraser/`에 두거나 GUI에서 모델 폴더를 선택합니다.
 - **NVIDIA RTX Video SDK (BYOB, 고급 옵션)** — MPC-BE 등에서 실시간 업스케일링으로 재생할 때는 필요 없습니다. 파일을 재인코딩할 때만 선택적으로 등록해 주세요.
 - **Hinomo Studio 업데이트** — 엔진 설정에서 직접 새 버전을 확인하거나 자동 확인을 켜세요. 작업·미리보기·설치가 끝나고 전원 예약이 없을 때 **지금 업데이트**를 누르면 앱이 Ed25519 서명과 ZIP·개별 파일의 SHA-256을 검증합니다. 도우미가 관리 파일을 백업하고 교체한 뒤 새 앱의 정상 기동을 확인합니다. 기동에 실패하면 새 프로세스의 종료를 확인한 뒤 자동으로 이전 버전을 복원합니다. 프라이빗 모드에서는 자동 조회와 앱 내 교체를 차단하고 수동 조회 결과를 메모리에만 보관합니다. 검증에 실패한 버전은 설치하지 마세요.
 - **업스트림 업데이트 알림** — 엔진 설정에서 kukkiri, SeedVR2, ProPainterX, FlashVSR+의 새 커밋을 확인하고 변경 내역 링크를 열거나 현재 검증 버전을 유지할 수 있습니다. 프라이빗 모드에서는 자동 조회를 차단하고 수동 조회만 허용합니다.

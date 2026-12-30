@@ -10,9 +10,11 @@ Apple Silicon에서 영상 복원, 수동 마스크 제거, 확대, 일본어 �
 4. **영상 불러오기**에서 파일을 선택한다. **처리 단계**에서 사용할 모델과 순서를 정하고 **샘플 미리보기 (1-5초)**로 영상 결과를 확인한다. 기본 선택은 kiyo-v4 하나다. 다른 작업만 진행하려면 이 단계를 끈다.
 5. 전체 영상 또는 시작·종료 구간을 지정한다. **내보내기**에서 코덱과 출력 폴더를 정한 뒤 **작업 실행**을 누른다. 원본을 유지하고 별도 MP4에 영상과 원본 오디오를 저장한다.
 
-출력은 **H.264**(기본값)와 **HEVC** 두 가지다. HEVC는 MP4에 `hvc1` 태그를 사용한다. 두 코덱 모두 FFmpeg로 `-allow_sw 0`을 지정해 짧은 영상의 하드웨어 인코딩에 성공한 항목만 표시한다. kiyo-v4 내부 작업에 H.264가 필요하므로 HEVC를 고르더라도 H.264 하드웨어 지원이 필요하다. 소프트웨어 인코더로 자동 전환하지 않는다.
+출력은 **H.264**(기본값)와 **HEVC** 두 가지다. HEVC는 MP4에 `hvc1` 태그를 사용한다. 두 코덱 모두 FFmpeg로 `-allow_sw 0`을 지정해 짧은 영상의 하드웨어 인코딩에 성공한 항목만 표시한다. kiyo-v4와 kiyo-ltx-v1.2는 내부 작업에 H.264가 필요하므로 HEVC를 고르더라도 H.264 하드웨어 지원이 필요하다. 소프트웨어 인코더로 자동 전환하지 않는다.
 
 ### 모델 선택
+
+엔진 설정에 표시되는 11개 중 기존 9개는 실제 앱 창에서 설치부터 내보내기까지 확인했다. 새로 추가한 [두 실험 엔진](#추가-실험-엔진)은 검증 범위와 사용 조건을 먼저 확인한다.
 
 | 작업 | 선택 방법 |
 |---|---|
@@ -23,6 +25,13 @@ Apple Silicon에서 영상 복원, 수동 마스크 제거, 확대, 일본어 �
 
 두 모델 모두 일본어 원문을 별도 SRT 파일로 저장한다. 영상과 함께 내보낼 때 **MP4에 자막 트랙 포함**을 켜면 플레이어에서 켜고 끌 수 있는 일본어 `mov_text` 트랙도 넣는다. 기본값은 꺼짐이다. 영상 처리 단계를 모두 끄면 자막 삽입과 영상 미리보기가 비활성화된다. 이때 **작업 실행**으로 SRT만 생성할 수 있다. 이 경우 비디오 인코더가 없어도 된다.
 
+### 추가 실험 엔진
+
+두 엔진 모두 [이용 조건](../THIRD-PARTY-NOTICES-macOS.md)을 확인하고 **엔진 설정**에서 설치한다. 모델 파일은 앱과 별도로 받는다. 처음에는 일반 모드에서 짧은 구간을 미리 본다. 두 엔진은 MPS가 필요하며 CUDA나 CPU로 자동 전환하지 않는다.
+
+- **모자이크 복원 → kukkiri kiyo-ltx-v1.2**는 통합 메모리가 **36GiB 이상**이어야 한다. 용량이 작거나 확인할 수 없으면 다운로드 전에 설치와 실행을 차단한다. 이 경우 kiyo-v4나 Lada를 선택한다. 앱은 MPS를 자동 선택하고 [kukkiri v0.19.9](../engines/mosaic-kukkiri-kiyo-ltx-v12/macos-arm64/pyproject.toml)로 단일 패스만 실행한다. LTX-2.x Community License가 적용된다. [모델 파일 9개](../engines/mosaic-kukkiri-kiyo-ltx-v12/macos-arm64/weights.json)는 약 16.5GB이며 다른 볼륨에서 작업하면 임시 사본에 같은 용량이 더 필요할 수 있다. 메모리 조건을 충족한 기기에서의 추론은 아직 검증하지 않았다.
+- **워터마크 제거 → [DiffuEraser](MACOS-DIFFUERASER.md)**를 선택하고 원본에서 지울 영역을 사각형으로 그린다. 공식 영상 모델은 주변 프레임을 함께 처리한다. 한 번에 22프레임씩, 긴 변을 최대 512픽셀로 제한해 추론한 뒤 지정한 영역만 원본 해상도에 맞춰 합성한다. 모델 파일 21개는 약 11.2GB다. ProPainter를 사용하므로 S-Lab 1.0의 개인 비상업용 조건에 동의해야 한다. Windows용 프레임별 Diffusers 모델 폴더는 이 경로에서 사용할 수 없다.
+
 ### 지원 범위
 
 | 항목 | 이번 빌드 |
@@ -31,7 +40,7 @@ Apple Silicon에서 영상 복원, 수동 마스크 제거, 확대, 일본어 �
 | 입력 | 720p·1080p SDR, 30fps 고정 프레임률, AAC 또는 무음으로 검증했다. 저프레임률 및 불규칙 시각의 짧은 합성 영상도 별도로 확인했다. HDR·4K·다른 오디오 형식과 모든 엔진의 가변 프레임률 처리는 미검증이다. |
 | 작업 | 여러 영상 단계의 순차 처리, 1–5초 미리보기, 구간 자르기, 취소, 영상 작업 복구, 비공개 모드, 일본어 SRT를 지원한다. |
 | 인코더 | 이 M4 Pro에서 H.264와 HEVC는 하드웨어 인코딩에 성공했다. |
-| 제외 | Intel Mac, LTX, 미검증 엔진, 자막 번역·이중 자막, Windows 전용 프리셋과 NVENC 체크포인트, 전원 예약, 앱 자동 교체는 제공하지 않는다. |
+| 제외 | Intel Mac, SeedVR2 7B, NVIDIA RTX Video SDK, 자막 번역·이중 자막, Windows 전용 프리셋과 NVENC 체크포인트, 전원 예약, 앱 자동 교체는 제공하지 않는다. |
 | 배포 | 앱과 DMG에 로컬용 ad hoc 서명을 적용한다. Developer ID 서명, Apple 공증, 공개 업로드는 수행하지 않는다. 다른 Mac에서 다운로드한 사본은 Gatekeeper가 차단할 수 있다. |
 
 ## 저장 위치와 문제 해결
@@ -57,14 +66,14 @@ open -n --env "HINOMO_FFMPEG_DIR=/opt/homebrew/bin" \
 
 기본 앱 데이터와 분리해 검사하려면 [로컬 실행기](../scripts/launch-macos-local.command)에 모델 폴더를 지정한다. 해당 폴더의 상위 디렉터리에 엔진 실행 환경과 작업 이력을 저장한다. 자주 쓰는 방법과 패키지 점검 절차는 [로컬 검증 기록](MACOS-HANDOFF.md)을 참고한다.
 
-기본 검증 폴더는 `tmp/mac-port/engines-arm64/data`다. 설치기가 관리하는 가중치와 설정 파일은 9개 엔진 합계 40개로 약 21GB였다. 검사 폴더에 남아 있던 WhisperX용 Punkt 아카이브 1개는 Mac 어댑터에서 사용하지 않아 이 수치에서 제외했다. 새로 설치한 관리 환경과 캐시에 약 9.4GiB, 외부 소스에 약 64MiB를 더 사용했다. 실행 환경과 캐시 크기는 설치 상태에 따라 달라진다. 모델, 동의 기록, Python 환경은 앱과 DMG에 포함되지 않는다.
+기본 검증 폴더는 `tmp/mac-port/engines-arm64/data`다. 설치기가 관리하는 가중치와 설정 파일은 기존 9개 엔진 합계 40개로 약 21GB였다. 검사 폴더에 남아 있던 WhisperX용 Punkt 아카이브 1개는 Mac 어댑터에서 사용하지 않아 이 수치에서 제외했다. 새로 설치한 관리 환경과 캐시에 약 9.4GiB, 외부 소스에 약 64MiB를 더 사용했다. 실행 환경과 캐시 크기는 설치 상태에 따라 달라진다. 모델, 동의 기록, Python 환경은 앱과 DMG에 포함되지 않는다.
 
 기존 모델 폴더를 쓸 때는 `HINOMO_TEST_MODELS_DIR`에 마지막 디렉터리 이름이 `models`인 절대 경로를 지정한다. 새 환경에서는 앱에서 엔진별 이용 조건을 확인하고 설치한다. `tmp`를 정리하기 전에 모델과 출력, 복구에 필요한 체크포인트를 보존한다.
 
 언어, 일반 출력 폴더, 마스크 프리셋은 WebKit의 로컬 저장소를 사용한다. `HINOMO_DATA_DIR`을 바꿔도 같은 앱의 설정을 공유할 수 있으므로 출력 경로를 확인한다. 비공개 모드에서 지정한 별도 출력 폴더는 모드를 나가면 초기화된다.
 
 ```sh
-# 창을 열지 않고 서명과 엔진별 디렉터리 확인
+# 서명과 기존 9개 엔진의 디렉터리 확인. LTX와 DiffuEraser 폴더가 없으면 안내만 표시한다.
 scripts/launch-macos-local.command --check
 # 기존 모델을 쓰는 로컬 앱 실행
 HINOMO_TEST_MODELS_DIR="$HOME/Hinomo Test/models" scripts/launch-macos-local.command
@@ -120,16 +129,29 @@ cargo test --workspace --locked --no-fail-fast -- --test-threads=1
 ```sh
 xcrun swift scripts/check-macos-video.swift
 export HINOMO_ENGINES_DIR="$PWD/target/release/bundle/macos/Hinomo Studio.app/Contents/Resources/engines"
-cargo test -p hinomo-desktop --locked --test macos_mps -- --ignored --test-threads=1 --nocapture --skip macos_propainterx --skip macos_seedvr2_3b --skip macos_flashvsr --skip macos_whisperx --skip macos_cached_model_inventory
+cargo test -p hinomo-desktop --locked --test macos_mps -- --ignored --test-threads=1 --nocapture \
+  --skip macos_propainterx --skip macos_seedvr2_3b --skip macos_flashvsr --skip macos_whisperx \
+  --skip macos_cached_model_inventory --skip macos_kiyo_ltx --skip macos_diffueraser
 # WhisperX 일본어 음성 인식 및 시간 정렬
 cargo test -p hinomo-desktop --locked --test macos_mps -- --ignored --test-threads=1 --nocapture macos_whisperx
 # 통합 메모리와 디스크에 여유가 있을 때만 실행
 cargo test -p hinomo-desktop --locked --test macos_mps -- --ignored --test-threads=1 --nocapture macos_seedvr2_3b macos_flashvsr
 # ProPainterX 비상업용 조건에 동의한 경우
 cargo test -p hinomo-desktop --locked --test macos_mps -- --ignored --test-threads=1 --nocapture macos_propainterx
-# 기존 로컬 가중치 확인. 모델을 새로 받거나 지우지 않는다.
+# 다운로드·삭제 없이 캐시 검사. DiffuEraser 포함 10개가 필요하며 36GiB 이상에서는 LTX까지 11개가 필요하다.
 HINOMO_TEST_MODELS_DIR="$PWD/tmp/mac-port/engines-arm64/data/models" \
   cargo test -p hinomo-desktop --locked --test macos_mps -- --ignored --test-threads=1 --nocapture macos_cached_model_inventory
+```
+
+두 실험 엔진의 검사는 각각 해당 모델 파일만 임시 데이터 폴더에 복사한다. 아래 명령은 설치 시 이용 조건에 동의한 것으로 처리하므로 각 조건에 동의한 경우에만 해당 명령을 실행한다. 캐시 경로는 실제 `models` 폴더로 바꾼다. LTX 파일은 그 아래 `mosaic-kukkiri-kiyo-ltx-v12/kiyo-ltx-v1.2/`에, DiffuEraser 파일은 `watermark-diffueraser/`에 준비한다. LTX 검사는 36GiB 미만에서 설치 차단만 확인하고 종료한다.
+
+```sh
+# LTX-2.x Community License에 동의하고 36GiB 이상에서 kiyo-ltx-v1.2 파일 9개를 준비한 경우
+HINOMO_TEST_MODELS_DIR="$PWD/tmp/mac-port/engines-arm64/data/models" \
+  cargo test -p hinomo-desktop --locked --test macos_mps -- --ignored --exact macos_kiyo_ltx --test-threads=1 --nocapture
+# ProPainter의 개인 비상업용 조건과 SD 1.5 등 모델별 조건에 동의하고 DiffuEraser 파일 21개를 준비한 경우
+HINOMO_TEST_MODELS_DIR="$PWD/tmp/mac-port/engines-arm64/data/models" \
+  cargo test -p hinomo-desktop --locked --test macos_mps -- --ignored --exact macos_diffueraser --test-threads=1 --nocapture
 ```
 
 [진단 스크립트](../scripts/check-macos-video.swift) 뒤에 MP4 파일을 지정하면 AVFoundation 재생 가능 여부와 시작·끝 근처의 프레임도 확인한다. [실기 테스트](../apps/desktop/src-tauri/tests/macos_mps.rs)의 `macos_queue`도 세 출력 파일에 이 검사를 수행한다. 하드웨어 세션 생성 성공과 앱에서 사용하는 FFmpeg의 코덱 지원은 각각 확인해야 한다.
@@ -144,7 +166,7 @@ HINOMO_TEST_MODELS_DIR="$PWD/tmp/mac-port/engines-arm64/data/models" \
 
 M4 Pro 24GB에서 FFmpeg 9.1과 Python 3.12를 사용했다. 영상 엔진과 Kotoba-Whisper는 torch 2.14.0을 사용한다. [WhisperX 전용 환경](MACOS-WHISPERX.md)은 torch·torchaudio 2.8.0과 CTranslate2 4.9.5를 사용한다. 입력은 움직이는 색상 패턴에 픽셀화 영역을 넣은 합성 영상과 일본어 합성 음성이다. 실제 영상의 복원 품질이나 처리 속도를 보장하는 벤치마크로 사용할 수 없다.
 
-**9개 엔진을 담은 로컬판**에서 [모델별 검증표](MACOS-MODELS.md)의 통과 기준을 충족한 항목은 LTX를 제외한 12개 중 9개다. 공식 DiffuEraser와 SeedVR2 7B의 실제 추론은 미검증이며 NVIDIA RTX Video SDK는 Apple GPU에서 쓸 수 없다.
+[모델별 검증표](MACOS-MODELS.md)의 **앱 통과** 기준을 충족한 엔진은 Mac 목록 11개 중 9개다. 별도로 [공식 DiffuEraser](MACOS-DIFFUERASER.md)는 합성 영상 4종으로 MPS 추론과 VideoToolbox 출력을 각각 확인했다. 신규 엔진을 앱에 설치하고 대기열에서 내보내는 검사는 남아 있다. LTX는 24GiB에서 설치 차단을 확인했다.
 
 - 일반 회귀 검사와 별도 실기 검사의 범위는 [로컬 검증 기록](MACOS-HANDOFF.md)에 정리했다. Windows GPU 검사는 Mac 실기 결과에 포함하지 않았다.
 - 종료 신호를 보낸 후 macOS에서 프로세스 그룹을 조회할 때 한 차례 `EPERM`이 발생했다. 기존 종료 제한 시간 안에서 조회를 반복하도록 수정했다. 오류가 계속되면 종료 확인 실패로 처리한다. 작업 취소 후 자식과 손자 프로세스가 모두 사라지는지 30회 반복 검사하고 전체 회귀 검사에서도 확인했다.

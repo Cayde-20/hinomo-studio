@@ -1,6 +1,6 @@
 # Hinomo Studio macOS 포팅 계획
 
-첫 실험판 이후의 범위와 결과는 [모델별 검증 기록](MACOS-MODELS.md)에서 관리한다. LTX는 현재 검증 대상에서 제외한다.
+첫 실험판 이후의 범위와 결과는 [모델별 검증 기록](MACOS-MODELS.md)에서 관리한다. 기존 9개 엔진에 [공식 DiffuEraser 영상 처리](MACOS-DIFFUERASER.md)와 통합 메모리 36GiB 이상 기기용 kiyo-ltx-v1.2를 실험 기능으로 추가했다. LTX 추론은 해당 기기에서 별도 검증이 필요하다.
 
 > **진행 결과** · 아래 계획의 0–3단계를 M4 Pro에서 수행했다. 4단계는 로컬 서명과 DMG 검증까지 진행했다. Windows 원격 CI, Developer ID 서명, 공증, 타 사용자 배포 검증은 이번 로컬 작업의 범위에서 제외했다. 실제 설치 방법·실측 결과·남은 제약은 [macOS 사용 안내](MACOS.md)에 기록했다. 아래의 예상 일정과 미확인 항목은 구현 전 조사 당시의 기록이다.
 
@@ -21,7 +21,7 @@ React·Tauri 2 UI, Rust 작업 큐와 SQLite, [IPC v1](IPC.md), Python 어댑터
 
 ## 검증한 근거
 
-Hinomo가 고정한 kukkiri `8de1e03a`는 이미 Apple Silicon을 실험적으로 지원한다. Darwin에서 NVIDIA 의존성을 제외하고 PyTorch MPS를 선택하며, 영상 인코딩에는 VideoToolbox를 쓴다. 같은 리비전의 kiyo-ltx는 메모리 36GB 미만에서 실행을 거부하고, 안내 속도도 약 1fps다. 현재 24GB 장비에서는 kiyo-v4가 적합하다. [Mac 안내][mac] · [패키지 선언][deps] · [GPU 선택][device] · [인코더][video] · [CLI 제한][cli]
+초기 조사 당시 Hinomo가 고정한 kukkiri `8de1e03a`는 이미 Apple Silicon을 실험적으로 지원했다. Darwin에서 NVIDIA 의존성을 제외하고 PyTorch MPS를 선택하며, 영상 인코딩에는 VideoToolbox를 쓴다. 같은 리비전의 kiyo-ltx는 메모리 36GiB 미만에서 실행을 거부하고, 안내 속도도 약 1fps다. 현재 24GiB 장비에서는 kiyo-v4가 적합하다. [Mac 안내][mac] · [패키지 선언][deps] · [GPU 선택][device] · [인코더][video] · [CLI 제한][cli]
 
 | 이번 조사에서 실행한 항목 | 결과와 의미 |
 |---|---|
@@ -99,11 +99,12 @@ printf '%s\n' 'torch==2.14.0' 'torchvision==0.29.0' 'numpy>=2' \
 
 초기 배포는 DMG 수동 업데이트로 한다. [Windows용 서명 ZIP 업데이트](../crates/runtime/src/portable/mod.rs)와 [전원 예약](../crates/runtime/src/power.rs)은 Mac UI에서 제공하지 않는다. [제3자 고지 검사](../scripts/check-runtime-notices.py)에 Mac 대상 의존성 목록을 추가하고, 한·영 사용자 안내에 실측 기기와 제약을 기록한다.
 
-## 후속 엔진 우선순위
+## 첫 실험판 이후의 진행 상황
 
-1. **LaMa·TSPAN**의 기존 CPU 경로를 기준으로 먼저 정확성을 확인하고 MPS 연산과 성능을 따로 측정한다. v4와 연결해 다단계 처리와 FFV1 재개를 검증한다.
-2. **자막·번역**은 Kotoba-Whisper CPU 실행 가능성부터 확인한다. 키 저장을 제공하기 전에 [현재 메모리 저장소](../apps/desktop/src-tauri/src/runtime/mod.rs)를 [macOS Keychain](https://docs.rs/keyring/3.6.3/keyring/)으로 연결해 재시작·삭제·접근 거부를 시험한다. 프라이빗 모드의 원격 전송 기본 차단을 유지한다.
-3. **kiyo-ltx-v1.2**는 36GB 이상 실기에서 설치·속도·메모리·취소를 새로 검증한다. SeedVR2, FlashVSR+, ProPainterX, DiffuEraser와 WhisperX는 각각 의존성과 실제 연산을 확인한 뒤 지원 목록에 추가한다.
+1. **LaMa·TSPAN**은 kiyo-v4와 함께 실행해 MPS 다단계 처리, FFV1 재개와 내보내기를 확인했다.
+2. **자막·번역**은 Kotoba-Whisper와 WhisperX로 일본어 원문 자막까지 검증했다. 키 저장을 제공하기 전에 [현재 메모리 저장소](../apps/desktop/src-tauri/src/runtime/mod.rs)를 [macOS Keychain](https://docs.rs/keyring/3.6.3/keyring/)으로 연결해 재시작·삭제·접근 거부를 시험한다. 프라이빗 모드의 원격 전송 기본 차단을 유지한다.
+3. **SeedVR2, FlashVSR+, ProPainterX와 Lada**는 짧은 합성 영상에서 실제 앱 대기열과 내보내기를 확인했다.
+4. **kiyo-ltx-v1.2**는 36GiB 이상 실기에서 설치·속도·메모리·취소를 별도로 검증해야 한다. **[DiffuEraser](MACOS-DIFFUERASER.md)**는 공식 영상 모델의 MPS 추론과 하드웨어 출력을 확인했다. 새 엔진에 동의한 뒤 앱에서 설치·내보내기를 검증하는 단계가 남았다.
 
 [mac]: https://github.com/treehog2/kukkiri/blob/8de1e03af4b005162c5c0f008a30e6b18962df8f/README.md#mac-apple-silicon-experimental
 [deps]: https://github.com/treehog2/kukkiri/blob/8de1e03af4b005162c5c0f008a30e6b18962df8f/pyproject.toml#L10-L25
