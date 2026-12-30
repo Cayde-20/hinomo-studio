@@ -254,6 +254,15 @@ fn lama_deps_available() -> bool {
 }
 
 fn make_test_video(path: &Path, seconds: u32) {
+    make_video_with_size(path, seconds, "160x120");
+}
+
+// Hardware encoders can reject the smaller frames used by preview tests.
+fn make_encode_test_video(path: &Path, seconds: u32) {
+    make_video_with_size(path, seconds, "320x240");
+}
+
+fn make_video_with_size(path: &Path, seconds: u32, size: &str) {
     let output = std::process::Command::new("ffmpeg")
         .args([
             "-v",
@@ -263,7 +272,7 @@ fn make_test_video(path: &Path, seconds: u32) {
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=size=320x240:rate=24",
+            &format!("testsrc2=size={size}:rate=24"),
             "-f",
             "lavfi",
             "-i",
@@ -383,7 +392,7 @@ async fn major_3_progress_events_drain_before_terminal_state_and_never_revert() 
     let source = dir.path().join("short.mp4");
     let output_dir = dir.path().join("outputs");
     fs::create_dir(&output_dir).unwrap();
-    make_test_video(&source, 2);
+    make_encode_test_video(&source, 2);
 
     let engines_dir = test_engines_dir();
     let lama_cmd = EngineCommand {
@@ -1879,7 +1888,7 @@ async fn preview_and_supervisor_use_updated_tools_without_path() {
                 ]
             })).unwrap();
         let preview = runtime.run_preview_sample(input).await.unwrap();
-        assert_eq!((preview.width, preview.height), (640, 480));
+        assert_eq!((preview.width, preview.height), (320, 240));
         assert_eq!(preview.frames.len(), 2);
         return;
     }
@@ -2019,7 +2028,7 @@ async fn preview_applies_clip_once_and_runs_both_stages() {
         .iter()
         .any(|(id, p)| id == UPSCALE_TSPAN_ENGINE_ID && *p > 50.0));
     assert!(recorder.0.lock().unwrap().is_empty());
-    assert_eq!((preview.width, preview.height), (640, 480));
+    assert_eq!((preview.width, preview.height), (320, 240));
     assert_eq!(preview.frames.len(), 2);
     assert_eq!(preview.frames[0].timestamp_ms, 1500);
     for frame in preview.frames {
@@ -2198,7 +2207,7 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
     let source = dir.path().join("source.mp4");
     let output_dir = dir.path().join("outputs");
     fs::create_dir(&output_dir).unwrap();
-    make_test_video(&source, 2);
+    make_encode_test_video(&source, 2);
 
     let engines_dir = test_engines_dir();
     let runtime = AppRuntime::new(
@@ -2212,7 +2221,7 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
     .unwrap()
     .with_engine_command_overrides(all_engine_overrides(&engines_dir));
 
-    // 1) Default 3-stage order: Watermark -> Mosaic -> Upscale (2x => 320x240)
+    // 1) Default 3-stage order: Watermark -> Mosaic -> Upscale (2x => 640x480)
     let (tx1, mut rx1) = mpsc::unbounded_channel();
     let submitted1 = runtime
         .submit_job(
@@ -2414,7 +2423,7 @@ async fn verify_resume_checkpoint(checkpoint_mode: CheckpointMode, codec: &str) 
     let source = dir.path().join("source.mp4");
     let output_dir = dir.path().join("outputs");
     fs::create_dir(&output_dir).unwrap();
-    make_test_video(&source, 2);
+    make_encode_test_video(&source, 2);
 
     let engines_dir = test_engines_dir();
     let stage1_log = dir.path().join("stage1_calls.log");
@@ -2880,7 +2889,7 @@ async fn minor_1_hardware_tier_presets_apply_when_stage_params_omitted() {
     let source = dir.path().join("short.mp4");
     let output_dir = dir.path().join("outputs");
     fs::create_dir(&output_dir).unwrap();
-    make_test_video(&source, 1);
+    make_encode_test_video(&source, 1);
 
     let engines_dir = test_engines_dir();
     let params_log = dir.path().join("tspan_received_params.json");
@@ -3007,7 +3016,7 @@ async fn minor_2_restart_resume_preserves_original_nvenc_codec() {
     let source = dir.path().join("short.mp4");
     let output_dir = dir.path().join("outputs");
     fs::create_dir(&output_dir).unwrap();
-    make_test_video(&source, 1);
+    make_encode_test_video(&source, 1);
 
     let engines_dir = test_engines_dir();
     let stage2_flag = dir.path().join("fail_stage2.flag");
@@ -3215,7 +3224,7 @@ async fn minor_4_list_jobs_preserves_deterministic_newest_first_order() {
     let source = dir.path().join("short.mp4");
     let output_dir = dir.path().join("outputs");
     fs::create_dir(&output_dir).unwrap();
-    make_test_video(&source, 1);
+    make_encode_test_video(&source, 1);
 
     let engines_dir = test_engines_dir();
     let mut submitted_ids = Vec::new();
@@ -4495,7 +4504,7 @@ async fn m4_submit_job_dry_run_e2e_diffueraser_ltx_seedvr2() {
     let source = dir.path().join("m4_source.mp4");
     let output_dir = dir.path().join("outputs");
     fs::create_dir(&output_dir).unwrap();
-    make_test_video(&source, 1);
+    make_encode_test_video(&source, 1);
 
     let engines_dir = test_engines_dir();
     let py = python_for_tests();
