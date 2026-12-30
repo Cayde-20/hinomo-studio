@@ -5,13 +5,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk"))
 import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every native library)
+import hinomo_device  # noqa: E402
 
 import json  # noqa: E402
 import math  # noqa: E402
 import re  # noqa: E402
 from contextlib import contextmanager, redirect_stderr, redirect_stdout  # noqa: E402
 
-DEVICES = ("auto", "cuda", "cpu")
+DEVICES = hinomo_device.DEVICES
 COMPUTE_TYPES = ("float16", "int8", "int8_float16", "float32", "default")
 VAD_METHODS = ("silero", "pyannote")
 DEFAULT_MODEL_ID = "large-v3"
@@ -66,7 +67,7 @@ def parse_request(spec):
 
     device = params.get("device", DEFAULT_DEVICE)
     if device not in DEVICES:
-        _invalid("params.device must be auto, cuda or cpu")
+        _invalid("params.device must be auto, cuda, rocm or cpu")
 
     compute_type = params.get("compute_type", DEFAULT_COMPUTE_TYPE)
     if compute_type not in COMPUTE_TYPES:
@@ -273,6 +274,32 @@ def _progress_stream(session, phase, message):
         yield
 
 
+@contextmanager
+def _silero_import_compat(enabled):
+    # WhisperX imports pyannote 3 even with Silero VAD. Its annotations and
+    # default Audio instance reference APIs removed from ROCm torchaudio.
+    # Only cover import/model construction. Audio is decoded with PyAV.
+    if not enabled:
+        yield
+        return
+    from typing import Any
+    import torchaudio
+
+    added = []
+    try:
+        if not hasattr(torchaudio, "AudioMetaData"):
+            torchaudio.AudioMetaData = Any
+            added.append("AudioMetaData")
+        if not hasattr(torchaudio, "list_audio_backends"):
+            import soundfile  # noqa: F401
+            torchaudio.list_audio_backends = lambda: ["soundfile"]
+            added.append("list_audio_backends")
+        yield
+    finally:
+        for name in added:
+            delattr(torchaudio, name)
+
+
 def run_whisperx(session, request, av, numpy):
     try:
         import torch
@@ -283,22 +310,28 @@ def run_whisperx(session, request, av, numpy):
     except ImportError as error:
         raise EngineFailure("UNSUPPORTED", f"whisperx is not installed: {error.name}") from error
 
-    cuda_available = torch.cuda.is_available()
-    if request["device"] == "cuda" and not cuda_available:
-        raise EngineFailure("UNSUPPORTED", "CUDA was requested but is not available")
-    device = "cuda" if request["device"] == "cuda" or (request["device"] == "auto" and cuda_available) else "cpu"
+    try:
+        align_device = hinomo_device.select_torch_device(torch, request["device"])
+    except RuntimeError as error:
+        raise EngineFailure("UNSUPPORTED", str(error)) from error
+    rocm_runtime = hinomo_device.is_rocm(torch)
+    asr_device = "cpu" if (rocm_runtime or request["device"] == "rocm") else align_device
     compute_type = request["compute_type"]
-    if device == "cpu" and compute_type == "float16":
+    if asr_device == "cpu" and compute_type == "float16":
         compute_type = "int8"
+    if (rocm_runtime or request["device"] == "rocm") and align_device == "cuda":
+        session.emit("warning", message="CTranslate2 ASR falls back to CPU int8 on ROCm; PyTorch alignment uses ROCm GPU")
 
     if request["diarize"]:
         raise EngineFailure("UNSUPPORTED", "speaker diarization requires an explicit Hugging Face token and is disabled by default")
 
     try:
-        with _progress_stream(session, 0, "loading whisperx model"):
+        with _progress_stream(session, 0, "loading whisperx model"), _silero_import_compat(
+            rocm_runtime and request["vad_method"] == "silero"
+        ):
             model = whisperx.load_model(
                 request["model_id"],
-                device=device,
+                device=asr_device,
                 compute_type=compute_type,
                 vad_method=request["vad_method"],
                 language=request["language"],
@@ -325,13 +358,13 @@ def run_whisperx(session, request, av, numpy):
 
     try:
         with _progress_stream(session, 200, "aligning subtitle timestamps"):
-            align_model, metadata = whisperx.load_align_model(language_code=detected_language, device=device)
+            align_model, metadata = whisperx.load_align_model(language_code=detected_language, device=align_device)
             aligned = whisperx.align(
                 segments,
                 align_model,
                 metadata,
                 audio,
-                device=device,
+                device=align_device,
                 return_char_alignments=False,
                 print_progress=True,
             )

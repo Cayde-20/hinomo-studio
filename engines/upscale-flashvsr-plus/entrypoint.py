@@ -1,10 +1,12 @@
 """Apache-2.0 FlashVSR+ video upscaler (IPC v1)."""
 
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk"))
 import hinomo_ipc
+import hinomo_device
 import math
 import seedvr2_runner as video
 
@@ -82,11 +84,19 @@ def build_upscaler(request, modules, model):
     except ImportError as error:
         raise video.EngineFailure("UNSUPPORTED", f"missing FlashVSR+ dependency: {error.name}") from error
     if not torch.cuda.is_available():
-        raise video.EngineFailure("UNSUPPORTED", "FlashVSR+ requires CUDA")
+        raise video.EngineFailure("UNSUPPORTED", "FlashVSR+ requires CUDA or ROCm")
+    # This pipeline also uses temporal convolutions. Exclude the solver
+    # associated with display driver timeouts on Windows Navi 21.
+    if (sys.platform == "win32" and hinomo_device.is_rocm(torch)
+            and getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] == "gfx1030"):
+        os.environ.setdefault("MIOPEN_DEBUG_CONV_DIRECT_NAIVE_CONV_FWD", "0")
 
     root, preset, decoder = model
     full = request["mode"] == "full"
-    kernel = "triton_block_sparse" if request["attention"] == "flash_attn" else "sdpa"
+    attention = request["attention"]
+    if hinomo_device.is_rocm(torch) and attention == "flash_attn":
+        attention = "sdpa"
+    kernel = "triton_block_sparse" if attention == "flash_attn" else "sdpa"
     config = stream_config_for_mode(
         preset, device="cuda:0", attn_kernel=kernel,
         offload_original_cache=request["mode"] == "tiny-long",
