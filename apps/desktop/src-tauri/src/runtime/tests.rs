@@ -163,7 +163,7 @@ async fn missing_metal_prevents_package_download_and_marks_the_catalog() {
     )
     .unwrap();
     let catalog = app.list_engines().unwrap();
-    assert_eq!(catalog.len(), 11);
+    assert_eq!(catalog.len(), 12);
     assert!(catalog.iter().all(
         |engine| engine.unavailable_reason == Some("metal_unavailable") && !engine.installable
     ));

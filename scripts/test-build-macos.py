@@ -58,6 +58,7 @@ class BuildTests(unittest.TestCase):
             "upscale-tspan": (),
             "upscale-flashvsr-plus": (),
             "upscale-seedvr2-3b": (),
+            "upscale-seedvr2-7b": (),
             "stt-kotoba-whisper": ("recognize.py",),
             "stt-whisperx": ("whisperx_mps.py", "weights.json"),
         }

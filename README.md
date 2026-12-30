@@ -20,12 +20,13 @@ The portable ZIP includes both guides and the license files. Screenshots and sou
 
 ## Apple Silicon preview
 
-The arm64 preview for macOS 15 or later lists 11 engines. On an M4 Pro with 24 GiB of unified memory, we installed [nine engines](docs/MACOS-MODELS.md) in the app and exported video or Japanese subtitles using pre-verified weights. These were kukkiri kiyo-v4, Lada BasicVSR++, LaMa, ProPainterX, TSPAN, SeedVR2 3B, FlashVSR+ Turbo, Kotoba-Whisper v2.0 and WhisperX large-v3. One-second tests covered up to five frames with SeedVR2 and 20 with FlashVSR+. ProPainterX requires a separate non-commercial opt-in.
+The arm64 preview for macOS 15 or later lists 12 engines. On an M4 Pro with 24 GiB of unified memory, we installed [nine engines](docs/MACOS-MODELS.md) in the app and exported video or Japanese subtitles using pre-verified weights. These were kukkiri kiyo-v4, Lada BasicVSR++, LaMa, ProPainterX, TSPAN, SeedVR2 3B, FlashVSR+ Turbo, Kotoba-Whisper v2.0 and WhisperX large-v3. One-second tests covered up to five frames with SeedVR2 and 20 with FlashVSR+. ProPainterX requires a separate non-commercial opt-in.
 
 For subtitles, choose Kotoba-Whisper for Japanese or WhisperX large-v3 for multilingual speech. WhisperX accepts a language code or `auto`. [Subtitle settings](docs/MACOS.md#자막-생성-및-번역) support local and remote translation profiles, a term dictionary, translated SRT, bilingual `.dual.srt` and a selectable MP4 track. Private jobs require one-time approval for remote translation.
 
-Two more engines are experimental. Review their [terms](THIRD-PARTY-NOTICES-macOS.md) before installing.
+Three more engines are experimental. Review their [terms](THIRD-PARTY-NOTICES-macOS.md) before installing.
 
+- **[SeedVR2 7B FP16](docs/MACOS-SEEDVR2.md)** is available on Macs with at least 32 GiB of unified memory. It uses about 17 GB of model files and upscales one frame at a time at 2×. The 32 GiB threshold is experimental. Inference with 7B weights remains unverified.
 - **kukkiri kiyo-ltx-v1.2** requires at least 36 GiB of unified memory and about 16.5 GB for model files. It runs in a single pass. The 24 GiB Mac blocked installation before download. Inference on eligible hardware remains unverified.
 - **[DiffuEraser](docs/MACOS-DIFFUERASER.md)** uses the official video models to fill manually marked areas using nearby frames. Four short synthetic clips passed MPS inference and separate VideoToolbox export checks. In-app installation and queue export remain unverified. Model files take about 11.2 GB. The included ProPainter step requires acceptance of personal, non-commercial use terms.
 

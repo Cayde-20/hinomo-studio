@@ -807,7 +807,9 @@ pub fn resolve_video_params(
         }
         if matches!(
             id,
-            UPSCALE_SEEDVR2_3B_ENGINE_ID | UPSCALE_FLASHVSR_PLUS_ENGINE_ID
+            UPSCALE_SEEDVR2_3B_ENGINE_ID
+                | UPSCALE_SEEDVR2_7B_ENGINE_ID
+                | UPSCALE_FLASHVSR_PLUS_ENGINE_ID
         ) && options.iter().any(|(key, value)| {
             // Earlier Mac builds saved color_fix=false. Resuming those jobs
             // must reproduce their plan even when new jobs use correction.
@@ -1717,43 +1719,40 @@ mod tests {
     #[test]
     fn apple_seedvr2_keeps_verified_limits_even_with_a_saved_cuda_tier() {
         let catalog = EngineCatalog::for_backend(crate::catalog::ComputeBackend::AppleMps).unwrap();
-        let resolve = |options: &Map<String, Value>| {
-            resolve_video_params(
-                &catalog,
-                UPSCALE_SEEDVR2_3B_ENGINE_ID,
-                Some(HardwareTier::Below8Gb),
-                options,
-            )
-        };
-        let params = resolve(&Map::new()).unwrap();
-        for (key, expected) in [
-            ("precision", json!("fp16")),
-            ("attention", json!("sdpa")),
-            ("device", json!("mps")),
-            ("color_correction", json!("none")),
-            ("batch_size", json!(1)),
-            ("blocks_to_swap", json!(0)),
-            ("vae_encode_tile_size", json!(128)),
-            ("vae_decode_tile_size", json!(128)),
-            ("vae_overlap", json!(32)),
-            ("scale", json!(2)),
-        ] {
-            assert_eq!(params[key], expected, "{key}");
-        }
-        assert!(!params.contains_key("hardware_tier_gb"));
-        assert_eq!(resolve(&params).unwrap(), params);
-        for (key, value) in [
-            ("precision", json!("fp8")),
-            ("attention", json!("flash_attn")),
-            ("device", json!("cpu")),
-            ("scale", json!(4)),
-            ("batch_size", json!(5)),
-            ("blocks_to_swap", json!(8)),
-            ("vae_decode_tile_size", json!(512)),
-        ] {
-            let mut options = Map::new();
-            options.insert(key.into(), value);
-            assert!(resolve(&options).is_err(), "{key}");
+        for id in [UPSCALE_SEEDVR2_3B_ENGINE_ID, UPSCALE_SEEDVR2_7B_ENGINE_ID] {
+            let resolve = |options: &Map<String, Value>| {
+                resolve_video_params(&catalog, id, Some(HardwareTier::Below8Gb), options)
+            };
+            let params = resolve(&Map::new()).unwrap();
+            for (key, expected) in [
+                ("precision", json!("fp16")),
+                ("attention", json!("sdpa")),
+                ("device", json!("mps")),
+                ("color_correction", json!("none")),
+                ("batch_size", json!(1)),
+                ("blocks_to_swap", json!(0)),
+                ("vae_encode_tile_size", json!(128)),
+                ("vae_decode_tile_size", json!(128)),
+                ("vae_overlap", json!(32)),
+                ("scale", json!(2)),
+            ] {
+                assert_eq!(params[key], expected, "{key}");
+            }
+            assert!(!params.contains_key("hardware_tier_gb"));
+            assert_eq!(resolve(&params).unwrap(), params);
+            for (key, value) in [
+                ("precision", json!("fp8")),
+                ("attention", json!("flash_attn")),
+                ("device", json!("cpu")),
+                ("scale", json!(4)),
+                ("batch_size", json!(5)),
+                ("blocks_to_swap", json!(8)),
+                ("vae_decode_tile_size", json!(512)),
+            ] {
+                let mut options = Map::new();
+                options.insert(key.into(), value);
+                assert!(resolve(&options).is_err(), "{key}");
+            }
         }
     }
 

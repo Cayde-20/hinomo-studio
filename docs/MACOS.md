@@ -16,7 +16,7 @@ Apple Silicon에서 영상 복원, 수동 마스크 제거, 확대, 다국어 �
 
 ### 모델 선택
 
-엔진 설정에 표시되는 11개 중 기존 9개는 실제 앱 창에서 설치부터 내보내기까지 확인했다. 새로 추가한 [두 실험 엔진](#추가-실험-엔진)은 검증 범위와 사용 조건을 먼저 확인한다.
+엔진 설정에 표시되는 12개 중 기존 9개는 실제 앱 창에서 설치부터 내보내기까지 확인했다. 추가한 [세 실험 엔진](#추가-실험-엔진)은 검증 범위와 사용 조건을 먼저 확인한다.
 
 | 작업 | 선택 방법 |
 |---|---|
@@ -35,8 +35,9 @@ Apple Silicon에서 영상 복원, 수동 마스크 제거, 확대, 다국어 �
 
 ### 추가 실험 엔진
 
-두 엔진 모두 [이용 조건](../THIRD-PARTY-NOTICES-macOS.md)을 확인하고 **엔진 설정**에서 설치한다. 모델 파일은 앱과 별도로 받는다. 처음에는 일반 모드에서 짧은 구간을 미리 본다. 두 엔진은 MPS가 필요하며 CUDA나 CPU로 자동 전환하지 않는다.
+세 엔진 모두 [이용 조건](../THIRD-PARTY-NOTICES-macOS.md)을 확인하고 **엔진 설정**에서 설치한다. 모델 파일은 앱과 별도로 받는다. 처음에는 일반 모드에서 짧은 구간을 미리 본다. 세 엔진은 MPS가 필요하며 CUDA나 CPU로 자동 전환하지 않는다.
 
+- **영상 확대 → [SeedVR2 7B FP16](MACOS-SEEDVR2.md)**은 Mac 기종에 관계없이 통합 메모리 **32GiB 이상**에서 선택할 수 있다. 앱이 용량을 확인하지 못하거나 32GiB 미만이면 설치와 실행이 비활성화된다. 모델 파일은 약 17GB이며 3B와 별도로 저장한다. 한 프레임씩 2배 확대한다. 활성화 기준을 충족해도 메모리가 부족할 수 있으니 저해상도 영상의 짧은 구간으로 먼저 시험한다. 7B 실추론은 아직 검증하지 않았다.
 - **모자이크 복원 → kukkiri kiyo-ltx-v1.2**는 통합 메모리가 **36GiB 이상**이어야 한다. 용량이 작거나 확인할 수 없으면 다운로드 전에 설치와 실행을 차단한다. 이 경우 kiyo-v4나 Lada를 선택한다. 앱은 MPS를 자동 선택하고 [kukkiri v0.19.9](../engines/mosaic-kukkiri-kiyo-ltx-v12/macos-arm64/pyproject.toml)로 단일 패스만 실행한다. LTX-2.x Community License가 적용된다. [모델 파일 9개](../engines/mosaic-kukkiri-kiyo-ltx-v12/macos-arm64/weights.json)는 약 16.5GB이며 다른 볼륨에서 작업하면 임시 사본에 같은 용량이 더 필요할 수 있다. 메모리 조건을 충족한 기기에서의 추론은 아직 검증하지 않았다.
 - **워터마크 제거 → [DiffuEraser](MACOS-DIFFUERASER.md)**를 선택하고 원본에서 지울 영역을 사각형으로 그린다. 공식 영상 모델은 주변 프레임을 함께 처리한다. 한 번에 22프레임씩, 긴 변을 최대 512픽셀로 제한해 추론한 뒤 지정한 영역만 원본 해상도에 맞춰 합성한다. 모델 파일 21개는 약 11.2GB다. ProPainter를 사용하므로 S-Lab 1.0의 개인 비상업용 조건에 동의해야 한다. Windows용 프레임별 Diffusers 모델 폴더는 이 경로에서 사용할 수 없다.
 
@@ -48,7 +49,7 @@ Apple Silicon에서 영상 복원, 수동 마스크 제거, 확대, 다국어 �
 | 입력 | 720p·1080p SDR, 30fps 고정 프레임률, AAC 또는 무음으로 검증했다. 저프레임률 및 불규칙 시각의 짧은 합성 영상도 별도로 확인했다. HDR·4K·다른 오디오 형식과 모든 엔진의 가변 프레임률 처리는 미검증이다. |
 | 작업 | 여러 영상 단계의 순차 처리, 1–5초 미리보기, 구간 자르기, 취소, 영상 작업 복구, 비공개 모드, 다국어 음성 인식, 로컬·원격 번역과 이중 자막을 지원한다. |
 | 인코더 | 이 M4 Pro에서 H.264와 HEVC는 하드웨어 인코딩에 성공했다. |
-| 제외 | Intel Mac, SeedVR2 7B, NVIDIA RTX Video SDK, Windows 전용 프리셋과 NVENC 체크포인트, 전원 예약, 앱 자동 교체는 제공하지 않는다. |
+| 제외 | Intel Mac, NVIDIA RTX Video SDK, Windows 전용 프리셋과 NVENC 체크포인트, 전원 예약, 앱 자동 교체는 제공하지 않는다. |
 | 배포 | 앱과 DMG에 로컬용 ad hoc 서명을 적용한다. Developer ID 서명, Apple 공증, 공개 업로드는 수행하지 않는다. 다른 Mac에서 다운로드한 사본은 Gatekeeper가 차단할 수 있다. |
 
 ## 저장 위치와 문제 해결
@@ -81,7 +82,7 @@ open -n --env "HINOMO_FFMPEG_DIR=/opt/homebrew/bin" \
 언어, 일반 출력 폴더, 마스크 프리셋은 WebKit의 로컬 저장소를 사용한다. `HINOMO_DATA_DIR`을 바꿔도 같은 앱의 설정을 공유할 수 있으므로 출력 경로를 확인한다. 비공개 모드에서 지정한 별도 출력 폴더는 모드를 나가면 초기화된다.
 
 ```sh
-# 서명과 기존 9개 엔진의 디렉터리 확인. LTX와 DiffuEraser 폴더가 없으면 안내만 표시한다.
+# 서명과 기존 9개 엔진의 디렉터리 확인. LTX, SeedVR2 7B, DiffuEraser 폴더가 없으면 안내만 표시한다.
 scripts/launch-macos-local.command --check
 # 기존 모델을 쓰는 로컬 앱 실행
 HINOMO_TEST_MODELS_DIR="$HOME/Hinomo Test/models" scripts/launch-macos-local.command
@@ -138,7 +139,7 @@ cargo test --workspace --locked --no-fail-fast -- --test-threads=1
 xcrun swift scripts/check-macos-video.swift
 export HINOMO_ENGINES_DIR="$PWD/target/release/bundle/macos/Hinomo Studio.app/Contents/Resources/engines"
 cargo test -p hinomo-desktop --locked --test macos_mps -- --ignored --test-threads=1 --nocapture \
-  --skip macos_propainterx --skip macos_seedvr2_3b --skip macos_flashvsr --skip macos_whisperx \
+  --skip macos_propainterx --skip macos_seedvr2_3b --skip macos_seedvr2_7b --skip macos_flashvsr --skip macos_whisperx \
   --skip macos_multilingual_subtitles --skip macos_cached_model_inventory --skip macos_kiyo_ltx --skip macos_diffueraser
 # 캐시한 WhisperX와 TSPAN 가중치, Samantha 음성, 로컬 HTTP 테스트 서버로 한국어 자막 출력 검사
 HINOMO_TEST_MODELS_DIR="$PWD/tmp/mac-port/engines-arm64/data/models" \
@@ -149,14 +150,17 @@ cargo test -p hinomo-desktop --locked --test macos_mps -- --ignored --test-threa
 cargo test -p hinomo-desktop --locked --test macos_mps -- --ignored --test-threads=1 --nocapture macos_seedvr2_3b macos_flashvsr
 # ProPainterX 비상업용 조건에 동의한 경우
 cargo test -p hinomo-desktop --locked --test macos_mps -- --ignored --test-threads=1 --nocapture macos_propainterx
-# 다운로드·삭제 없이 캐시 검사. DiffuEraser 포함 10개가 필요하며 36GiB 이상에서는 LTX까지 11개가 필요하다.
+# 다운로드·삭제 없이 캐시 검사. DiffuEraser 포함 10개에 32GiB 이상이면 SeedVR2 7B, 36GiB 이상이면 LTX도 준비한다.
 HINOMO_TEST_MODELS_DIR="$PWD/tmp/mac-port/engines-arm64/data/models" \
   cargo test -p hinomo-desktop --locked --test macos_mps -- --ignored --test-threads=1 --nocapture macos_cached_model_inventory
 ```
 
-두 실험 엔진의 검사는 각각 해당 모델 파일만 임시 데이터 폴더에 복사한다. 아래 명령은 설치 시 이용 조건에 동의한 것으로 처리하므로 각 조건에 동의한 경우에만 해당 명령을 실행한다. 캐시 경로는 실제 `models` 폴더로 바꾼다. LTX 파일은 그 아래 `mosaic-kukkiri-kiyo-ltx-v12/kiyo-ltx-v1.2/`에, DiffuEraser 파일은 `watermark-diffueraser/`에 준비한다. LTX 검사는 36GiB 미만에서 설치 차단만 확인하고 종료한다.
+세 실험 엔진의 검사는 각각 해당 모델 파일만 임시 데이터 폴더에 복사한다. 아래 명령은 설치 시 이용 조건에 동의한 것으로 처리하므로 각 조건에 동의한 경우에만 해당 명령을 실행한다. 캐시 경로는 실제 `models` 폴더로 바꾼다. SeedVR2 7B의 두 FP16 파일은 그 아래 `upscale-seedvr2-7b/`에, LTX 파일은 `mosaic-kukkiri-kiyo-ltx-v12/kiyo-ltx-v1.2/`에, DiffuEraser 파일은 `watermark-diffueraser/`에 준비한다. LTX 검사는 36GiB 미만에서 설치 차단만 확인하고 종료한다.
 
 ```sh
+# 통합 메모리 32GiB 이상에서 SeedVR2 7B의 FP16 DiT와 VAE를 준비한 경우
+HINOMO_TEST_MODELS_DIR="$PWD/tmp/mac-port/engines-arm64/data/models" \
+  cargo test -p hinomo-desktop --locked --test macos_mps -- --ignored --exact macos_seedvr2_7b --test-threads=1 --nocapture
 # LTX-2.x Community License에 동의하고 36GiB 이상에서 kiyo-ltx-v1.2 파일 9개를 준비한 경우
 HINOMO_TEST_MODELS_DIR="$PWD/tmp/mac-port/engines-arm64/data/models" \
   cargo test -p hinomo-desktop --locked --test macos_mps -- --ignored --exact macos_kiyo_ltx --test-threads=1 --nocapture
@@ -177,7 +181,7 @@ HINOMO_TEST_MODELS_DIR="$PWD/tmp/mac-port/engines-arm64/data/models" \
 
 M4 Pro 24GB에서 FFmpeg 9.1과 Python 3.12를 사용했다. 영상 엔진과 Kotoba-Whisper는 torch 2.14.0을 사용한다. [WhisperX 전용 환경](MACOS-WHISPERX.md)은 torch·torchaudio 2.8.0과 CTranslate2 4.9.5를 사용한다. 입력은 움직이는 색상 패턴에 픽셀화 영역을 넣은 합성 영상과 일본어·영어·한국어·중국어 합성 음성이다. 실제 영상의 복원 품질이나 처리 속도를 보장하는 벤치마크로 사용할 수 없다.
 
-[모델별 검증표](MACOS-MODELS.md)의 **앱 통과** 기준을 충족한 엔진은 Mac 목록 11개 중 9개다. 별도로 [공식 DiffuEraser](MACOS-DIFFUERASER.md)는 합성 영상 4종으로 MPS 추론과 VideoToolbox 출력을 각각 확인했다. 신규 엔진을 앱에 설치하고 대기열에서 내보내는 검사는 남아 있다. LTX는 24GiB에서 설치 차단을 확인했다.
+[모델별 검증표](MACOS-MODELS.md)의 **앱 통과** 기준을 충족한 엔진은 Mac 목록 12개 중 9개다. 별도로 [공식 DiffuEraser](MACOS-DIFFUERASER.md)는 합성 영상 4종으로 MPS 추론과 VideoToolbox 출력을 각각 확인했다. 신규 엔진을 앱에 설치하고 대기열에서 내보내는 검사는 남아 있다. LTX와 SeedVR2 7B는 24GiB에서 설치·미리보기·작업 제출 차단을 확인했다.
 
 - 일반 회귀 검사와 별도 실기 검사의 범위는 [로컬 검증 기록](MACOS-HANDOFF.md)에 정리했다. Windows GPU 검사는 Mac 실기 결과에 포함하지 않았다.
 - 종료 신호를 보낸 후 macOS에서 프로세스 그룹을 조회할 때 한 차례 `EPERM`이 발생했다. 기존 종료 제한 시간 안에서 조회를 반복하도록 수정했다. 오류가 계속되면 종료 확인 실패로 처리한다. 작업 취소 후 자식과 손자 프로세스가 모두 사라지는지 30회 반복 검사하고 전체 회귀 검사에서도 확인했다.

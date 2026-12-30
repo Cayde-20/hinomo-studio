@@ -44,8 +44,8 @@ pub enum InstallerError {
     UnknownEngine(String),
     #[error("the Engine license must be accepted before installation")]
     LicenseNotAccepted,
-    #[error("kiyo-ltx requires at least 36 GiB of unified memory on Apple Silicon")]
-    InsufficientUnifiedMemory,
+    #[error(transparent)]
+    InsufficientUnifiedMemory(#[from] crate::catalog::UnifiedMemoryError),
     #[error("BYOB Engines are registered from a local SDK folder instead of being installed")]
     ByobRequiresRegistration,
     #[error("BYOB Engines have no Python environment")]
@@ -973,9 +973,7 @@ impl EngineInstaller {
         if entry.byob {
             return Err(InstallerError::ByobRequiresRegistration);
         }
-        if !self.catalog.meets_memory_requirement(engine_id) {
-            return Err(InstallerError::InsufficientUnifiedMemory);
-        }
+        self.catalog.check_memory_requirement(engine_id)?;
         let source = self.manifest_dir(entry);
         if self.catalog.backend() == ComputeBackend::AppleMps && !self.has_resources(entry) {
             return Err(InstallerError::EngineSourceMissing(
@@ -1237,9 +1235,7 @@ impl EngineInstaller {
 
     pub fn resolve_engine_command(&self, engine_id: &str) -> Result<EngineCommand, InstallerError> {
         let entry = self.entry(engine_id)?;
-        if !self.catalog.meets_memory_requirement(engine_id) {
-            return Err(InstallerError::InsufficientUnifiedMemory);
-        }
+        self.catalog.check_memory_requirement(engine_id)?;
         if entry.byob {
             return Err(InstallerError::ByobNotPython);
         }
@@ -1441,6 +1437,50 @@ else:
     }
 
     #[tokio::test]
+    async fn apple_seedvr2_7b_requires_memory_before_provisioning_or_launch() {
+        use crate::pipeline::{
+            UPSCALE_SEEDVR2_3B_ENGINE_ID as SMALL, UPSCALE_SEEDVR2_7B_ENGINE_ID as LARGE,
+        };
+        let mut f = fixture(true);
+        let installer = &mut f.installer;
+        let apple = EngineCatalog::for_backend(ComputeBackend::AppleMps).unwrap();
+        installer.engines_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines");
+        for bytes in [None, Some(24 << 30), Some((32 << 30) - 1)] {
+            installer.catalog = apple.clone().with_unified_memory(bytes);
+            assert!(installer.installable(SMALL));
+            assert!(!installer.installable(LARGE));
+            let error = installer
+                .install(LARGE, true, |_| panic!("unexpected provisioning"))
+                .await
+                .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("SeedVR2 7B requires at least 32 GiB"));
+            assert!(matches!(
+                installer.resolve_engine_command(LARGE),
+                Err(InstallerError::InsufficientUnifiedMemory(_))
+            ));
+            assert!(!installer.envs_root().exists());
+        }
+        for gib in [32, 64] {
+            installer.catalog = apple.clone().with_unified_memory(Some(gib << 30));
+            assert!(installer.installable(LARGE));
+            assert!(matches!(
+                installer.install(LARGE, false, |_| {}).await,
+                Err(InstallerError::LicenseNotAccepted)
+            ));
+            let entry = installer.entry(LARGE).unwrap();
+            assert!(installer
+                .manifest_dir(entry)
+                .ends_with("upscale-seedvr2-7b/macos-arm64"));
+            assert_eq!(
+                installer.weights_status(LARGE).estimated_weights_gb,
+                Some(16.98)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn apple_ltx_checks_memory_before_uv_and_resolves_an_isolated_model_dir() {
         use crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID as LTX;
         let mut f = fixture(true);
@@ -1454,11 +1494,11 @@ else:
                 installer
                     .install(LTX, true, |_| panic!("must not start provisioning"))
                     .await,
-                Err(InstallerError::InsufficientUnifiedMemory)
+                Err(InstallerError::InsufficientUnifiedMemory(_))
             ));
             assert!(matches!(
                 installer.resolve_engine_command(LTX),
-                Err(InstallerError::InsufficientUnifiedMemory)
+                Err(InstallerError::InsufficientUnifiedMemory(_))
             ));
             assert!(!installer.envs_root().exists());
         }
@@ -1499,7 +1539,7 @@ else:
         assert!(installer.status(LTX).unwrap().installed);
         assert!(matches!(
             installer.resolve_engine_command(LTX),
-            Err(InstallerError::InsufficientUnifiedMemory)
+            Err(InstallerError::InsufficientUnifiedMemory(_))
         ));
         installer.uninstall(LTX).unwrap();
         assert!(f.calls().is_empty());

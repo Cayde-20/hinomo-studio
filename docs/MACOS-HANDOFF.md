@@ -6,7 +6,7 @@ Hinomo Studio v1.3.0(`08883ce`)을 기준으로 한 macOS arm64 로컬 빌드다
 
 - 대상 기기는 M4 Pro 24GB, macOS 27.3.1, SDK 27.3이다. 번들의 최소 실행 버전은 macOS 15다. 실기 검증에는 합성 영상과 일본어 합성 음성을 사용했다.
 - Apple MPS로 영상 추론을 실행하고 VideoToolbox 하드웨어로 MP4를 저장한다. H.264와 HEVC 두 가지를 지원하며 둘 다 실기 검사를 통과했다. 인코더별 검사는 `-allow_sw 0`을 적용해 실제 MP4를 생성한다.
-- 앱 목록 11개 중 기존 9개 엔진의 이용 조건에 개별 동의하고 새 관리 환경에 설치했다. 이 9개 엔진에 재사용한 가중치와 설정은 총 40개, 21,013,203,796바이트다. 모델과 동의 기록은 앱에 포함하지 않는다.
+- 앱 목록 12개 중 기존 9개 엔진의 이용 조건에 개별 동의하고 새 관리 환경에 설치했다. 이 9개 엔진에 재사용한 가중치와 설정은 총 40개, 21,013,203,796바이트다. 모델과 동의 기록은 앱에 포함하지 않는다.
 - 아래 표는 기존 9개 엔진을 실제 앱 창에서 설치하고 미리보기·대기열·내보내기까지 확인한 기록이다. 별도의 Rust 통합 검사는 임시 데이터 폴더와 패키지의 엔진 리소스를 사용한다.
 
 | 앱에서 실행한 경로 | 주요 확인 사항 |
@@ -63,4 +63,4 @@ codesign --verify --deep --strict --verbose=2 "target/release/bundle/macos/Hinom
 
 - 이 빌드는 로컬 ad hoc 서명 상태다. 공개 배포에는 별도의 버전·배포 정책 결정, Developer ID 서명 및 공증, 다운로드한 사본의 Gatekeeper 동작 확인이 남아 있다.
 - 원격 CI와 Windows 실기 NVENC·CUDA는 실행하지 않았다. PR 검토 시 Windows 및 macOS CI를 확인하고, Windows 배포 전에는 [Windows GPU 검사](GPU-VERIFICATION.md)와 포터블 ZIP 검사를 실행한다.
-- [엔진별 고지](../THIRD-PARTY-NOTICES-macOS.md)와 설치 시 개별 동의를 유지한다. ProPainterX와 DiffuEraser의 ProPainter에는 S-Lab 비상업용 조건이 적용된다. kiyo-ltx-v1.2는 LTX-2.x Community License를 확인한다. SeedVR2 7B와 NVIDIA RTX Video SDK는 Mac 설치 목록에서 제외한다.
+- [엔진별 고지](../THIRD-PARTY-NOTICES-macOS.md)와 설치 시 개별 동의를 유지한다. ProPainterX와 DiffuEraser의 ProPainter에는 S-Lab 비상업용 조건이 적용된다. kiyo-ltx-v1.2는 LTX-2.x Community License를 확인한다. [SeedVR2 7B](MACOS-SEEDVR2.md)는 통합 메모리 32GiB 이상에서 실험 옵션으로 제공한다. NVIDIA RTX Video SDK는 Mac 설치 목록에서 제외한다.

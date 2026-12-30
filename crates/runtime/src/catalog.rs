@@ -6,6 +6,16 @@ use thiserror::Error;
 pub const BUILTIN_CATALOG: &str = include_str!("../../../catalog/engines.toml");
 // kukkiri v0.19.9 cli.py MAC_LTX_MIN_GB uses physical bytes divided by 2**30.
 pub const APPLE_LTX_MIN_GIB: u64 = 36;
+// Experimental app limit, not a measured peak. The FP16 weights alone take
+// 15.8 GiB before conversion and inference buffers.
+pub const APPLE_SEEDVR2_7B_MIN_GIB: u64 = 32;
+
+#[derive(Debug, Error)]
+#[error("{engine} requires at least {minimum_gib} GiB of unified memory on Apple Silicon")]
+pub struct UnifiedMemoryError {
+    engine: &'static str,
+    minimum_gib: u64,
+}
 
 /// Selected by the runtime, never by a saved job or an untrusted engine manifest.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -58,7 +68,7 @@ impl CatalogEntry {
             }
             "upscale-tspan" => Some("spandrel"),
             "upscale-flashvsr-plus" => Some("flashvsr_plus, einops, safetensors, cv2, av"),
-            "upscale-seedvr2-3b" => {
+            "upscale-seedvr2-3b" | "upscale-seedvr2-7b" => {
                 Some("diffusers, einops, rotary_embedding_torch, omegaconf, psutil, av")
             }
             "stt-kotoba-whisper" => Some("transformers, safetensors, av"),
@@ -87,6 +97,8 @@ pub struct EngineCatalog {
 
 #[derive(Debug, Error)]
 pub enum CatalogError {
+    #[error(transparent)]
+    InsufficientUnifiedMemory(#[from] UnifiedMemoryError),
     #[error("invalid Engine catalog: {0}")]
     Toml(#[from] toml::de::Error),
     #[error("Engine catalog is empty")]
@@ -218,8 +230,18 @@ impl EngineCatalog {
                     params.insert("tile_size".into(), 128.into());
                     params.insert("tile_overlap".into(), 8.into());
                 }
-                if entry.id == crate::pipeline::UPSCALE_SEEDVR2_3B_ENGINE_ID {
-                    entry.display_name = "SeedVR2 3B FP16".into();
+                if matches!(
+                    entry.id.as_str(),
+                    crate::pipeline::UPSCALE_SEEDVR2_3B_ENGINE_ID
+                        | crate::pipeline::UPSCALE_SEEDVR2_7B_ENGINE_ID
+                ) {
+                    entry.display_name =
+                        if entry.id == crate::pipeline::UPSCALE_SEEDVR2_7B_ENGINE_ID {
+                            "SeedVR2 7B FP16"
+                        } else {
+                            "SeedVR2 3B FP16"
+                        }
+                        .into();
                     let params = &mut entry.default_params;
                     params.remove("hardware_tier_gb");
                     params.insert("device".into(), "mps".into());
@@ -268,11 +290,31 @@ impl EngineCatalog {
     /// Keep the engine visible for discovery and cleanup even when the Mac
     /// cannot run it. Unknown physical memory must not trigger a large install.
     pub fn meets_memory_requirement(&self, id: &str) -> bool {
-        self.backend != ComputeBackend::AppleMps
-            || id != crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID
-            || self
-                .unified_memory_bytes
-                .is_some_and(|bytes| bytes >= APPLE_LTX_MIN_GIB << 30)
+        self.check_memory_requirement(id).is_ok()
+    }
+
+    pub fn check_memory_requirement(&self, id: &str) -> Result<(), UnifiedMemoryError> {
+        if self.backend != ComputeBackend::AppleMps {
+            return Ok(());
+        }
+        let (engine, minimum_gib) = match id {
+            crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID => ("kiyo-ltx", APPLE_LTX_MIN_GIB),
+            crate::pipeline::UPSCALE_SEEDVR2_7B_ENGINE_ID => {
+                ("SeedVR2 7B", APPLE_SEEDVR2_7B_MIN_GIB)
+            }
+            _ => return Ok(()),
+        };
+        if self
+            .unified_memory_bytes
+            .is_some_and(|bytes| bytes >= minimum_gib << 30)
+        {
+            Ok(())
+        } else {
+            Err(UnifiedMemoryError {
+                engine,
+                minimum_gib,
+            })
+        }
     }
 
     #[cfg(test)]
@@ -310,11 +352,7 @@ impl EngineCatalog {
                 return Err(invalid("GPU execution requires a GPU Engine"));
             }
             if self.backend == ComputeBackend::AppleMps {
-                if !self.meets_memory_requirement(id) {
-                    return Err(invalid(
-                        "kiyo-ltx requires at least 36 GiB of unified memory",
-                    ));
-                }
+                self.check_memory_requirement(id)?;
                 return Ok(0);
             }
             entry.min_vram_mb.max(requested_mb)
@@ -337,7 +375,7 @@ mod tests {
     #[test]
     fn apple_catalog_allows_only_supported_stages_and_ignores_cuda_limits() {
         let catalog = EngineCatalog::for_backend(ComputeBackend::AppleMps).unwrap();
-        assert_eq!(catalog.entries().len(), 11);
+        assert_eq!(catalog.entries().len(), 12);
         let diffusion = catalog.get("watermark-diffueraser").unwrap();
         assert!(diffusion.non_commercial && diffusion.license.contains("OpenRAIL-M"));
         assert_eq!(
@@ -355,7 +393,10 @@ mod tests {
         let seed = catalog.get("upscale-seedvr2-3b").unwrap();
         assert_eq!(seed.default_params["precision"].as_str(), Some("fp16"));
         assert_eq!(seed.default_params["batch_size"].as_integer(), Some(1));
-        assert!(catalog.get("upscale-seedvr2-7b").is_none());
+        let seven = catalog.get("upscale-seedvr2-7b").unwrap();
+        assert_eq!(seven.display_name, "SeedVR2 7B FP16");
+        assert_eq!(seven.default_params, seed.default_params);
+        assert!(catalog.get("upscale-rtx-byob").is_none());
         let lada = catalog.get(crate::pipeline::MOSAIC_LADA_ENGINE_ID).unwrap();
         assert!(lada.entrypoint.is_some());
         assert!(EngineCatalog::builtin()
@@ -404,6 +445,40 @@ mod tests {
             0
         );
         assert!(catalog.gpu_requirement("unknown", None, 6000).is_err());
+    }
+
+    #[test]
+    fn apple_seedvr2_7b_checks_memory_independently_of_3b_and_ltx() {
+        use crate::pipeline::{
+            UPSCALE_SEEDVR2_3B_ENGINE_ID as SMALL, UPSCALE_SEEDVR2_7B_ENGINE_ID as LARGE,
+        };
+        let catalog = EngineCatalog::for_backend(ComputeBackend::AppleMps).unwrap();
+        for (bytes, enabled) in [
+            (None, false),
+            (Some(24 << 30), false),
+            (Some((32 << 30) - 1), false),
+            (Some(32 << 30), true),
+            (Some(36 << 30), true),
+            (Some(64 << 30), true),
+        ] {
+            let mac = catalog.clone().with_unified_memory(bytes);
+            assert!(mac.meets_memory_requirement(SMALL));
+            let result = mac.gpu_requirement(LARGE, Some(Stage::Upscaling), 16_384);
+            if enabled {
+                assert_eq!(result.unwrap(), 0);
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("SeedVR2 7B requires at least 32 GiB"));
+            }
+        }
+        let cuda = EngineCatalog::builtin().unwrap();
+        assert_eq!(cuda.gpu_requirement(LARGE, None, 0).unwrap(), 16_384);
+        assert_eq!(
+            cuda.get(LARGE).unwrap().default_params["precision"].as_str(),
+            Some("fp8")
+        );
     }
 
     #[test]

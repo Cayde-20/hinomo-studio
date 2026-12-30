@@ -21,12 +21,18 @@ export function isMacDiffu(engine?: EngineCatalogItem | null) {
   return engine?.compute_backend === "apple_mps" && engine.id === "watermark-diffueraser";
 }
 
+export function macMemoryWarning(engine?: EngineCatalogItem) {
+  if (engine?.unavailable_reason !== "insufficient_unified_memory") return null;
+  return engine.id === "upscale-seedvr2-7b" ? "macSeed7Blocked" as const : "macLtxBlocked" as const;
+}
+
 export function macExperimentHint(engine: EngineCatalogItem) {
   if (isMacDiffu(engine)) return "macDiffuWarning";
   if (engine.compute_backend !== "apple_mps") return null;
-  if (engine.id === "mosaic-kukkiri-kiyo-ltx-v12") {
-    return engine.unavailable_reason === "insufficient_unified_memory" ? "macLtxBlocked" : "macLtxRequirements";
-  }
+  const blocked = macMemoryWarning(engine);
+  if (blocked) return blocked;
+  if (engine.id === "mosaic-kukkiri-kiyo-ltx-v12") return "macLtxRequirements";
+  if (engine.id === "upscale-seedvr2-7b") return "macSeed7Requirements";
   return null;
 }
 
@@ -37,7 +43,8 @@ export function exportCodecs(mac: boolean, status: FfmpegStatus | null): VideoCo
 }
 
 export function macVideoError(status: FfmpegStatus | null, engines: EngineCatalogItem[], needsH264: boolean, hasVideo = true) {
-  if (engines.some(e => e.unavailable_reason === "insufficient_unified_memory")) return "macLtxBlocked" as const;
+  const blocked = macMemoryWarning(engines.find(e => e.unavailable_reason === "insufficient_unified_memory"));
+  if (blocked) return blocked;
   if (engines.some(e => e.unavailable_reason === "missing_resources")) return "macResources" as const;
   if (engines.some(e => e.unavailable_reason === "metal_unavailable")) return "macMetalMissing" as const;
   if (!hasVideo) return null;

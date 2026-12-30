@@ -1,6 +1,6 @@
 # Hinomo Studio macOS 포팅 계획
 
-첫 실험판 이후의 범위와 결과는 [모델별 검증 기록](MACOS-MODELS.md)에서 관리한다. 기존 9개 엔진에 [공식 DiffuEraser 영상 처리](MACOS-DIFFUERASER.md)와 통합 메모리 36GiB 이상 기기용 kiyo-ltx-v1.2를 실험 기능으로 추가했다. LTX 추론은 해당 기기에서 별도 검증이 필요하다.
+첫 실험판 이후의 범위와 결과는 [모델별 검증 기록](MACOS-MODELS.md)에서 관리한다. 기존 9개 엔진에 [공식 DiffuEraser 영상 처리](MACOS-DIFFUERASER.md)와 통합 메모리 36GiB 이상 기기용 kiyo-ltx-v1.2를 실험 기능으로 추가했다. 통합 메모리 32GiB 이상에서는 [SeedVR2 7B FP16](MACOS-SEEDVR2.md)도 선택할 수 있다. LTX와 SeedVR2 7B 추론은 해당 기기에서 별도 검증이 필요하다.
 
 > **진행 결과** · 아래 계획의 0–3단계를 M4 Pro에서 수행했다. 4단계는 로컬 서명과 DMG 검증까지 진행했다. Windows 원격 CI, Developer ID 서명, 공증, 타 사용자 배포 검증은 이번 로컬 작업의 범위에서 제외했다. 실제 설치 방법·실측 결과·남은 제약은 [macOS 사용 안내](MACOS.md)에 기록했다. 아래의 예상 일정과 미확인 항목은 구현 전 조사 당시의 기록이다.
 

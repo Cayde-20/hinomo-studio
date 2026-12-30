@@ -33,6 +33,7 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
         ["mosaic-lada-basicvsrpp", "lada BasicVSR++", "mosaic_restoration"],
         ["upscale-tspan", "TSPAN", "upscaling"],
         ["upscale-seedvr2-3b", "SeedVR2 3B FP16", "upscaling"],
+        ["upscale-seedvr2-7b", "SeedVR2 7B FP16", "upscaling", 16.98],
         ["upscale-flashvsr-plus", "FlashVSR+ Turbo", "upscaling"],
         ["stt-kotoba-whisper", "Kotoba-Whisper v2.0", "speech_recognition", 1.52],
         ["stt-whisperx", "WhisperX large-v3", "speech_recognition", 4.37],
@@ -57,6 +58,7 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
       value: { getItem: () => JSON.stringify({ checkpointMode: "near_lossless_nvenc", powerAction: "shutdown" }) },
     });
     const seed = "upscale-seedvr2-3b";
+    const seed7 = "upscale-seedvr2-7b";
     const flash = "upscale-flashvsr-plus";
     const ltx = {
       ...props.engines.find(e => e.id === "mosaic-kukkiri-kiyo-v4"),
@@ -137,7 +139,7 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
         pipeline.handleToggleStage("upscaling", true);
         if (id) upscale.setUpscaleEngineId(id);
         upscale.applySeedVr2Preset(cudaTier, seed, true);
-        if (id === seed) {
+        if (id === seed || id === seed7) {
           upscale.setSeedModelPath("custom.safetensors");
           upscale.setDryRunUpscale(true);
         }
@@ -148,7 +150,7 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
         }
       }, overrides);
       const stage = draft.media.buildStages().find(s => s.stage === "upscaling");
-      return { panel, summary, stage, options: draft.upscale.upscaleOptions,
+      return { panel, summary, stage, options: draft.upscale.upscaleOptions, preview: draft.preview,
         submission: draft.submission, error: draft.media.getPipelineError() };
     }
     function renderSubtitles(render, id, { video = false, mux, translate = false, localOnly = false,
@@ -337,7 +339,9 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
       assert.ok(help.includes(t("pipeline")));
       assert.ok(help.includes(t("macSpeech")));
       assert.ok(help.includes(t("macUpscale")));
-      assert.doesNotMatch(workbench + settings + help, /NVENC|CUDA|FP8|SeedVR2 7B/);
+      assert.doesNotMatch(workbench + settings + help, /NVENC|CUDA|FP8/);
+      assert.match(settings, /SeedVR2 7B FP16/);
+      assert.ok(settings.includes(t("macSeed7Requirements")));
       assert.doesNotMatch(workbench + settings, /DiffuEraser|kiyo-ltx/);
       const catalog = render(Settings, { ...props, engines: experimental });
       const both = renderExperiments(render);
@@ -419,6 +423,34 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
       });
       const { seedEncodeTile, seedDecodeTile, seedVaeOverlap, seedBatchSize } = apple.submission;
       assert.deepEqual([seedEncodeTile, seedDecodeTile, seedVaeOverlap, seedBatchSize], [128, 128, 32, 1]);
+      const large = renderUpscale(render, seed7);
+      assert.deepEqual(large.stage, { ...apple.stage, engine_id: seed7 });
+      assert.equal(large.error, null);
+      assert.match(large.summary, /SeedVR2 7B FP16/);
+      assert.ok(large.panel.includes(t("macSeed7Requirements")));
+      assert.ok(!large.panel.includes(t("macSeedMemory")));
+      assert.doesNotMatch(large.panel + large.summary, /FP8|CUDA|VAE|Blocks to swap/);
+      const seven = props.engines.find(e => e.id === seed7);
+      const estimate = render(InstallEstimates, { engine: seven });
+      assert.match(estimate, /17 GB/);
+      assert.match(estimate, /32 GiB/);
+      const limited = { ...seven, installable: false, unavailable_reason: "insufficient_unified_memory" };
+      const smallMac = { engines: props.engines.map(e => e.id === seed7 ? limited : e) };
+      const limitedSettings = render(Settings, { ...props, ...smallMac });
+      assert.ok(limitedSettings.includes(t("macSeed7Blocked")));
+      assert.ok(!limitedSettings.includes(t("macLtxBlocked")));
+      const staleSeven = renderUpscale(render, seed7, smallMac);
+      const disabledSeven = staleSeven.options.find(o => o.value === seed7);
+      assert.equal(disabledSeven.disabled, true);
+      assert.equal(disabledSeven.description, t("macSeed7Blocked"));
+      assert.equal(staleSeven.error, "macSeed7Blocked");
+      assert.ok(staleSeven.summary.includes(t("macSeed7Blocked")));
+      assert.deepEqual(previewButtonState(false, false, false, staleSeven.preview.blockReason),
+        { disabled: true, reason: "macSeed7Blocked" });
+      for (const action of ["preview", "job"]) {
+        assert.deepEqual(installCandidates([limited], action, true, true), []);
+      }
+      assert.equal(renderUpscale(render, seed, smallMac).error, null);
       const turbo = renderUpscale(render, flash);
       assert.match(turbo.panel, /upscale-flashvsr-plus/);
       assert.match(turbo.summary, /FlashVSR\+ Turbo/);
@@ -470,20 +502,21 @@ test("Mac pages use the installed catalog and ignore saved Windows-only options"
         assert.equal(windowsSpeech.draft.submission.buildSubtitle().remote_profile_id, "previous-profile");
         assert.ok(windowsSpeech.panel.includes(t("softMuxEnabledDesc")));
         assert.equal(windowsSpeech.draft.submission.buildSubtitle().soft_mux, true);
-        const extra = ["upscale-unknown", "upscale-seedvr2-7b"].map(id => ({
+        const extra = ["upscale-unknown"].map(id => ({
           ...props.engines.find(e => e.id === seed), id, display_name: id,
         }));
         const defaults = renderUpscale(render, undefined, { engines: [...props.engines, ...extra] });
         assert.deepEqual(defaults.options, [
           { value: "upscale-tspan", label: "TSPAN" },
           { value: seed, label: "SeedVR2 3B FP16" },
+          { value: seed7, label: "SeedVR2 7B FP16", disabled: false, description: t("macExperimental") },
           { value: flash, label: "FlashVSR+ Turbo" },
         ]);
         assert.equal(defaults.stage.engine_id, "upscale-tspan");
         assert.equal(defaults.stage.scale, 2);
         assert.ok(defaults.panel.includes(t("scaleFactor")));
         assert.ok(defaults.panel.includes(t("tileSize")));
-        for (const id of [seed, flash]) {
+        for (const id of [seed, seed7, flash]) {
           const missingEngine = renderUpscale(render, id, { engines: props.engines.filter(e => e.id !== id) });
           assert.deepEqual(missingEngine.options, defaults.options.filter(option => option.value !== id));
           assert.equal(missingEngine.stage.engine_id, "upscale-tspan");

@@ -437,7 +437,7 @@ export function PipelineSettings({
                       label={t("upscaleEngine")} labelTooltip={t(mac ? "macUpscale" : "upscaleHint")}
                       value={upscaleEngineId}
                       onChange={(val) => {
-                        if (!upscaleOptions.some(option => option.value === val)) return;
+                        if (!upscaleOptions.some(option => option.value === val && !("disabled" in option && option.disabled))) return;
                         if (
                           val === "upscale-tspan" ||
                           val === "upscale-flashvsr-plus" ||
@@ -477,7 +477,7 @@ export function PipelineSettings({
                       size="sm"
                     />}
                     {macSeed ? (
-                      <Banner status="warning" title={t("macSeedTitle")} description={t("macSeedMemory")} />
+                      <Banner status="warning" title={t("macSeedTitle")} description={t(hint ?? "macSeedMemory")} />
                     ) : macFlash ? (
                       <Banner status="warning" title={t("macFlashTitle")} description={t("macFlashMemory")} />
                     ) : upscaleEngineId === "upscale-flashvsr-plus" ? (

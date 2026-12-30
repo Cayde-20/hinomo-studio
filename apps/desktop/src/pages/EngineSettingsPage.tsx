@@ -1,5 +1,5 @@
 import { PortableUpdate, RecoveryGuidance, type PortableControl } from "../components/PortableUpdate";
-import { exportCodecs, isMacBackend, isMacDiffu, macExperimentHint, needsMacH264 } from "../lib/platform";
+import { exportCodecs, isMacBackend, isMacDiffu, macExperimentHint, macMemoryWarning, needsMacH264 } from "../lib/platform";
 import { appVersionLabel, currentAppVersionLabel } from "../lib/appUpdate";
 import { formatFfmpegProgress } from "../lib/i18n";
 import { HelpHint } from "../components/HelpHint";
@@ -1119,7 +1119,7 @@ function EngineSettingsContent({
                   const isByobExpanded = expandedByobId === engine.id;
                   const extraSetup = !mac && engine.id === "watermark-diffueraser";
                   const hint = macExperimentHint(engine);
-                  const blocked = engine.unavailable_reason === "insufficient_unified_memory";
+                  const blocked = macMemoryWarning(engine);
                   const update = checkFailed ? undefined : report?.engines[engine.id];
                   return (
                     <VStack key={engine.id} gap={0}>
@@ -1220,7 +1220,7 @@ function EngineSettingsContent({
                                 onClick={() => handleUninstall(engine)}
                               />
                             ) : blocked ? (
-                              <Button label={t("install")} size="sm" isDisabled tooltip={t("macLtxBlocked")} />
+                              <Button label={t("install")} size="sm" isDisabled tooltip={t(blocked)} />
                             ) : engine.installable ? (
                               <Button
                                 label={t("install")}
@@ -1245,7 +1245,7 @@ function EngineSettingsContent({
                           </HStack>
                         </HStack>
 
-                        {blocked && <Banner status="warning" title={t("macLtxBlocked")} />}
+                        {blocked && <Banner status="warning" title={t(blocked)} />}
                         {mac && engine.unavailable_reason === "missing_resources" && <Banner status="warning" title={t("macResources")} />}
                         {mac && engine.unavailable_reason === "metal_unavailable" && <Banner status="warning" title={t("macMetalMissing")} />}
                         {mac && engine.stage !== "speech_recognition" && ffmpegStatus?.available && !codecs.length && <Banner status="warning" title={t("macNoEncoder")} />}

@@ -1,5 +1,5 @@
 import { useTranslation } from "../../lib/language";
-import { defaultEnabled, macEnabled, exportCodecs, macVideoError, needsMacH264 } from "../../lib/platform";
+import { defaultEnabled, macEnabled, exportCodecs, macMemoryWarning, macVideoError, needsMacH264 } from "../../lib/platform";
 import { clampTimecode, clipTime, parseTimecode, formatTimecode } from "../../lib/timecode";
 import { painterPreset, recommendPreset, type PresetGoal } from "../../lib/hardwarePresets";
 import { readPreferences, outputDirectoryBinding, updatePreferences, saveMaskPreset, deleteMaskPreset } from "../../lib/preferences";
@@ -173,8 +173,8 @@ export function useWorkbenchDraft({
     macEngineOptions(enginesById, "mosaic_restoration", [
       "mosaic-kukkiri-kiyo-v4", "mosaic-lada-basicvsrpp", "mosaic-kukkiri-kiyo-ltx-v12",
     ]).map(option => {
-      const disabled = enginesById.get(option.value)?.unavailable_reason === "insufficient_unified_memory";
-      return { ...option, disabled, description: disabled ? t("macLtxBlocked")
+      const blocked = macMemoryWarning(enginesById.get(option.value));
+      return { ...option, disabled: !!blocked, description: blocked ? t(blocked)
         : option.value === "mosaic-kukkiri-kiyo-ltx-v12" ? t("macExperimental") : undefined };
     }), [enginesById, t]);
   const [chosenMosaic, setMosaicEngineId] = useState<MosaicEngineId>(
@@ -192,13 +192,19 @@ export function useWorkbenchDraft({
 
   const engineName = (id: string) => (mac ? enginesById.get(id)?.display_name : ENGINE_LABELS[id]) ?? id;
   const upscaleOptions = useMemo(() => mac
-    ? macEngineOptions(enginesById, "upscaling", ["upscale-tspan", "upscale-seedvr2-3b", "upscale-flashvsr-plus"])
-    : UPSCALE_ENGINE_OPTIONS, [mac, enginesById]);
+    ? macEngineOptions(enginesById, "upscaling", [
+      "upscale-tspan", "upscale-seedvr2-3b", "upscale-seedvr2-7b", "upscale-flashvsr-plus",
+    ]).map(option => {
+      if (option.value !== "upscale-seedvr2-7b") return option;
+      const blocked = macMemoryWarning(enginesById.get(option.value));
+      return { ...option, disabled: !!blocked, description: t(blocked ?? "macExperimental") };
+    })
+    : UPSCALE_ENGINE_OPTIONS, [mac, enginesById, t]);
   const [chosenUpscale, setUpscaleEngineId] =
     useState<UpscaleEngineId>("upscale-tspan");
   const upscaleEngineId = mac && !upscaleOptions.some(option => option.value === chosenUpscale)
     ? "upscale-tspan" : chosenUpscale;
-  const macSeed = mac && upscaleEngineId === "upscale-seedvr2-3b";
+  const macSeed = mac && (upscaleEngineId === "upscale-seedvr2-3b" || upscaleEngineId === "upscale-seedvr2-7b");
   const [tspanScale, setTspanScale] = useState<TspanScale>(2);
   const [tspanTileSize, setTspanTileSize] = useState(512);
   const [tspanTileOverlap, setTspanTileOverlap] = useState(32);
@@ -1023,7 +1029,7 @@ export function useWorkbenchDraft({
     },
     preview: {
       mac, maskReadOnly, needsVideoStage,
-      blockReason: initialCheck ?? (macError === "macLtxBlocked" ? "macLtxBlocked" as const : undefined),
+      blockReason: initialCheck ?? (macError === "macLtxBlocked" || macError === "macSeed7Blocked" ? macError : undefined),
       t, keepZones, setFrameRequest, mediaInfo, frameDataUrl, frameTimestampMs, setFrameTimestampMs,
       isExtractingFrame, maskRegions, keepMode, selectedRegionIndex, setSelectedRegionIndex,
       previewDurationSec, setPreviewDurationSec, previewResult, previewFrameIndex,

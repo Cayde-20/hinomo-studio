@@ -830,6 +830,7 @@ impl EngineInstaller {
                 "watermark-diffueraser" => Some(11.2),
                 "mosaic-lada-basicvsrpp" => Some(0.085),
                 "upscale-seedvr2-3b" => Some(7.29),
+                "upscale-seedvr2-7b" => Some(16.98),
                 "upscale-flashvsr-plus" => Some(7.02),
                 _ => None,
             };
@@ -852,6 +853,7 @@ impl EngineInstaller {
                 };
                 let variant = match id {
                     "upscale-seedvr2-3b" => "seed-3b-fp16",
+                    "upscale-seedvr2-7b" => "seed-7b-fp16",
                     "upscale-flashvsr-plus" => "flash-turbo",
                     _ => id,
                 };
@@ -1124,6 +1126,11 @@ mod tests {
                 "upscale-seedvr2-3b",
                 "ema_vae_fp16.safetensors",
                 "seedvr2_ema_3b_fp8_e4m3fn.safetensors",
+            ),
+            (
+                "upscale-seedvr2-7b",
+                "seedvr2_ema_7b_fp16.safetensors",
+                "seedvr2_ema_7b_fp8_e4m3fn_mixed_block35_fp16.safetensors",
             ),
             ("stt-whisperx", "ja/config.json", "ja/user.json"),
         ] {

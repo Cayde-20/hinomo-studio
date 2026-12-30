@@ -9,7 +9,7 @@ use hinomo_media::{
     ArtifactExpectation, DeepVerifyOptions, MediaTools, VerificationStatus, VideoCodec,
 };
 use hinomo_runtime::{
-    catalog::ComputeBackend,
+    catalog::{ComputeBackend, APPLE_LTX_MIN_GIB, APPLE_SEEDVR2_7B_MIN_GIB},
     installer::{GithubUvProvider, UvProvider},
     pipeline::{
         MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID as V4, MOSAIC_KUKKIRI_LTX_ENGINE_ID as LTX,
@@ -52,13 +52,19 @@ const WHISPERX: &str = "stt-whisperx";
 const LADA: &str = "mosaic-lada-basicvsrpp";
 const TSPAN: &str = "upscale-tspan";
 const SEED3: &str = "upscale-seedvr2-3b";
+const SEED7: &str = "upscale-seedvr2-7b";
 const FLASH: &str = "upscale-flashvsr-plus";
-const MAC_ENGINES: [&str; 11] = [
-    V4, LTX, LAMA, PRO, DIFFU, TSPAN, KOTOBA, LADA, SEED3, WHISPERX, FLASH,
+const MAC_ENGINES: [&str; 12] = [
+    V4, LTX, LAMA, PRO, DIFFU, TSPAN, KOTOBA, LADA, SEED3, SEED7, WHISPERX, FLASH,
 ];
 
-fn has_ltx_memory() -> bool {
-    unified_memory_bytes().expect("cannot read hw.memsize") >= 36 << 30
+fn insufficient_memory(id: &str) -> Option<u64> {
+    let gib = match id {
+        LTX => APPLE_LTX_MIN_GIB,
+        SEED7 => APPLE_SEEDVR2_7B_MIN_GIB,
+        _ => return None,
+    };
+    (unified_memory_bytes().expect("cannot read hw.memsize") < gib << 30).then_some(gib)
 }
 
 fn check_fresh_catalog(app: &AppRuntime) {
@@ -71,14 +77,17 @@ fn check_fresh_catalog(app: &AppRuntime) {
             .unwrap_or_else(|| panic!("missing {id}"));
         assert_eq!(item.compute_backend, ComputeBackend::AppleMps);
         assert!(!item.installed, "{id}");
-        if id == LTX && !has_ltx_memory() {
+        if insufficient_memory(id).is_some() {
             assert!(!item.installable);
             assert_eq!(item.unavailable_reason, Some("insufficient_unified_memory"));
         } else {
             assert!(item.installable, "{id}: {:?}", item.unavailable_reason);
             assert_eq!(item.unavailable_reason, Some("not_installed"), "{id}");
         }
-        if id == LTX {
+        if id == SEED7 {
+            assert_eq!(item.display_name, "SeedVR2 7B FP16");
+            assert_eq!(item.estimated_weights_gb, Some(16.98));
+        } else if id == LTX {
             assert!(item.license.contains("LTX-2.x Community License"));
         } else if id == DIFFU {
             assert!(item.non_commercial && item.license.contains("S-Lab"));
@@ -184,7 +193,7 @@ fn cached_models_dir() -> PathBuf {
 /// Read the cached models exactly as the installer would, without launching the app,
 /// persisting license acceptance, downloading a file or clearing the model store.
 #[test]
-#[ignore = "requires HINOMO_TEST_MODELS_DIR with all 11 Apple model sets (10 below 36 GiB)"]
+#[ignore = "requires HINOMO_TEST_MODELS_DIR with all Apple model sets supported on this Mac"]
 fn macos_cached_model_inventory() {
     use hinomo_runtime::{catalog::EngineCatalog, installer::EngineInstaller};
     let models = cached_models_dir();
@@ -195,9 +204,9 @@ fn macos_cached_model_inventory() {
         Arc::new(GithubUvProvider::new().unwrap()),
     );
     for id in MAC_ENGINES {
-        if id == LTX && !has_ltx_memory() {
-            assert!(!installer.installable(LTX));
-            eprintln!("{id} skipped: requires at least 36 GiB of unified memory");
+        if let Some(gib) = insufficient_memory(id) {
+            assert!(!installer.installable(id));
+            eprintln!("{id} skipped: requires at least {gib} GiB of unified memory");
             continue;
         }
         assert!(installer.installable(id), "missing resources for {id}");
@@ -259,13 +268,13 @@ async fn macos_install_and_reinstall() {
     let data = temp.path().join("한글 Application Support");
     let app = runtime(&data);
     check_fresh_catalog(&app);
-    for id in [V4, LTX, DIFFU] {
+    for id in [V4, LTX, DIFFU, SEED7] {
         let error = app
             .install_engine(id.into(), false, |_| panic!("unexpected install of {id}"))
             .await
             .unwrap_err();
-        if id == LTX && !has_ltx_memory() {
-            assert!(error.contains("36 GiB"), "{error}");
+        if let Some(gib) = insufficient_memory(id) {
+            assert!(error.contains(&format!("{gib} GiB")), "{error}");
         } else {
             assert!(error.contains("license"), "{id}: {error}");
         }
@@ -490,7 +499,29 @@ async fn macos_submission_guards() {
         .submit_job(wrong_model, |_| {})
         .unwrap_err()
         .contains("Unsupported mosaic model"));
-    if !has_ltx_memory() {
+    if insufficient_memory(SEED7).is_some() {
+        let mut seed = request();
+        seed.stages = serde_json::from_value(json!([{
+            "stage": "upscaling", "engine_id": SEED7, "scale": 2
+        }]))
+        .unwrap();
+        let mut sample = preview(&source, 1, true);
+        sample.stages.clone_from(&seed.stages);
+        for error in [
+            app.submit_job(seed, |_| {}).unwrap_err(),
+            app.run_preview_sample(sample).await.unwrap_err(),
+            app.install_engine(SEED7.into(), true, |_| panic!("unexpected 7B install"))
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                error.contains("SeedVR2 7B") && error.contains("32 GiB"),
+                "{error}"
+            );
+        }
+        assert!(app.list_active_operations().is_empty());
+    }
+    if insufficient_memory(LTX).is_some() {
         let mut ltx = request();
         ltx.stages = serde_json::from_value(json!([{
             "stage":"mosaic_restoration", "engine_id":LTX, "model":"kiyo-ltx-v1.2"
@@ -782,7 +813,7 @@ async fn macos_kiyo_ltx() {
     let data = temp.path().join("앱 데이터");
     let app = runtime(&data);
     let ltx = engine(&app, LTX);
-    if !has_ltx_memory() {
+    if insufficient_memory(LTX).is_some() {
         assert!(!ltx.installable);
         assert_eq!(ltx.unavailable_reason, Some("insufficient_unified_memory"));
         eprintln!("LTX install and export skipped: requires at least 36 GiB of unified memory");
@@ -889,6 +920,20 @@ async fn macos_kiyo_offline() {
 #[ignore = "installs SeedVR2 3B FP16, runs five frames on MPS and requires substantial unified memory"]
 async fn macos_seedvr2_3b() {
     check_large_upscaler(SEED3, "seed-3b-fp16", (160, 128), 5, 7_284_343_622).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires at least 32 GiB, cached SeedVR2 7B FP16 weights and VideoToolbox"]
+async fn macos_seedvr2_7b() {
+    assert!(
+        insufficient_memory(SEED7).is_none(),
+        "SeedVR2 7B needs at least 32 GiB"
+    );
+    assert!(
+        std::env::var_os("HINOMO_TEST_MODELS_DIR").is_some(),
+        "provide cached 7B FP16 weights"
+    );
+    check_large_upscaler(SEED7, "seed-7b-fp16", (128, 128), 1, 16_980_659_238).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

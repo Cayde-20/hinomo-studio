@@ -9,7 +9,8 @@
 - 기존 9개 엔진 빌드의 M4 Pro Rust 기본 검사에서는 `HINOMO_STRICT_TESTS=1`과 원본 아카이브를 사용해 338건이 통과했다. 원본 아카이브 없이 로컬에서 같은 Mac CI 필터를 적용한 316건도 통과했다. 두 수치는 중복 집계하지 않는다. 하위 프로세스에서 재실행된 1건은 한 번만 셌다. 당시 별도 실행 대상 22건 중 20건은 Mac 실기, 2건은 NVENC 체크포인트와 CUDA LaMa 실기였다.
 - 포터블 업데이트의 [중단 복구 검사](../crates/runtime/src/portable/tests.rs)는 Mac에서만 별도 프로세스로 실행한다. 병렬 실행에서 독점 잠금을 해제한 직후 `Busy`가 발생한 사례를 재현했다. 잠금 획득과 복구 판정은 그대로 검사한다. 분리 후 런타임 121건을 4스레드로 20회 연속 실행했다.
 - Mac에서는 하드웨어 전용 H.264와 HEVC, 미지원 출력 차단, FFV1 프레임 시각, 실제 앱 설치·복구·비공개 처리, 일본어 자막과 AVPlayer 렌더링을 검사한다. 각 엔진의 이용 조건에 동의한 뒤 [실기 명령](MACOS.md#apple-silicon-실기)을 한 번에 하나씩 실행한다.
-- [Mac 실기 검사](../apps/desktop/src-tauri/tests/macos_mps.rs)는 총 23건이며 기본 실행에서 제외한다. `HINOMO_TEST_MODELS_DIR`의 해당 모델 파일을 임시 폴더로 복사해 사용한다. 설치 동의, 비공개 내보내기, 가중치 정리 후 다운로드 차단을 검사한다.
+- [Mac 실기 검사](../apps/desktop/src-tauri/tests/macos_mps.rs)는 총 24건이며 기본 실행에서 제외한다. `HINOMO_TEST_MODELS_DIR`의 해당 모델 파일을 임시 폴더로 복사해 사용한다. 설치 동의, 비공개 내보내기, 가중치 정리 후 다운로드 차단을 검사한다.
+  - `macos_seedvr2_7b`는 통합 메모리 32GiB 이상에서 준비한 [FP16 모델 파일](MACOS-SEEDVR2.md)로 128×128 영상 한 프레임을 2배 확대하고 HEVC·AAC 출력과 원본 보존, 모델 정리를 확인한다. 미달 기기에서는 `macos_submission_guards`가 설치와 작업을 차단하는지 검사한다.
   - `macos_kiyo_ltx`는 통합 메모리 36GiB 미만에서 설치 차단만 검사한다. 조건을 충족하면 단일 패스 복원 취소와 1280×720 영상 24프레임의 내보내기를 검사한다. [Python 검사](../engines/sdk/test_apple_ltx.py)는 메모리 확인 실패, 모델 경로, 비공개 다운로드 차단과 파일 검증 중 취소를 다룬다.
   - `macos_diffueraser`는 ProPainter의 개인 비상업용 조건을 포함해 모델별 이용 조건에 동의한 경우에만 실행한다. [공식 영상 모델](MACOS-DIFFUERASER.md)의 소스 설치, 미리보기와 취소, 256×160 영상 22프레임의 마스크 안쪽 색상과 바깥쪽 변화를 검사한다.
 - [자막 번역 회귀 검사](../apps/desktop/src-tauri/src/runtime/tests/apple_subtitles.rs)는 Apple MPS의 다국어 작업, 로컬 전용, 원격 호출과 로컬 대체, 비공개 원격 승인·재사용 차단, 미번역 처리와 이중 SRT 시각을 검증한다. 실기 검사 `macos_multilingual_subtitles`는 WhisperX, 로컬 HTTP 모의 서버, TSPAN과 AVPlayer로 번역 자막을 확인한다.

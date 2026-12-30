@@ -110,9 +110,9 @@ impl AppRuntime {
             self.gpu_monitor
                 .unified_memory_ready()
                 .map_err(|error| error.to_string())?;
-            if !self.catalog.meets_memory_requirement(&engine_id) {
-                return Err("kiyo-ltx requires at least 36 GiB of unified memory".into());
-            }
+            self.catalog
+                .check_memory_requirement(&engine_id)
+                .map_err(|error| error.to_string())?;
         }
         let (handle, cancel) = self.operations.start(
             OperationKind::Install,

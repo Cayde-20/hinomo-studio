@@ -53,6 +53,17 @@ test("Missing resources, Metal, FFmpeg and internal H.264 support have distinct 
   assert.equal(macVideoError(tools, [engine], true), null);
 });
 
+test("The experimental 7B option respects unified memory even after installation", () => {
+  const seven = { ...engine, id: "upscale-seedvr2-7b", installed: true };
+  const blocked = { ...seven, installable: false, unavailable_reason: "insufficient_unified_memory" } as const;
+  assert.equal(macExperimentHint(seven), "macSeed7Requirements");
+  assert.equal(macExperimentHint(blocked), "macSeed7Blocked");
+  assert.equal(macVideoError(tools, [blocked], false), "macSeed7Blocked");
+  assert.equal(macVideoError(tools, [seven], false), null);
+  assert.equal(macExperimentHint({ ...seven, compute_backend: "cuda" }), null);
+  assert.equal(needsMacH264(seven.id), false);
+});
+
 test("Apple experiments use Mac guidance and a preinstalled LTX still needs enough memory", () => {
   const ltx = { ...engine, id: "mosaic-kukkiri-kiyo-ltx-v12", installed: true };
   const blocked = { ...ltx, installable: false, unavailable_reason: "insufficient_unified_memory" } as const;

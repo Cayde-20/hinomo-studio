@@ -1,6 +1,14 @@
 # SeedVR2 3B·7B의 Apple Silicon 실행 경로
 
-**앱에서 3B 모델로 무음 영상 2프레임과 AAC가 있는 영상 5프레임을 각각 2배 확대해 HEVC로 내보냈다.** M4 Pro 24GB, macOS 27.3.1 arm64에서 확인한 결과다. 7B는 실제 추론을 확인하지 않아 Mac 앱 목록에서 제외했다. 확대 화질과 시간적 일관성, 장시간 실행 시 메모리 사용량은 별도 검증이 필요하다.
+**앱에서 3B 모델로 무음 영상 2프레임과 AAC가 있는 영상 5프레임을 각각 2배 확대해 HEVC로 내보냈다.** M4 Pro 24GB, macOS 27.3.1 arm64에서 확인한 결과다. 7B는 앱에서 선택할 수 있는 실험 옵션이다. 이 장비에서는 7B 가중치를 사용한 추론을 실행하지 않았다. 확대 화질과 시간적 일관성, 장시간 실행 시 메모리 사용량은 별도 검증이 필요하다.
+
+## 7B 실험 옵션
+
+1. **엔진 설정**에서 **SeedVR2 7B FP16**을 설치하고 작업대의 **영상 확대**에서 선택한다. 기존 기본값은 TSPAN이다.
+2. 앱은 기종과 무관하게 물리 통합 메모리가 32GiB 이상이면 7B를 활성화한다. 통합 메모리를 확인할 수 없거나 용량이 작으면 목록에 이유를 표시하고 설치·미리보기·실행을 차단한다. 이미 설치한 환경과 캐시는 정리할 수 있다.
+3. 32GiB는 모델 파일 크기와 변환 시 필요한 여유 공간을 고려한 앱의 실험 기준이다. 해상도와 다른 앱의 메모리 사용량에 따라 실패할 수 있다. 저해상도 영상의 짧은 구간에서 먼저 시험한다.
+
+7B용 잠금 파일로 구성한 환경에서 PyTorch MPS 연산과 128×128 한 프레임의 모의 확대를 검사했다. 256×256 FFV1 출력, 오프라인 모델 누락 처리와 FP8·블록 교체 거부를 확인했다. 앱의 활성화 경계는 메모리 용량을 모의해 검사했고 24GiB Mac에서는 다운로드 전 차단을 확인했다.
 
 ## 3B 실행 결과
 
@@ -19,23 +27,24 @@
 | 엔진 | DiT 파일 | 공통 `ema_vae_fp16.safetensors` 포함 용량 |
 |---|---|---|
 | 3B | [seedvr2_ema_3b_fp16.safetensors](https://huggingface.co/numz/SeedVR2_comfyUI/blob/09ced71023636e9bc8cdf9cdecfb2625d1e691e8/seedvr2_ema_3b_fp16.safetensors) | 6.78 GB + 501 MB, 약 6.78 GiB |
-| 7B | [seedvr2_ema_7b_fp16.safetensors](https://huggingface.co/numz/SeedVR2_comfyUI/blob/main/seedvr2_ema_7b_fp16.safetensors) | 16.5 GB + 501 MB, 약 15.83 GiB |
+| 7B | [seedvr2_ema_7b_fp16.safetensors](https://huggingface.co/numz/SeedVR2_comfyUI/blob/09ced71023636e9bc8cdf9cdecfb2625d1e691e8/seedvr2_ema_7b_fp16.safetensors) | 16.5 GB + 501 MB, 약 15.83 GiB |
 
 표는 가중치 파일 크기다. 두 모델을 각각 실행하면 DiT와 VAE를 함께 캐시하고, 형 변환 중 임시 복사본과 연산 버퍼에도 메모리가 필요하다. [이 Mac의 Metal 권장 작업 크기](MACOS-PORT-PLAN.md)는 약 17.76 GiB다. 7B의 가중치를 뺀 차이가 약 1.93 GiB에 불과해 1프레임에서도 메모리가 부족할 수 있다. 실제 최대 사용량과 최소 사양은 측정 전이다.
 
 [원본 CLI](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler/blob/f7362118d67db1045f4374428a0f5c814c7d0b7a/inference_cli.py#L70-L76)는 Mac에서 불러올 때 기본적으로 MPS 할당 상한을 해제한다. [어댑터](../engines/sdk/seedvr2_runner.py)는 PyTorch를 불러오기 전에 해당 프로세스의 상한을 Metal 권장 크기의 100%, 메모리 회수를 시도하는 기준을 90%로 설정한다. [PyTorch MPS 메모리 설정](https://docs.pytorch.org/docs/2.14/mps_environment_variables.html)에 따라 이 값은 MPS 할당기에 적용된다. 운영체제와 다른 앱의 메모리 사용량은 별도로 고려해야 한다.
 
-## 3B 출처와 설치 경로
+## 출처와 설치 경로
 
 - [설치기](../crates/runtime/src/installer/sources.rs)는 NumZ와 AInVFX의 [고정 소스](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler/tree/f7362118d67db1045f4374428a0f5c814c7d0b7a)를 사용한다. 기본 진입점은 `$HINOMO_DATA_DIR/sources/seedvr2/f7362118d67db1045f4374428a0f5c814c7d0b7a/inference_cli.py`다. 이 리비전의 [라이선스 원문](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler/blob/f7362118d67db1045f4374428a0f5c814c7d0b7a/LICENSE)은 Apache 2.0이다.
 - ByteDance Seed의 [원본 3B 모델 카드](https://huggingface.co/ByteDance-Seed/SeedVR2-3B/raw/37255ff8cccfb01071b87f635a5948ca8d53117c/README.md)와 [NumZ 변환본의 모델 메타데이터](https://huggingface.co/numz/SeedVR2_comfyUI/raw/09ced71023636e9bc8cdf9cdecfb2625d1e691e8/README.md)는 Apache 2.0을 명시한다. [ByteDance Seed 라이선스 원문](https://github.com/ByteDance-Seed/SeedVR/blob/main/LICENSE)을 참고한다.
 - 기본 폴더 `$HINOMO_DATA_DIR/models/upscale-seedvr2-3b/`에 표의 3B DiT와 [ema_vae_fp16.safetensors](https://huggingface.co/numz/SeedVR2_comfyUI/blob/09ced71023636e9bc8cdf9cdecfb2625d1e691e8/ema_vae_fp16.safetensors)를 함께 둔다. [어댑터](../engines/sdk/seedvr2_runner.py)는 NumZ의 `main`에서 파일을 받아 [`seed-3b-fp16`의 SHA-256](../engines/sdk/upscale_weights.json)으로 내용을 고정한다. 두 해시는 [대조한 배포 리비전](https://huggingface.co/numz/SeedVR2_comfyUI/tree/09ced71023636e9bc8cdf9cdecfb2625d1e691e8)의 파일 정보와 일치한다.
+- [ByteDance Seed 7B 모델 카드](https://huggingface.co/ByteDance-Seed/SeedVR2-7B)도 Apache 2.0을 명시한다. 7B는 3B와 원본 코드를 공유하고 모델은 `$HINOMO_DATA_DIR/models/upscale-seedvr2-7b/`에 따로 저장한다. [`seed-7b-fp16`](../engines/sdk/upscale_weights.json)에 기록한 DiT와 VAE의 크기는 합계 16,980,659,238바이트다.
 
 ## 처리 방식
 
 - `HINOMO_COMPUTE_BACKEND=apple_mps`인 경우에만 Mac 설정을 적용한다. `device`는 `auto` 또는 `mps`다. MPS를 사용할 수 없거나 CPU 자동 폴백이 켜져 있으면 실행을 거부한다.
 - `precision=fp16`은 파일 선택에 사용한다. 실제 Mac 연산은 [원본의 BF16 변환](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler/blob/f7362118d67db1045f4374428a0f5c814c7d0b7a/src/optimization/compatibility.py#L683-L698)을 따른다. 원본은 가중치 읽기와 형 변환 과정에서 CPU 메모리를 일시적으로 사용할 수 있다. DiT·VAE 추론과 모델 캐시는 MPS를 선택한다.
-- [Mac 앱](../crates/runtime/src/pipeline.rs)은 3B 2배 확대, SDPA, 색상 보정 없음, 배치 1, VAE 인코딩·디코딩 타일 각각 128, 겹침 32, 블록 교체 0으로 고정한다. Python 어댑터는 5, 9처럼 4n+1을 만족하는 배치도 받지만 앱에서는 한 프레임씩 처리하므로 인접 프레임을 함께 고려하지 못한다.
+- [Mac 앱](../crates/runtime/src/pipeline.rs)은 두 모델 모두 2배 확대, SDPA, 색상 보정 없음, 배치 1, VAE 인코딩·디코딩 타일 각각 128, 겹침 32, 블록 교체 0으로 고정한다. Python 어댑터는 5, 9처럼 4n+1을 만족하는 배치도 받지만 앱에서는 한 프레임씩 처리하므로 인접 프레임을 함께 고려하지 못한다.
 - 가중치는 Hinomo에서 SHA-256을 확인하고 원본이 같은 파일을 찾는지 대조한다. 비공개·오프라인 작업은 로컬 파일만 사용한다. 원본의 자동 다운로드와 파일 인코딩을 거치지 않고 단일 장치 처리 함수에 RGB 배치를 넘긴다. 중간 영상은 FFV1 MKV다.
 
 ## 확인한 범위
@@ -44,7 +53,7 @@
 - 실제 PyTorch 2.14.0으로 원본 CLI의 `--help`와 두 모델의 인자 파싱, MPS 선택 및 BF16 설정을 확인했다. PyAV와 OpenCV를 함께 불러오면 FFmpeg의 AVFoundation 클래스 두 개가 중복됐다는 경고가 발생했다. 원본에서 OmegaConf의 이전 API를 쓰는 경고도 발생했다. 두 검사 모두 정상 종료했다.
 - [단위 검사](../engines/sdk/test_apple_seedvr2.py)는 모의 런타임으로 장치, 가중치 선택과 무결성, 비공개 모드 및 기존 CUDA 설정을 검사한다. 별도 IPC 검사에서는 48×32 영상 2프레임을 `dry_run_upscale`로 3B 2배, 7B 4배 확대해 FFV1 출력을 확인했다. 실제 가중치가 없는 비공개 요청은 두 모델 모두 `MODEL_MISSING`으로 끝났다.
 
-## Rust 런타임에서 3B 내보내기 재검사
+## Rust 런타임에서 내보내기 재검사
 
 [Apple Silicon 실기 검사](MACOS.md#apple-silicon-실기)의 준비 조건을 확인하고 `HINOMO_TEST_MODELS_DIR`에 준비한 `models` 폴더의 절대 경로를 지정한다. 엔진 환경과 소스 설치에는 네트워크가 필요할 수 있다. 메모리 사용량이 큰 다른 검사와 동시에 실행하지 않는다.
 
@@ -52,6 +61,8 @@
 cargo test -p hinomo-desktop --locked --test macos_mps -- \
   --ignored --exact macos_seedvr2_3b --test-threads=1 --nocapture
 ```
+
+7B는 위 명령에서 `macos_seedvr2_3b`를 `macos_seedvr2_7b`로 바꾼다. 이 검사는 32GiB 이상과 로컬 가중치 두 파일이 필요하다. 128×128, 1fps 영상 한 프레임의 HEVC 2배 출력과 원본 AAC 보존을 검사한다. 두 검사 모두 임시 저장 공간이 필요하다.
 
 ## 로컬 가중치로 엔진 단독 1프레임 검증하기
 

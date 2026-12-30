@@ -29,7 +29,7 @@ export function runDisabled(isProbing: boolean, isSubmittingJob: boolean) {
 
 export function previewButtonState(
   isRunningPreview: boolean, hasRunningJob: boolean, needsVideoStage: boolean,
-  blockReason?: "macLtxBlocked" | "macCheckingEngines" | "macEngineCheckFailed",
+  blockReason?: "macLtxBlocked" | "macSeed7Blocked" | "macCheckingEngines" | "macEngineCheckFailed",
 ) {
   if (blockReason) return { disabled: true, reason: blockReason };
   return {
