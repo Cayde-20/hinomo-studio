@@ -84,6 +84,15 @@ pub(super) fn no_links(path: &Path) -> Result<(), InstallerError> {
         return Err(InstallerError::PathEscape);
     }
     for part in path.ancestors().filter(|p| p.has_root()) {
+        // macOS exposes system temp directories through these read-only aliases.
+        // Do not relax checks for links created under them.
+        #[cfg(target_os = "macos")]
+        if (part == Path::new("/var") || part == Path::new("/tmp"))
+            && fs::read_link(part)
+                .is_ok_and(|target| target == Path::new("private").join(part.file_name().unwrap()))
+        {
+            continue;
+        }
         match fs::symlink_metadata(part) {
             Ok(m) if is_link(&m) => return Err(InstallerError::PathEscape),
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
@@ -436,8 +445,14 @@ impl EngineInstaller {
                 write_json_atomically(&directory.join(MARKER_FILE), &marker)?;
             }
             let name = view.env_override.unwrap_or(spec.managed);
-            cmd.env
-                .insert(name.into(), view.source_dir.unwrap().into_os_string());
+            let mut source_dir = view.source_dir.unwrap();
+            if self.catalog.backend() == ComputeBackend::AppleMps {
+                // The Python runner rejects symlinks, including macOS's /var alias.
+                // Only normalize after checking the source directory and its parents.
+                no_links(&source_dir)?;
+                source_dir = source_dir.canonicalize()?;
+            }
+            cmd.env.insert(name.into(), source_dir.into_os_string());
             cmd.env
                 .insert("HINOMO_SOURCE_ORIGIN".into(), view.source_origin.into());
             cmd.env.insert("PYTHONDONTWRITEBYTECODE".into(), "1".into());

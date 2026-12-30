@@ -202,6 +202,10 @@ class WatermarkTests(unittest.TestCase):
 class ProPainterAdapterTests(unittest.TestCase):
     def setUp(self):
         import hashlib
+        if sys.platform == "darwin":
+            # Model fixtures must not pass through the system /var symlink.
+            root = str(Path(tempfile.gettempdir()).resolve())
+            self.enterContext(patch.object(tempfile, "tempdir", root))
         path = Path(__file__).resolve().parents[1] / "watermark-propainterx" / "entrypoint.py"
         spec = importlib.util.spec_from_file_location("propainterx", path)
         engine = importlib.util.module_from_spec(spec)

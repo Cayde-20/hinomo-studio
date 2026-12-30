@@ -1,0 +1,20 @@
+[project]
+name = "hinomo-watermark-diffusers-inpaint-macos"
+version = "0.1.0"
+requires-python = "==3.12.*"
+dependencies = [
+    "torch==2.14.0",
+    "torchvision==0.29.0",
+    "diffusers==0.44.0",
+    "transformers>=5",
+    "accelerate>=1",
+    "safetensors",
+    "opencv-python-headless>=4.10",
+    "pillow>=10",
+    "numpy>=2",
+    "av>=14",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]

@@ -88,9 +88,64 @@ fn cached_speech_model(repo: &str) -> Option<WeightsStatus> {
     })
 }
 
+// Repeated engine-list refreshes should not stream gigabytes of unchanged
+// weights from disk. This process-local cache is used only for status. The
+// Python loaders still verify the files before inference.
+#[cfg(target_os = "macos")]
 fn weight_digest(path: &Path) -> io::Result<String> {
-    use std::io::Read;
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Mutex;
+    #[derive(PartialEq, Eq, Hash)]
+    struct Identity {
+        device: u64,
+        inode: u64,
+        length: u64,
+        modified: (i64, i64),
+        changed: (i64, i64),
+    }
+    fn identity(file: &File) -> io::Result<Identity> {
+        let metadata = file.metadata()?;
+        Ok(Identity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+    static DIGESTS: OnceLock<Mutex<HashMap<Identity, String>>> = OnceLock::new();
+    let cache = DIGESTS.get_or_init(Default::default);
     let mut file = File::open(path)?;
+    let key = identity(&file)?;
+    if key.length < 1024 * 1024 {
+        return digest_file(&mut file);
+    }
+    if let Ok(locked) = cache.lock() {
+        if let Some(value) = locked.get(&key) {
+            return Ok(value.clone());
+        }
+    }
+    let digest = digest_file(&mut file)?;
+    if identity(&file)? != key {
+        return Err(io::Error::other("model changed during verification"));
+    }
+    if let Ok(mut locked) = cache.lock() {
+        if locked.len() >= 128 {
+            locked.clear();
+        }
+        locked.insert(key, digest.clone());
+    }
+    Ok(digest)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn weight_digest(path: &Path) -> io::Result<String> {
+    digest_file(&mut File::open(path)?)
+}
+
+fn digest_file(file: &mut File) -> io::Result<String> {
+    use std::io::Read;
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = vec![0; 1024 * 1024];
     loop {
@@ -127,10 +182,21 @@ pub(super) fn check_weight_set(
 ) -> WeightsStatus {
     let mut status = missing_weights("Missing model files");
     let mut missing = Vec::new();
-    for &(name, _) in required {
-        let size = model_bytes(&root.join(name), 0);
+    for &(name, digest) in required {
+        let path = root.join(name);
+        // Include only config/tokenizer files named by a trusted digest manifest.
+        let config = digest.is_some() && (name.ends_with(".json") || name.ends_with(".txt"));
+        let size = if config {
+            fs::symlink_metadata(&path)
+                .ok()
+                .filter(|meta| meta.is_file() && !is_link(meta))
+                .map_or(0, |meta| meta.len())
+        } else {
+            model_bytes(&path, 0)
+        };
         status.weights_bytes += size;
-        if size < 1024 {
+        // A verified feature extractor config may be much smaller than a weight file.
+        if size == 0 || (size < 1024 && !config) {
             missing.push(name);
         }
     }
@@ -561,6 +627,83 @@ struct DetectedWeights {
     files: Vec<(PathBuf, u64)>,
 }
 
+// Required files of the v0.19.9 kiyo-v4 release and its default detector.
+// The .pth and its checksum are derived locally, never used as proof of completeness.
+const KIYO_FILES: &[(&str, u64, &str)] = &[
+    (
+        "detector.json",
+        2326,
+        "c9367acbefd8df6a6e526e4f84f920e1eb0a0f3c091436474533131bb85a4429",
+    ),
+    (
+        "detector.safetensors",
+        141176868,
+        "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327",
+    ),
+    (
+        "restorer.safetensors",
+        39085084,
+        "c7480977eb35246682fe6256959f7afe79f6db1f17ae8f6c2c16488a5fc6f766",
+    ),
+    (
+        "detectors/detector-v2/detector.json",
+        2552,
+        "8243d669afe2c1930f6f78347c1071aefe81cdf7c4196c229ffbfd3d991029a8",
+    ),
+    (
+        "detectors/detector-v2/detector.safetensors",
+        141176868,
+        "7b312f555dbe758cd97dfb7ee2ca3dc13b3c4017aa3138509ab944eb5c3e2ee4",
+    ),
+];
+pub(super) fn verify_kukkiri_paths(root: &Path) -> Result<(), InstallerError> {
+    // The CLI writes converted detectors in its temporary workspace. Only the
+    // release manifest identifies files managed in the persistent model store.
+    for &(name, _, _) in KIYO_FILES {
+        sources::no_links(&root.join(name))?;
+    }
+    Ok(())
+}
+
+fn detect_kiyo(root: PathBuf) -> Result<DetectedWeights, InstallerError> {
+    verify_kukkiri_paths(&root)?;
+    let mut status = missing_weights("kiyo-v4 downloads its weights on first use");
+    status.estimated_weights_gb = Some(0.32);
+    let mut files = Vec::new();
+    let mut ready = true;
+    for &(name, size, digest) in KIYO_FILES {
+        let path = root.join(name);
+        if !path.is_file() {
+            ready = false;
+            continue;
+        }
+        let actual = path.metadata()?.len();
+        if actual != size || weight_digest(&path)? != digest {
+            ready = false;
+        }
+        files.push((path, actual));
+    }
+    if !files.is_empty() {
+        verify_managed(&root, &root)?;
+        status.weights_bytes = files.iter().map(|(_, size)| size).sum();
+        status.weights_path = Some(root);
+        status.weights_managed = true;
+        status.weights_ready = ready;
+        status.weights_status = if ready {
+            WeightsState::Ready
+        } else {
+            WeightsState::Partial
+        };
+        status.weights_note = if ready {
+            "Verified kiyo-v4 and detector-v2"
+        } else {
+            "Missing or damaged kiyo-v4 files"
+        }
+        .into();
+    }
+    Ok(DetectedWeights { status, files })
+}
+
 fn detect(data: &Path, engines: &Path, id: &str) -> Result<DetectedWeights, InstallerError> {
     let root = data.join("models").join(id);
     let mut files = Vec::new();
@@ -619,14 +762,84 @@ pub fn engine_weights_status(data_dir: &Path, engines: &Path, engine_id: &str) -
 }
 
 impl EngineInstaller {
+    fn detect_weights(&self, id: &str) -> Result<DetectedWeights, InstallerError> {
+        self.entry(id)?;
+        if self.catalog.backend() == ComputeBackend::AppleMps {
+            let root = self.data_dir().join("models").join(id);
+            if id == V4 {
+                return detect_kiyo(root.join("kiyo-v4"));
+            }
+            let estimated_gb = match id {
+                "watermark-lama" => Some(0.21),
+                "stt-kotoba-whisper" => Some(1.52),
+                "stt-whisperx" => Some(4.37),
+                "mosaic-lada-basicvsrpp" => Some(0.085),
+                "upscale-seedvr2-3b" => Some(7.29),
+                "upscale-flashvsr-plus" => Some(7.02),
+                _ => None,
+            };
+            if estimated_gb.is_some() {
+                let manifest: serde_json::Value = if id == "stt-whisperx" {
+                    let files: serde_json::Value = serde_json::from_str(include_str!(
+                        "../../../../engines/stt-whisperx/macos-arm64/weights.json"
+                    ))
+                    .expect("embedded WhisperX manifest");
+                    serde_json::json!({"stt-whisperx": files})
+                } else {
+                    serde_json::from_str(include_str!(
+                        "../../../../engines/sdk/upscale_weights.json"
+                    ))
+                    .expect("embedded weight manifest")
+                };
+                let variant = match id {
+                    "upscale-seedvr2-3b" => "seed-3b-fp16",
+                    "upscale-flashvsr-plus" => "flash-turbo",
+                    _ => id,
+                };
+                let custom = self.saved_model(id)?;
+                let dir = custom.as_deref().unwrap_or(&root);
+                let mut files = Vec::new();
+                for name in manifest[variant]
+                    .as_object()
+                    .expect("known Mac weight set")
+                    .keys()
+                {
+                    let path = dir.join(name);
+                    sources::no_links(&path)?;
+                    if custom.is_none() && path.is_file() {
+                        let size = fs::metadata(&path)?.len();
+                        files.push((path, size));
+                    }
+                }
+                let mut status = upscale_status(dir, &[variant], &manifest);
+                status.estimated_weights_gb = estimated_gb;
+                if !files.is_empty() {
+                    verify_managed(&root, &root)?;
+                    status.weights_managed = true;
+                    status.weights_path = Some(root);
+                }
+                return Ok(DetectedWeights { status, files });
+            }
+        }
+        detect(self.data_dir(), &self.engines_root, id)
+    }
+
+    pub fn weights_status(&self, id: &str) -> WeightsStatus {
+        let mut status = self
+            .detect_weights(id)
+            .map(|result| result.status)
+            .unwrap_or_else(|_| unknown_weights("Model path or cache could not be verified"));
+        status.estimated_weights_gb = status.estimated_weights_gb.or_else(|| estimate(id));
+        status
+    }
+
     pub fn clear_managed_weights(&self, engine_id: &str) -> Result<u64, InstallerError> {
         let entry = self.entry(engine_id)?;
         if entry.byob {
             return Err(InstallerError::UnmanagedWeights);
         }
         let _locks = self.lock_installation(engine_id)?;
-        let DetectedWeights { status, files } =
-            detect(self.data_dir(), &self.engines_root, engine_id)?;
+        let DetectedWeights { status, files } = self.detect_weights(engine_id)?;
         if !status.weights_managed {
             return Err(InstallerError::UnmanagedWeights);
         }
@@ -680,7 +893,8 @@ impl EngineInstaller {
                 directory
             }
             EngineFolderKind::Weights => {
-                let mut path = detect(self.data_dir(), &self.engines_root, engine_id)?
+                let mut path = self
+                    .detect_weights(engine_id)?
                     .status
                     .weights_path
                     .ok_or(InstallerError::NotInstalled)?;
@@ -701,11 +915,117 @@ impl EngineInstaller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_kiyo_downloads_match_the_installers_verified_files() {
+        let manifest: std::collections::BTreeMap<String, String> = serde_json::from_str(
+            include_str!("../../../../engines/mosaic-kukkiri-kiyo-v4/macos-arm64/weights.json"),
+        )
+        .unwrap();
+        assert_eq!(manifest.len(), KIYO_FILES.len());
+        for &(name, _, digest) in KIYO_FILES {
+            assert_eq!(
+                manifest.get(name).map(String::as_str),
+                Some(digest),
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_digest_refresh_detects_same_size_writes_and_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("model.pt");
+        fs::write(&path, vec![1; 1024 * 1024]).unwrap();
+        let before = weight_digest(&path).unwrap();
+        assert_eq!(weight_digest(&path).unwrap(), before);
+        fs::write(&path, vec![2; 1024 * 1024]).unwrap();
+        let changed = weight_digest(&path).unwrap();
+        assert_ne!(before, changed);
+        let new = temp.path().join("replacement");
+        fs::write(&new, vec![3; 1024 * 1024]).unwrap();
+        fs::rename(&new, &path).unwrap();
+        assert_ne!(weight_digest(&path).unwrap(), changed);
+    }
     use crate::installer::tests::{fixture, make_directory_link};
 
     fn write(path: &Path, contents: &[u8]) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn apple_kiyo_cleanup_never_owns_user_detector_conversions() {
+        let mut f = fixture(true);
+        let installer = &mut f.installer;
+        installer.catalog = EngineCatalog::for_backend(ComputeBackend::AppleMps).unwrap();
+        let dir = installer
+            .data_dir()
+            .join("models")
+            .join(V4)
+            .join("kiyo-v4/detectors/detector-v2");
+        let conversions = ["detector.pth", "detector.sha256"];
+        for name in conversions {
+            write(&dir.join(name), b"user data");
+        }
+        assert!(!installer.weights_status(V4).weights_managed);
+        assert!(matches!(
+            installer.clear_managed_weights(V4),
+            Err(InstallerError::UnmanagedWeights)
+        ));
+        write(&dir.join("detector.safetensors"), b"partial");
+        let status = installer.weights_status(V4);
+        assert!(status.weights_managed && !status.weights_ready);
+        assert_eq!(status.weights_bytes, 7);
+        assert_eq!(installer.clear_managed_weights(V4).unwrap(), 7);
+        assert!(!dir.join("detector.safetensors").exists());
+        for name in conversions {
+            assert_eq!(fs::read(dir.join(name)).unwrap(), b"user data");
+        }
+    }
+
+    #[test]
+    fn apple_partial_cleanup_preserves_other_precision_and_unlisted_sidecars() {
+        let mut f = fixture(true);
+        let installer = &mut f.installer;
+        installer.catalog = EngineCatalog::for_backend(ComputeBackend::AppleMps).unwrap();
+        for (id, managed, keep) in [
+            (
+                "upscale-seedvr2-3b",
+                "ema_vae_fp16.safetensors",
+                "seedvr2_ema_3b_fp8_e4m3fn.safetensors",
+            ),
+            ("stt-whisperx", "ja/config.json", "ja/user.json"),
+        ] {
+            let root = installer.data_dir().join("models").join(id);
+            write(&root.join(managed), b"partial");
+            write(&root.join(keep), b"untouched");
+            let status = installer.weights_status(id);
+            assert!(status.weights_managed && !status.weights_ready, "{id}");
+            assert_eq!(status.weights_bytes, 7);
+            assert_eq!(installer.clear_managed_weights(id).unwrap(), 7);
+            assert!(!root.join(managed).exists());
+            assert_eq!(fs::read(root.join(keep)).unwrap(), b"untouched");
+            assert!(!installer.weights_status(id).weights_managed);
+        }
+    }
+
+    #[test]
+    fn apple_whisperx_rejects_linked_model_subdirectories_before_any_removal() {
+        let mut f = fixture(true);
+        let installer = &mut f.installer;
+        installer.catalog = EngineCatalog::for_backend(ComputeBackend::AppleMps).unwrap();
+        let id = "stt-whisperx";
+        let root = installer.data_dir().join("models").join(id);
+        let outside = installer.data_dir().join("other");
+        write(&root.join("asr/model.bin"), b"keep");
+        write(&outside.join("config.json"), b"keep");
+        make_directory_link(&root.join("ja"), &outside);
+        assert!(!installer.weights_status(id).weights_managed);
+        assert!(installer.clear_managed_weights(id).is_err());
+        assert_eq!(fs::read(root.join("asr/model.bin")).unwrap(), b"keep");
+        assert_eq!(fs::read(outside.join("config.json")).unwrap(), b"keep");
     }
 
     #[test]

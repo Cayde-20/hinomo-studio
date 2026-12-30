@@ -1,4 +1,5 @@
 import { stageNames } from "../../lib/language";
+import { macStageHints } from "../../lib/platform";
 import { PainterOptions, DetectionOptions, FlashOptions } from "../../components/StageOptions";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -14,9 +15,9 @@ import { TextInput } from "@astryxdesign/core/TextInput";
 import { ArrowDownIcon, ArrowUpIcon, CpuChipIcon, FilmIcon } from "@heroicons/react/24/outline";
 import type { EngineCatalogItem, TspanScale } from "../../lib/types";
 import {
-  WATERMARK_ENGINE_OPTIONS, MOSAIC_ENGINE_OPTIONS, UPSCALE_ENGINE_OPTIONS, LTX_STAGED_MODE_OPTIONS,
+  WATERMARK_ENGINE_OPTIONS, MOSAIC_ENGINE_OPTIONS, LTX_STAGED_MODE_OPTIONS,
   SEEDVR2_PRECISION_OPTIONS, SEEDVR2_COLOR_CORRECTION_OPTIONS, SEEDVR2_BATCH_SIZE_OPTIONS,
-  ENGINE_LABELS, type WorkbenchPageProps,
+  type WorkbenchPageProps,
 } from "./types";
 import { isValidFourNPlusOne } from "./selectors";
 
@@ -38,7 +39,7 @@ export function PipelineSettings({
   installButton: (engine?: EngineCatalogItem) => ReactNode;
 }) {
   const {
-    t, hardwareTierInfo, stageOrder, enabledStages, codec, showDeveloperOptions, showAdvancedPanel,
+    mac, engineName, t, hardwareTierInfo, stageOrder, enabledStages, codec, showDeveloperOptions, showAdvancedPanel,
     setShowAdvancedPanel, markManualEdit, manualChange, toggleDeveloperOptions,
     selectedEngineIdForStage, enginesById, handleApplyTierPresets, handleToggleStage,
     handleMoveStage, handleRestoreDefaultOrder,
@@ -57,6 +58,7 @@ export function PipelineSettings({
     dryRunRestore, setDryRunRestore,
   } = mosaic;
   const {
+    upscaleOptions, macSeed,
     flash, setFlash, upscaleEngineId, setUpscaleEngineId, tspanScale, setTspanScale, tspanTileSize, setTspanTileSize,
     tspanTileOverlap, setTspanTileOverlap, tspanModelPath, setTspanModelPath, seedPrecision,
     setSeedPrecision, seedColorCorrection, setSeedColorCorrection, seedEncodeTile,
@@ -64,6 +66,7 @@ export function PipelineSettings({
     seedBatchSize, setSeedBatchSize, seedBlocksToSwap, setSeedBlocksToSwap, seedModelPath,
     setSeedModelPath, dryRunUpscale, setDryRunUpscale, scaleOptions, applySeedVr2Preset,
   } = upscale;
+  const macFlash = mac && upscaleEngineId === "upscale-flashvsr-plus";
 
   return (
     <VStack gap={3}>
@@ -79,7 +82,7 @@ export function PipelineSettings({
         />
       </HStack>
 
-      {hardwareTierInfo && (
+      {!mac && hardwareTierInfo && (
         <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap">
           <Text type="supporting" color="secondary">
             {t("tier")} · {hardwareTierInfo.tier_label}
@@ -103,9 +106,7 @@ export function PipelineSettings({
         const title = t(stageNames[stage]);
         const activeEngineId =
           selectedEngineIdForStage(stage);
-        const activeEngineName =
-          ENGINE_LABELS[activeEngineId] ??
-          activeEngineId;
+        const activeEngineName = engineName(activeEngineId);
         const isEnabled = enabledStages[stage];
         const engineItem =
           enginesById.get(activeEngineId);
@@ -119,7 +120,7 @@ export function PipelineSettings({
               <StackItem size="fill">
                 <Switch
                   label={`${index + 1}. ${title}`}
-                  labelTooltip={t(`${stageNames[stage]}Hint`)}
+                  labelTooltip={mac ? t(macStageHints[stage]) : t(`${stageNames[stage]}Hint`)}
                   description={activeEngineName}
                   value={isEnabled}
                   onChange={(checked) =>
@@ -187,7 +188,7 @@ export function PipelineSettings({
                       : t("required")}
                   </Text>
                   {installButton(engineItem)}
-                  {engineItem && (
+                  {engineItem && !mac && (
                     <Text
                       type="supporting"
                       color="secondary"
@@ -201,7 +202,7 @@ export function PipelineSettings({
                 {stage === "watermark_removal" && (
                   <VStack gap={2}>
                     <Selector
-                      label={t("watermarkEngine")} labelTooltip={t("watermarkHint")}
+                      label={t("watermarkEngine")} labelTooltip={t(mac ? "macMask" : "watermarkHint")}
                       value={watermarkEngineId}
                       onChange={(val) => {
                         if (
@@ -216,20 +217,21 @@ export function PipelineSettings({
                         }
                       }}
                       options={
-                        WATERMARK_ENGINE_OPTIONS
+                        mac ? WATERMARK_ENGINE_OPTIONS.filter(option => enginesById.has(option.value))
+                          : WATERMARK_ENGINE_OPTIONS
                       }
                       size="sm"
                     />
                     <Text>{t("mask")} · {maskRegions.length}</Text>
                     {isPainter && (
                       <>
-                        <Switch label={t("keep")} labelTooltip={t("keepHint")} value={keepMode} onChange={changeMode} />
-                        <DetectionOptions
+                        <Switch label={t("keep")} labelTooltip={t(mac ? "macKeep" : "keepHint")} value={keepMode} onChange={changeMode} />
+                        {!mac && <DetectionOptions
                           showDeveloperOptions={showDeveloperOptions}
                           value={detection}
                           onChange={manualChange(setDetection)}
                           missingTargets={!autoDetect}
-                        />
+                        />}
                         <PainterOptions value={painter} onChange={manualChange(setPainterEdits)} />
                       </>
                     )}
@@ -322,12 +324,13 @@ export function PipelineSettings({
                 {stage === "mosaic_restoration" && (
                   <VStack gap={2}>
                     <Selector
-                      label={t("mosaicEngine")} labelTooltip={t("mosaicHint")}
+                      label={t("mosaicEngine")} labelTooltip={t(mac ? "macMosaic" : "mosaicHint")}
                       value={mosaicEngineId}
                       onChange={(val) => {
                         if (
                           val ===
                             "mosaic-kukkiri-kiyo-v4" ||
+                          (mac && val === "mosaic-lada-basicvsrpp") ||
                           val ===
                             "mosaic-kukkiri-kiyo-ltx-v12"
                         ) {
@@ -335,10 +338,14 @@ export function PipelineSettings({
                           setMosaicEngineId(val);
                         }
                       }}
-                      options={MOSAIC_ENGINE_OPTIONS}
+                      options={mac
+                        ? Array.from(enginesById.values())
+                            .filter(engine => engine.stage === "mosaic_restoration")
+                            .map(engine => ({ label: engine.display_name, value: engine.id }))
+                        : MOSAIC_ENGINE_OPTIONS}
                       size="sm"
                     />
-                    <Selector
+                    {mosaicEngineId !== "mosaic-lada-basicvsrpp" && <Selector
                       label={t("sensitivity")}
                       value={mosaicSensitivity}
                       onChange={(val) => {
@@ -353,7 +360,7 @@ export function PipelineSettings({
                       }}
                       options={sensitivityOptions}
                       size="sm"
-                    />
+                    />}
                     {mosaicEngineId ===
                       "mosaic-kukkiri-kiyo-ltx-v12" && (
                       <VStack gap={2}>
@@ -395,7 +402,7 @@ export function PipelineSettings({
                         />
                       </VStack>
                     )}
-                    <Switch
+                    {mosaicEngineId !== "mosaic-lada-basicvsrpp" && <Switch
                       label={t("skipCheck")}
                       description={t("skipNote")}
                       value={mosaicSkipCheck}
@@ -403,8 +410,8 @@ export function PipelineSettings({
                       labelPosition="start"
                       labelSpacing="spread"
                       size="sm"
-                    />
-                    {showDeveloperOptions && (
+                    />}
+                    {showDeveloperOptions && mosaicEngineId !== "mosaic-lada-basicvsrpp" && (
                       <Switch
                         label={t("dryMosaic")}
                         labelTooltip={t("dryHint")}
@@ -421,41 +428,31 @@ export function PipelineSettings({
                 {stage === "upscaling" && (
                   <VStack gap={2}>
                     <Selector
-                      label={t("upscaleEngine")} labelTooltip={t("upscaleHint")}
+                      label={t("upscaleEngine")} labelTooltip={t(mac ? "macUpscale" : "upscaleHint")}
                       value={upscaleEngineId}
                       onChange={(val) => {
+                        if (!upscaleOptions.some(option => option.value === val)) return;
                         if (
                           val === "upscale-tspan" ||
                           val === "upscale-flashvsr-plus" ||
-                          val ===
-                            "upscale-seedvr2-3b" ||
-                          val ===
-                            "upscale-seedvr2-7b"
+                          val === "upscale-seedvr2-3b" ||
+                          val === "upscale-seedvr2-7b"
                         ) {
                           markManualEdit();
                           setUpscaleEngineId(val);
                           if (
-                            hardwareTierInfo &&
-                            (val ===
-                              "upscale-seedvr2-3b" ||
-                              val ===
-                                "upscale-seedvr2-7b")
+                            !mac && hardwareTierInfo &&
+                            (val === "upscale-seedvr2-3b" || val === "upscale-seedvr2-7b")
                           ) {
-                            applySeedVr2Preset(
-                              hardwareTierInfo,
-                              val,
-                              false
-                            );
+                            applySeedVr2Preset(hardwareTierInfo, val);
                           }
                         }
                       }}
-                      options={
-                        UPSCALE_ENGINE_OPTIONS
-                      }
+                      options={upscaleOptions}
                       size="sm"
                     />
-                    {upscaleEngineId !== "upscale-flashvsr-plus" && <Selector
-                      label="Upscale Factor"
+                    {!macSeed && upscaleEngineId !== "upscale-flashvsr-plus" && <Selector
+                      label={t("scaleFactor")}
                       value={String(tspanScale)}
                       onChange={(val) => {
                         if (
@@ -473,12 +470,16 @@ export function PipelineSettings({
                       options={scaleOptions}
                       size="sm"
                     />}
-                    {upscaleEngineId === "upscale-flashvsr-plus" ? (
+                    {macSeed ? (
+                      <Banner status="warning" title={t("macSeedTitle")} description={t("macSeedMemory")} />
+                    ) : macFlash ? (
+                      <Banner status="warning" title={t("macFlashTitle")} description={t("macFlashMemory")} />
+                    ) : upscaleEngineId === "upscale-flashvsr-plus" ? (
                       <FlashOptions value={flash} onChange={manualChange(setFlash)} />
                     ) : upscaleEngineId === "upscale-tspan" ? (
                       <VStack gap={2}>
                         <NumberInput
-                          label="Tile size"
+                          label={t("tileSize")}
                           labelTooltip={t("tileHint")}
                           value={tspanTileSize}
                           onChange={(val) => {
@@ -493,7 +494,7 @@ export function PipelineSettings({
                           isIntegerOnly
                         />
                         <NumberInput
-                          label="Tile overlap"
+                          label={t("tileOverlap")}
                           labelTooltip={t("overlapHint")}
                           value={tspanTileOverlap}
                           onChange={(val) => {
@@ -510,10 +511,10 @@ export function PipelineSettings({
                           isIntegerOnly
                         />
                         <TextInput
-                          label="Model weights path (optional)"
+                          label={t("weightsFile")}
                           value={tspanModelPath}
                           onChange={manualChange(setTspanModelPath)}
-                          placeholder="Default app data cache"
+                          placeholder={t("defaultWeightsCache")}
                           size="sm"
                         />
                       </VStack>
@@ -659,7 +660,7 @@ export function PipelineSettings({
                         />
                       </VStack>
                     )}
-                    {showDeveloperOptions && (
+                    {showDeveloperOptions && !macSeed && !macFlash && (
                       <Switch
                         label={t("dryUpscale")}
                         labelTooltip={t("dryHint")}
@@ -682,7 +683,7 @@ export function PipelineSettings({
       <List density="compact">
         <ListItem
           label={t("encode")}
-          description={`NVENC ${codec.toUpperCase()} + ${t("finalEncodeDesc")}`}
+          description={`${mac ? "VideoToolbox" : "NVENC"} ${codec.toUpperCase()} + ${t("finalEncodeDesc")}`}
           startContent={
             <Icon icon={FilmIcon} size="sm" />
           }

@@ -13,6 +13,8 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Serialize)]
 pub struct SystemResourcesResponse {
+    pub compute_backend: hinomo_runtime::catalog::ComputeBackend,
+    pub unified_memory_ready: Option<bool>,
     pub detected: bool,
     pub tier: HardwareTier,
     pub total_vram_mb: u64,
@@ -46,7 +48,11 @@ fn ram_bytes() -> Option<u64> {
             .ok()?
             .checked_mul(1024)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        hinomo_runtime::supervisor::apple::unified_memory_bytes()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         None
     }
@@ -117,6 +123,8 @@ impl AppRuntime {
             tokio::task::spawn_blocking(ram_bytes)
         );
         SystemResourcesResponse {
+            compute_backend: self.catalog.backend(),
+            unified_memory_ready: self.gpu_monitor.unified_memory_ready().ok(),
             detected: gpu.detected,
             tier: gpu.tier,
             total_vram_mb: gpu.total_vram_mb,
@@ -189,6 +197,9 @@ impl AppRuntime {
         input: SchedulePowerActionInput,
         emit: impl Fn(PowerCountdownEvent) -> Result<(), String> + Send + Sync + 'static,
     ) -> Result<PowerActionStatusResponse, String> {
+        if self.apple_mps() {
+            return Err("Power scheduling is unavailable on macOS".into());
+        }
         self.schedule_with_executor(input, emit, Arc::new(OsPowerExecutor))
     }
 

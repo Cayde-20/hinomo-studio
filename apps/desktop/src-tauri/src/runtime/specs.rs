@@ -4,7 +4,7 @@ use hinomo_core::domain::{recommended_params, HardwareTier, Stage, StageOrder};
 use hinomo_runtime::pipeline::{
     validate_mask_regions, MosaicKukkiriLtxParams, MosaicKukkiriParams, UpscaleSeedVr2Params,
     UpscaleTspanParams, VideoStageSpec, WatermarkDiffuEraserParams,
-    MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, MOSAIC_KUKKIRI_LTX_ENGINE_ID,
+    MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, MOSAIC_KUKKIRI_LTX_ENGINE_ID, MOSAIC_LADA_ENGINE_ID,
     UPSCALE_FLASHVSR_PLUS_ENGINE_ID, UPSCALE_SEEDVR2_3B_ENGINE_ID, UPSCALE_SEEDVR2_7B_ENGINE_ID,
     UPSCALE_TSPAN_ENGINE_ID, WATERMARK_DIFFUERASER_ENGINE_ID, WATERMARK_LAMA_ENGINE_ID,
     WATERMARK_PROPAINTERX_ENGINE_ID,
@@ -12,6 +12,55 @@ use hinomo_runtime::pipeline::{
 use std::path::PathBuf;
 
 impl AppRuntime {
+    /// Validate before resolving any engine paths. Only kukkiri needs an internal H.264 pass.
+    pub(super) fn validate_video_stages(&self, stages: &[VideoStageInput]) -> Result<bool, String> {
+        if !self.apple_mps() {
+            return Ok(false);
+        }
+        if stages.is_empty() {
+            return Err("Select at least one video stage on Apple Silicon".into());
+        }
+        let mut order = Vec::with_capacity(stages.len());
+        for input in stages {
+            let (stage, engine) = match input {
+                VideoStageInput::WatermarkRemoval {
+                    engine_id,
+                    auto_detect,
+                    ..
+                } => {
+                    if auto_detect
+                        .as_ref()
+                        .is_some_and(|cfg| cfg["enabled"] == true)
+                    {
+                        return Err("Apple Silicon requires manual watermark masks".into());
+                    }
+                    (Stage::WatermarkRemoval, engine_id)
+                }
+                VideoStageInput::MosaicRestoration {
+                    engine_id, model, ..
+                } => {
+                    let expected = if engine_id == MOSAIC_LADA_ENGINE_ID {
+                        "basicvsrpp-v1.2"
+                    } else {
+                        "kiyo-v4"
+                    };
+                    if model.as_deref().is_some_and(|name| name != expected) {
+                        return Err("Unsupported mosaic model on Apple Silicon".into());
+                    }
+                    (Stage::MosaicRestoration, engine_id)
+                }
+                VideoStageInput::Upscaling { engine_id, .. } => (Stage::Upscaling, engine_id),
+            };
+            self.catalog
+                .gpu_requirement(engine, Some(stage), 0)
+                .map_err(|err| err.to_string())?;
+            order.push(stage);
+        }
+        StageOrder::new(order).map_err(|error| error.to_string())?;
+        Ok(stages.iter().any(|stage| matches!(stage,
+            VideoStageInput::MosaicRestoration { engine_id, .. } if engine_id == MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID)))
+    }
+
     pub(super) fn build_stage_specs(
         &self,
         input: &SubmitJobInput,
@@ -176,6 +225,12 @@ impl AppRuntime {
                         WATERMARK_LAMA_ENGINE_ID => {
                             let command = self.resolve_engine_command(&engine_id)?;
                             let mut params = mask_params;
+                            if self.apple_mps() {
+                                params.insert(
+                                    "allow_download".into(),
+                                    serde_json::json!(allow_download),
+                                );
+                            }
                             if let Some(padding) = crop_padding {
                                 params.insert("crop_padding".into(), serde_json::json!(padding));
                             }
@@ -286,6 +341,27 @@ impl AppRuntime {
                     skip_check,
                     dry_run_restore,
                 } => match engine_id.as_str() {
+                    MOSAIC_LADA_ENGINE_ID if self.apple_mps() => {
+                        if sensitivity.is_some()
+                            || staged_mode.is_some()
+                            || staged_passes.is_some()
+                            || min_free_vram_mb.is_some()
+                            || skip_check
+                            || dry_run_restore
+                        {
+                            return Err("kukkiri settings are unavailable with lada".into());
+                        }
+                        let command = self.resolve_engine_command(&engine_id)?;
+                        let mut spec = VideoStageSpec::custom(
+                            Stage::MosaicRestoration,
+                            engine_id,
+                            command,
+                            serde_json::Map::new(),
+                        );
+                        spec.artifact_name = Some(PathBuf::from("mosaic-lada-basicvsrpp.mkv"));
+                        order.push(Stage::MosaicRestoration);
+                        specs.push(spec);
+                    }
                     MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID => {
                         let command = self.resolve_engine_command(&engine_id)?;
                         let defaults = hardware_tier

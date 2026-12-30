@@ -1,4 +1,4 @@
-use super::dto::{default_crop_padding, parse_nvenc_codec, state_label};
+use super::dto::{default_crop_padding, default_output_codec, parse_video_codec, state_label};
 use super::{
     AppRuntime, ClipRangeInput, JobProgressEvent, JobSummary, RecoverablePrivateSession,
     SubmitJobInput, VideoStageInput,
@@ -6,7 +6,7 @@ use super::{
 use hinomo_core::domain::{ClipRange, PrivateMode, SourceMedia, Stage};
 use hinomo_core::job::JobState;
 use hinomo_runtime::pipeline::{
-    attach_subtitle_pipeline, build_subtitle_only_job, build_video_pipeline_job,
+    attach_subtitle_pipeline, build_subtitle_only_job, build_video_pipeline_job_with_catalog,
     VideoPipelineJobSpec, MOSAIC_KUKKIRI_LTX_ENGINE_ID,
 };
 use hinomo_runtime::privacy::{RecoverySession, RecoveryStage};
@@ -267,6 +267,9 @@ impl AppRuntime {
     where
         F: Fn(JobProgressEvent) + Send + Sync + 'static,
     {
+        if self.apple_mps() {
+            return Err("LTX session recovery is unavailable on Apple Silicon".into());
+        }
         let session = self
             .acquire_recovery(session_id)?
             .ok_or("Private session not found")?;
@@ -349,6 +352,24 @@ impl AppRuntime {
     where
         F: Fn(JobProgressEvent) + Send + Sync + 'static,
     {
+        let subtitle_only =
+            input.stages.is_empty() && input.subtitle.is_some() && input.mask_regions.is_empty();
+        if self.apple_mps() && subtitle_only {
+            if input.subtitle.as_ref().is_some_and(|sub| sub.soft_mux) {
+                return Err("Embedding subtitles on Apple Silicon requires a video stage".into());
+            }
+            self.gpu_monitor
+                .unified_memory_ready()
+                .map_err(|err| err.to_string())?;
+        } else {
+            let needs_h264 = self.validate_video_stages(&input.stages)?;
+            if self.apple_mps()
+                && input.checkpoint_mode != hinomo_core::domain::CheckpointMode::LosslessFfv1
+            {
+                return Err("Apple Silicon requires FFV1 checkpoints".into());
+            }
+            self.validate_video_tools(Some(input.codec), needs_h264)?;
+        }
         let job_id = format!("job-{}", Uuid::new_v4());
         let source_media =
             SourceMedia::new(&input.source_path).map_err(|error| error.to_string())?;
@@ -358,8 +379,6 @@ impl AppRuntime {
             .map(|range| ClipRange::new(range.start_ms, range.end_ms))
             .transpose()
             .map_err(|error| error.to_string())?;
-        let subtitle_only =
-            input.stages.is_empty() && input.subtitle.is_some() && input.mask_regions.is_empty();
         let (request, stage_order_vec, has_video) = if let Some(PrivateResume {
             stage: RecoveryStage::Restored(_),
             stage_order,
@@ -384,17 +403,20 @@ impl AppRuntime {
         } else {
             let (stage_order, stages) = self.build_stage_specs(&input)?;
             let stage_order_vec = stage_order.stages().to_vec();
-            let mut req = build_video_pipeline_job(VideoPipelineJobSpec {
-                job_id: job_id.clone(),
-                source_media,
-                clip_range,
-                stage_order,
-                stages,
-                output_directory: input.output_directory.clone(),
-                private_mode: PrivateMode(input.private_mode),
-                hardware_tier: input.hardware_tier,
-                priority: 0,
-            })
+            let mut req = build_video_pipeline_job_with_catalog(
+                VideoPipelineJobSpec {
+                    job_id: job_id.clone(),
+                    source_media,
+                    clip_range,
+                    stage_order,
+                    stages,
+                    output_directory: input.output_directory.clone(),
+                    private_mode: PrivateMode(input.private_mode),
+                    hardware_tier: input.hardware_tier,
+                    priority: 0,
+                },
+                &self.catalog,
+            )
             .map_err(|error| error.to_string())?;
             req.set_checkpoint_mode(input.checkpoint_mode);
             if let Some(sub_input) = input.subtitle.as_ref() {
@@ -605,8 +627,14 @@ impl AppRuntime {
         }
 
         let codec = previous_codec
-            .or_else(|| parse_nvenc_codec(stored.final_codec.as_deref()))
-            .unwrap_or_default();
+            .or_else(|| parse_video_codec(stored.final_codec.as_deref()))
+            .unwrap_or_else(default_output_codec);
+        // The scheduler checks kiyo-v4's temporary H.264 pass only if the
+        // verified checkpoints leave that specific engine to run again.
+        if let Err(error) = self.validate_video_tools(Some(codec), false) {
+            self.rollback_resume_reservation(job_id, next_generation, previous_entry);
+            return Err(error);
+        }
         let tauri_handle;
         let _rt_guard = match tokio::runtime::Handle::try_current() {
             Ok(_) => None,
@@ -617,7 +645,7 @@ impl AppRuntime {
         };
 
         let (progress_tx, progress_rx) = mpsc::unbounded_channel::<JobProgressUpdate>();
-        let handle = match self.scheduler.resume_job_with_env(
+        let handle = match self.scheduler.resume_with_installer(
             job_id,
             SubmitOptions {
                 final_encode: Some(FinalEncodeConfig {
@@ -627,6 +655,7 @@ impl AppRuntime {
                 progress: Some(progress_tx),
             },
             &self.engine_env(),
+            Some(self.installer.clone()),
         ) {
             Ok(handle) => handle,
             Err(error) => {
@@ -703,7 +732,7 @@ impl AppRuntime {
                     summary.resumable = stored.resumable;
                     summary.untranslated_count = stored.untranslated_count;
                     if summary.codec.is_none() {
-                        summary.codec = parse_nvenc_codec(stored.final_codec.as_deref());
+                        summary.codec = parse_video_codec(stored.final_codec.as_deref());
                     }
                 }
             }
@@ -712,7 +741,7 @@ impl AppRuntime {
         // Preserve SQLite's ORDER BY rowid DESC deterministic newest-first order.
         for stored in stored_jobs {
             if seen.insert(stored.id.clone()) {
-                let codec = parse_nvenc_codec(stored.final_codec.as_deref());
+                let codec = parse_video_codec(stored.final_codec.as_deref());
                 combined.push(JobSummary {
                     id: stored.id,
                     source_media: stored.source_media.to_string_lossy().into_owned(),

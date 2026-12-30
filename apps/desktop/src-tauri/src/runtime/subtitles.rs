@@ -227,10 +227,29 @@ impl AppRuntime {
         private_mode: bool,
         input: &SubtitleJobInput,
     ) -> Result<SubtitleJobSpec, String> {
-        let mut stt_params = match input.stt_engine_id.as_str() {
-            STT_KOTOBA_WHISPER_ENGINE_ID => SttEngineParams::kotoba_whisper(),
-            STT_WHISPERX_ENGINE_ID => SttEngineParams::whisperx(),
-            other => return Err(format!("unsupported STT Engine: {other}")),
+        let mut stt_params = if self.apple_mps() {
+            if input.remote_profile_id.is_some()
+                || input.local_profile_id.is_some()
+                || input.approve_private_remote
+                || input.dual_subtitles
+                || input.dry_run_stt
+                || !input.write_srt
+            {
+                return Err(
+                    "Apple Silicon requires local Japanese SRT output without translation".into(),
+                );
+            }
+            match input.stt_engine_id.as_str() {
+                STT_KOTOBA_WHISPER_ENGINE_ID => SttEngineParams::kotoba_whisper_mps(),
+                STT_WHISPERX_ENGINE_ID => SttEngineParams::whisperx_mps(),
+                other => return Err(format!("unsupported STT Engine: {other}")),
+            }
+        } else {
+            match input.stt_engine_id.as_str() {
+                STT_KOTOBA_WHISPER_ENGINE_ID => SttEngineParams::kotoba_whisper(),
+                STT_WHISPERX_ENGINE_ID => SttEngineParams::whisperx(),
+                other => return Err(format!("unsupported STT Engine: {other}")),
+            }
         };
         stt_params.language = input.source_language.trim().to_owned();
         stt_params.dry_run_stt = input.dry_run_stt;

@@ -1,9 +1,11 @@
 use super::dto::{resolve_data_dir_with, resolve_engines_dir_with};
 use super::power::{queue_blocks_power, PowerState};
+#[cfg(windows)]
+use super::JobProgressEvent;
 use super::{
-    AppRuntime, ClipRangeInput, DisabledTranslationTransport, JobProgressEvent, JobSummary,
-    PreviewSampleInput, SaveTermDictionaryInput, SaveTranslationProfileInput,
-    SchedulePowerActionInput, SubmitJobInput, SubtitleJobInput, VideoStageInput,
+    AppRuntime, ClipRangeInput, DisabledTranslationTransport, JobSummary, PreviewSampleInput,
+    SaveTermDictionaryInput, SaveTranslationProfileInput, SchedulePowerActionInput, SubmitJobInput,
+    SubtitleJobInput, VideoStageInput,
 };
 use crate::operations::OperationState;
 use async_trait::async_trait;
@@ -114,6 +116,64 @@ fn test_engines_dir() -> PathBuf {
         .join("../../../engines")
         .canonicalize()
         .unwrap()
+}
+
+#[test]
+fn app_bundle_never_falls_back_to_a_launch_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let contents = root.path().join("한글 App.app/Contents");
+    let exe = contents.join("MacOS/hinomo-desktop");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(contents.join("MacOS/portable.txt"), "").unwrap();
+    assert_eq!(
+        resolve_data_dir_with(None, Some(&exe), || root.path().join("outside")),
+        root.path().join("outside")
+    );
+    let cwd = test_engines_dir().parent().unwrap().to_owned();
+    assert_eq!(
+        resolve_engines_dir_with(Some(cwd), Some(exe)),
+        contents.join("Resources/engines")
+    );
+}
+
+#[tokio::test]
+async fn missing_metal_prevents_package_download_and_marks_the_catalog() {
+    use hinomo_runtime::catalog::ComputeBackend;
+    struct NoMetal;
+    #[async_trait]
+    impl GpuMonitor for NoMetal {
+        fn backend(&self) -> ComputeBackend {
+            ComputeBackend::AppleMps
+        }
+        fn unified_memory_ready(&self) -> Result<bool, RecoveryError> {
+            Err(RecoveryError::MetalUnavailable)
+        }
+        async fn available_vram_mb(&self) -> Result<u64, RecoveryError> {
+            panic!("unexpected VRAM check")
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let app = AppRuntime::new(
+        root.path().join("data"),
+        test_engines_dir(),
+        Arc::new(NoMetal),
+        Arc::new(StubUv),
+        MediaTools::default(),
+        None,
+    )
+    .unwrap();
+    let catalog = app.list_engines().unwrap();
+    assert_eq!(catalog.len(), 9);
+    assert!(catalog.iter().all(
+        |engine| engine.unavailable_reason == Some("metal_unavailable") && !engine.installable
+    ));
+    let result = app
+        .install_engine(catalog[0].id.clone(), true, |_| {
+            panic!("unexpected download")
+        })
+        .await;
+    assert!(result.unwrap_err().contains("Metal"));
+    assert!(app.list_active_operations().is_empty());
 }
 
 #[tokio::test]
@@ -538,11 +598,7 @@ async fn portable_engine_uses_same_tspan_weights_as_app() {
     fs::create_dir_all(&models).unwrap();
     let weights = models.join("tspan_2x.pth");
     fs::write(&weights, [0; 1024]).unwrap();
-    let status = hinomo_runtime::installer::engine_weights_status(
-        &runtime.data_dir,
-        &runtime.engines_dir,
-        UPSCALE_TSPAN_ENGINE_ID,
-    );
+    let status = runtime.installer.weights_status(UPSCALE_TSPAN_ENGINE_ID);
     assert_eq!(status.weights_path.as_deref(), Some(models.as_path()));
     assert_eq!(status.weights_bytes, 1024);
     command.args.splice(
@@ -680,10 +736,14 @@ fn private_startup_uses_managed_tools_despite_broken_path_ffprobe() {
         let root = PathBuf::from(root);
         let source = root.join("source.mp4");
         assert!(matches!(
-            MediaTools::default().probe(&source),
+            MediaTools::new("ffmpeg", "ffprobe").probe(&source),
             Err(hinomo_media::MediaError::MissingVideo)
         ));
-        let (tools, origin) = MediaTools::discover(None, Some(&root.join("data"))).unwrap();
+        // Search only the broken fixture PATH, without Finder's valid Homebrew fallback.
+        let path = env::var_os("PATH").unwrap();
+        let (tools, origin, _) =
+            MediaTools::discover_in(env::split_paths(&path), None, Some(&root.join("data")))
+                .unwrap();
         assert_eq!(origin, hinomo_media::MediaToolsSource::Managed);
         let runtime = test_runtime(&root);
         let sessions = runtime.list_recoverable_private_sessions().unwrap();
@@ -730,7 +790,7 @@ fn private_startup_preserves_video_when_path_probes_disagree() {
         assert_eq!(origin, hinomo_media::MediaToolsSource::SystemPath);
         assert_eq!(tools.bin_dir(), Some(root.join("pair").as_path()));
         let source = root.join("source.mp4");
-        assert!(MediaTools::default().probe(&source).is_ok());
+        assert!(MediaTools::new("ffmpeg", "ffprobe").probe(&source).is_ok());
         assert!(matches!(
             tools.probe(&source),
             Err(hinomo_media::MediaError::MissingVideo)
@@ -865,6 +925,7 @@ fn run_recovery_child(root: &Path, key: &str, test: &str, path: &std::ffi::OsStr
         .args(["--exact", &format!("runtime::tests::{test}")])
         .env(key, root)
         .env("PATH", path)
+        .env_remove("HINOMO_FFMPEG_DIR")
         .output()
         .unwrap();
     assert!(
@@ -1892,6 +1953,7 @@ async fn preview_and_supervisor_use_updated_tools_without_path() {
         .env(CHILD, root.path())
         .env("PATH", root.path())
         .env("HINOMO_TEST_FFMPEG", tools.ffmpeg_path())
+        .env("HINOMO_FFMPEG_DIR", root.path())
         .env("HINOMO_TEST_FFPROBE", tools.ffprobe_path())
         .output()
         .unwrap();
@@ -2291,6 +2353,10 @@ async fn resume_job_skips_completed_stage_one_and_drains_progress() {
     verify_resume_checkpoint(CheckpointMode::LosslessFfv1, "ffv1").await;
 }
 #[tokio::test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "this test requires an NVENC HEVC constant-QP checkpoint"
+)]
 async fn resume_reuses_nvenc_checkpoint() {
     verify_resume_checkpoint(CheckpointMode::NearLosslessNvenc, "hevc").await;
 }

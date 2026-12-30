@@ -13,7 +13,7 @@ import { Switch } from "@astryxdesign/core/Switch";
 import { Heading, Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { FolderOpenIcon, ShieldCheckIcon, SparklesIcon, WrenchScrewdriverIcon } from "@heroicons/react/24/outline";
-import { styles, ENGINE_LABELS, type WorkbenchPageProps } from "./types";
+import { styles, type WorkbenchPageProps } from "./types";
 
 import type { WorkbenchDraft } from "./useWorkbenchDraft";
 import type { WorkbenchActions } from "./useWorkbenchActions";
@@ -29,16 +29,27 @@ export function ExportSettings({
   output: WorkbenchDraft["output"];
 }) {
   const {
+    mac, macError, engineName,
     t, activePresetGoal, sameAsSource, checkpointMode, powerAction, onlyIfAllSucceeded, resources,
     persist, outputDirectory, setOutputDirectory, sourcePath, hardwareTierInfo, subtitleEnabled,
-    sttEngineId, codec, setCodec, codecOptions, markManualEdit, manualChange,
+    sttLabel, codec, setCodec, codecOptions, markManualEdit, manualChange,
     selectedEngineIdForStage, activeStageOrder, handleApplyTierPresets, handleBrowseOutputDir,
     applyPreset, lowVram,
   } = output;
+  const showVideoOutput = !mac || activeStageOrder.length > 0;
 
   return (
     <VStack gap={3}>
-      <VStack gap={2}>
+      {mac ? (
+        <VStack gap={2}>
+          <Heading level={3} accessibilityLevel={2}>{t("macTitle")}</Heading>
+          <Text type="supporting" color="secondary">
+            Apple MPS · {t("macMemory")} {resources?.total_ram_gb ? `${resources.total_ram_gb} GB` : t("detecting")}
+          </Text>
+          {resources?.unified_memory_ready === false && <Banner status="warning" title={t("macPressure")} />}
+          {macError && <Banner status="warning" title={t(macError)} />}
+        </VStack>
+      ) : <VStack gap={2}>
         <HStack hAlign="between" vAlign="center">
           <Heading
             level={3}
@@ -94,7 +105,7 @@ export function ExportSettings({
           isDisabled={!hardwareTierInfo}
           onClick={handleApplyTierPresets}
         />
-      </VStack>
+      </VStack>}
 
       <Divider />
 
@@ -124,10 +135,10 @@ export function ExportSettings({
             ...activeStageOrder.map((stage, idx) => {
               const eid =
                 selectedEngineIdForStage(stage);
-              return `${idx + 1}. ${t(stageNames[stage])} (${ENGINE_LABELS[eid] ?? eid})`;
+              return `${idx + 1}. ${t(stageNames[stage])} (${engineName(eid)})`;
             }),
             ...(subtitleEnabled
-              ? [`STT (${sttEngineId})`]
+              ? [`STT (${sttLabel})`]
               : []),
           ].join(" -> ") || t("inactive")}
         </Text>
@@ -149,8 +160,8 @@ export function ExportSettings({
 
       <Divider />
 
-      <Selector
-        label={t("codec")} labelTooltip={t("codecHint")}
+      {showVideoOutput && codecOptions.length > 0 && <Selector
+        label={mac ? "Apple VideoToolbox" : t("codec")} labelTooltip={t(mac ? "macCodec" : "codecHint")}
         value={codec}
         onChange={(val) => {
           if (
@@ -163,15 +174,18 @@ export function ExportSettings({
           }
         }}
         options={codecOptions}
-      />
+      />}
 
-      <MetadataList style={styles.metadataCompact}>
-        <MetadataListItem label={t("audio")}>
-          {t("passthrough")}
-        </MetadataListItem>
-      </MetadataList>
+      {(showVideoOutput || subtitleEnabled) && (
+        <MetadataList style={styles.metadataCompact}>
+          <MetadataListItem label={t(showVideoOutput ? "audio" : "subtitles")}>
+            {t(showVideoOutput ? "passthrough" : "macSrtOnly")}
+          </MetadataListItem>
+        </MetadataList>
+      )}
 
       <VStack gap={2}>
+        {!mac && <>
         <Selector label={t("checkpoint")} labelTooltip={t("checkpointHint")} value={checkpointMode}
           options={[
             { value: "lossless_ffv1", label: t("lossless") },
@@ -192,6 +206,7 @@ export function ExportSettings({
             onChange={value => persist({ onlyIfAllSucceeded: value })}
           />
         )}
+        </>}
         <Switch label={t("same")} value={sameAsSource}
           onChange={value => persist({ sameAsSource: value })}
         />
@@ -222,8 +237,8 @@ export function ExportSettings({
 
       <VStack gap={2}>
         <Switch
-          label={t("private")} labelTooltip={[t("privateHint"), t("privacy"), t("guideRecovery")].join(" ")}
-          description={t("privacy")}
+          label={t("private")} labelTooltip={mac ? t("macPrivate") : [t("privateHint"), t("privacy"), t("guideRecovery")].join(" ")}
+          description={t(mac ? "macPrivate" : "privacy")}
           value={privateMode}
           onChange={manualChange(onPrivateModeChange)}
           labelPosition="start"

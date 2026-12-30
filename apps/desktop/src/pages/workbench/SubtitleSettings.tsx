@@ -28,7 +28,7 @@ export function SubtitleSettings({
   installButton: (engine?: EngineCatalogItem) => ReactNode;
 }) {
   const {
-    t, batch, sourcePath, subtitleEnabled, setSubtitleEnabled, sttEngineId, setSttEngineId,
+    mac, macSpeechOptions, t, batch, sourcePath, subtitleEnabled, setSubtitleEnabled, sttEngineId, setSttEngineId,
     sourceLanguage, setSourceLanguage, targetLanguage, setTargetLanguage, dryRunStt, setDryRunStt,
     remoteProfileId, setRemoteProfileId, localProfileId, setLocalProfileId, localOnly, setLocalOnly,
     dictionaryName, setDictionaryName, writeSrt, setWriteSrt, dualSubtitles, setDualSubtitles,
@@ -36,6 +36,66 @@ export function SubtitleSettings({
     markManualEdit, manualChange, enginesById, activeStageOrder, remoteProfileOptions,
     localProfileOptions, dictionaryOptions,
   } = subtitles;
+
+  const speechOptions = mac ? macSpeechOptions : STT_ENGINE_OPTIONS;
+  const hasVideo = activeStageOrder.length > 0;
+  const muxSwitch = (
+    <Switch
+      label={t(mac ? "macSoftMux" : "softMux")}
+      description={t(!hasVideo ? "softMuxDisabledDesc" : mac ? "macSoftMuxDesc" : "softMuxEnabledDesc")}
+      value={softMux}
+      isDisabled={!hasVideo}
+      onChange={manualChange(setSoftMux)}
+      labelPosition="start"
+      labelSpacing="spread"
+      size="sm"
+    />
+  );
+  const engineSelector = (
+    <Selector
+      label={t("sttEngine")}
+      labelTooltip={t(mac ? "macSpeech" : "speechHint")}
+      value={sttEngineId}
+      onChange={(val) => {
+        if (!speechOptions.some(option => option.value === val)) return;
+        if (val === "stt-kotoba-whisper" || val === "stt-whisperx") {
+          markManualEdit();
+          setSttEngineId(val);
+        }
+      }}
+      options={speechOptions}
+      size="sm"
+    />
+  );
+
+  if (mac) {
+    const engine = enginesById.get(sttEngineId);
+    const size = engine?.estimated_weights_gb ?? (sttEngineId === "stt-whisperx" ? 4.4 : 1.5);
+    return (
+      <VStack gap={3}>
+        <Heading level={3} accessibilityLevel={2}>{t("subtitles")}</Heading>
+        <Switch
+          label={t("enableSubtitles")}
+          description={t("macSpeech")}
+          value={subtitleEnabled}
+          onChange={manualChange(setSubtitleEnabled)}
+          labelPosition="start"
+          labelSpacing="spread"
+          size="sm"
+        />
+        {subtitleEnabled && macSpeechOptions.length > 0 && (
+          <VStack gap={2}>
+            {engineSelector}
+            <Text type="supporting" color="secondary">
+              {t("macSpeechWeights").replace("{size}", size.toFixed(1))}
+            </Text>
+            {!engine?.installed && installButton(engine)}
+            {muxSwitch}
+          </VStack>
+        )}
+      </VStack>
+    );
+  }
 
   return (
     <VStack gap={3}>
@@ -53,22 +113,7 @@ export function SubtitleSettings({
       />
       {subtitleEnabled && (
         <VStack gap={3}>
-          <Selector
-            label={t("sttEngine")}
-            labelTooltip={t("speechHint")}
-            value={sttEngineId}
-            onChange={(val) => {
-              if (
-                val === "stt-kotoba-whisper" ||
-                val === "stt-whisperx"
-              ) {
-                markManualEdit();
-                setSttEngineId(val);
-              }
-            }}
-            options={STT_ENGINE_OPTIONS}
-            size="sm"
-          />
+          {engineSelector}
           {missingActiveEngines.some(engine => engine.id === sttEngineId) && (
             <HStack gap={2} vAlign="center">
               <Text type="supporting">{t("status")} {t("required")}</Text>
@@ -196,20 +241,7 @@ export function SubtitleSettings({
             labelSpacing="spread"
             size="sm"
           />
-          <Switch
-            label={t("softMux")}
-            description={
-              activeStageOrder.length === 0
-                ? t("softMuxDisabledDesc")
-                : t("softMuxEnabledDesc")
-            }
-            value={softMux}
-            isDisabled={activeStageOrder.length === 0}
-            onChange={manualChange(setSoftMux)}
-            labelPosition="start"
-            labelSpacing="spread"
-            size="sm"
-          />
+          {muxSwitch}
         </VStack>
       )}
     </VStack>

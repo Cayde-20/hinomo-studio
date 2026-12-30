@@ -10,7 +10,7 @@ pub use progress::{InstallPhase, InstallProgress, ProgressScope};
 use tokio_util::sync::CancellationToken;
 pub(crate) mod sources;
 use crate::{
-    catalog::{CatalogEntry, EngineCatalog},
+    catalog::{CatalogEntry, ComputeBackend, EngineCatalog},
     supervisor::{is_link, EngineCommand},
 };
 use async_trait::async_trait;
@@ -308,8 +308,13 @@ fn uv_binary_name() -> &'static str {
 }
 
 fn find_uv_on_path() -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|directory| directory.join(uv_binary_name()))
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::env::split_paths(&path).filter(|dir| !dir.as_os_str().is_empty());
+    #[cfg(target_os = "macos")]
+    let dirs = dirs
+        .filter(|dir| dir.is_absolute())
+        .chain([PathBuf::from("/opt/homebrew/bin")]);
+    dirs.map(|directory| directory.join(uv_binary_name()))
         .find(|candidate| candidate.is_file())
 }
 
@@ -739,9 +744,75 @@ impl EngineInstaller {
         (marker.engine_id == engine_id && marker.accepted_license).then_some(marker)
     }
 
-    fn is_installed(&self, directory: &Path, engine_id: &str) -> bool {
-        self.load_marker(directory, engine_id).is_some()
-            && venv_python(&directory.join(VENV_DIR)).is_file()
+    fn manifest_dir(&self, entry: &CatalogEntry) -> PathBuf {
+        let root = self.engines_root.join(&entry.id);
+        match self.catalog.backend() {
+            ComputeBackend::Cuda => root,
+            ComputeBackend::AppleMps => root.join("macos-arm64"),
+        }
+    }
+
+    pub fn installable(&self, engine_id: &str) -> bool {
+        let Ok(entry) = self.entry(engine_id) else {
+            return false;
+        };
+        let source = self.manifest_dir(entry);
+        !entry.byob
+            && source.join("pyproject.toml").is_file()
+            && (self.catalog.backend() != ComputeBackend::AppleMps
+                || (source.join("uv.lock").is_file()
+                    && self
+                        .engines_root
+                        .join(engine_id)
+                        .join("entrypoint.py")
+                        .is_file()
+                    && ["hinomo_ipc.py", "seedvr2_runner.py", "upscale_weights.json"]
+                        .iter()
+                        .all(|name| self.engines_root.join("sdk").join(name).is_file())
+                    && (engine_id != "stt-kotoba-whisper"
+                        || source.join("recognize.py").is_file())
+                    && (engine_id != "upscale-flashvsr-plus"
+                        || self.engines_root.join("sdk/apple_flashvsr.py").is_file())
+                    && (engine_id != "stt-whisperx"
+                        || (source.join("whisperx_mps.py").is_file()
+                            && source.join("weights.json").is_file()))
+                    && (engine_id != "watermark-propainterx"
+                        || (source.join("frames.py").is_file()
+                            && self.engines_root.join("sdk/watermark_detect.py").is_file()))
+                    && if is_kukkiri_engine(engine_id) {
+                        self.engines_root.join("sdk/cli_progress.py").is_file()
+                            && source.join("weights.json").is_file()
+                    } else {
+                        self.engines_root.join("sdk/apple_mps.py").is_file()
+                    }))
+    }
+
+    fn fingerprint(&self, entry: &CatalogEntry) -> Result<String, InstallerError> {
+        let source = self.manifest_dir(entry);
+        let lock = read_regular_file(&source.join("uv.lock"));
+        if self.catalog.backend() == ComputeBackend::AppleMps && lock.is_none() {
+            return Err(InstallerError::EngineSourceMissing("macos-arm64/uv.lock"));
+        }
+        Ok(sha256_hex(&serde_json::to_vec(&(
+            ENGINE_PYTHON,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            &entry.pytorch_index,
+            fs::read(source.join("pyproject.toml"))?,
+            lock,
+        ))?))
+    }
+
+    fn is_installed(&self, directory: &Path, entry: &CatalogEntry) -> bool {
+        let Some(marker) = self.load_marker(directory, &entry.id) else {
+            return false;
+        };
+        venv_python(&directory.join(VENV_DIR)).is_file()
+            && (self.catalog.backend() != ComputeBackend::AppleMps
+                || (self.installable(&entry.id)
+                    && self.fingerprint(entry).is_ok_and(|expected| {
+                        marker.environment_fingerprint.as_ref() == Some(&expected)
+                    })))
     }
 
     pub async fn ensure_uv(&self) -> Result<PathBuf, InstallerError> {
@@ -801,7 +872,7 @@ impl EngineInstaller {
             Ok(_) => {
                 self.verify_owned(&directory)?;
                 status.disk_bytes = directory_bytes(&directory)?;
-                if self.is_installed(&directory, &entry.id) {
+                if self.is_installed(&directory, entry) {
                     status.installed = true;
                     status.venv_path = Some(directory.join(VENV_DIR));
                 }
@@ -883,7 +954,12 @@ impl EngineInstaller {
         if entry.byob {
             return Err(InstallerError::ByobRequiresRegistration);
         }
-        let source = self.engines_root.join(&entry.id);
+        let source = self.manifest_dir(entry);
+        if self.catalog.backend() == ComputeBackend::AppleMps && !self.installable(engine_id) {
+            return Err(InstallerError::EngineSourceMissing(
+                "incomplete macOS engine resources",
+            ));
+        }
         let pyproject = source.join("pyproject.toml");
         if !pyproject.is_file() {
             return Err(InstallerError::EngineSourceMissing(
@@ -906,7 +982,7 @@ impl EngineInstaller {
         progress.check()?;
         if fs::symlink_metadata(&directory).is_ok() {
             self.verify_owned(&directory)?;
-            if self.is_installed(&directory, &entry.id) {
+            if self.is_installed(&directory, entry) {
                 if let Some(view) = view {
                     let mut marker = self
                         .load_marker(&directory, engine_id)
@@ -1063,6 +1139,26 @@ impl EngineInstaller {
         if cfg!(windows) && is_kukkiri_engine(&entry.id) {
             apply_kukkiri_windows_cuda_runtime_dll(&venv)?;
         }
+        if self.catalog.backend() == ComputeBackend::AppleMps {
+            progress.phase(InstallPhase::Finalizing, "Checking PyTorch on Apple MPS")?;
+            let module = entry
+                .apple_module()
+                .ok_or(InstallerError::EngineSourceMissing("Apple MPS adapter"))?;
+            let mut probe = format!("import platform, torch, {module}; assert platform.machine() == 'arm64' and torch.backends.mps.is_available() and torch.ones(2, device='mps').sum().item() == 2");
+            if entry.id == "stt-whisperx" {
+                probe.push_str(
+                    "; assert 'float16' in ctranslate2.get_supported_compute_types('mps')",
+                );
+            }
+            progress
+                .run_uv_streaming(
+                    &python,
+                    "Apple MPS check",
+                    &["-I".into(), "-B".into(), "-c".into(), probe.into()],
+                    &environment,
+                )
+                .await?;
+        }
         let mut marker = InstallMarker {
             schema_version: schema_version(),
             pinned_rev: None,
@@ -1070,14 +1166,7 @@ impl EngineInstaller {
             previous_source_rev: None,
             verification_status: unknown(),
             source_origin: managed_origin(),
-            environment_fingerprint: Some(sha256_hex(&serde_json::to_vec(&(
-                ENGINE_PYTHON,
-                std::env::consts::OS,
-                std::env::consts::ARCH,
-                &entry.pytorch_index,
-                fs::read(source.join("pyproject.toml"))?,
-                read_regular_file(&source.join("uv.lock")),
-            ))?)),
+            environment_fingerprint: Some(self.fingerprint(entry)?),
             engine_id: entry.id.clone(),
             version: version.to_owned(),
             installed_at_unix_secs: unix_seconds(),
@@ -1140,7 +1229,7 @@ impl EngineInstaller {
             }
             Err(error) => return Err(error.into()),
         }
-        if !self.is_installed(&directory, &entry.id) {
+        if !self.is_installed(&directory, entry) {
             return Err(InstallerError::NotInstalled);
         }
         let entrypoint = self.engines_root.join(&entry.id).join("entrypoint.py");
@@ -1156,6 +1245,36 @@ impl EngineInstaller {
         #[cfg(windows)]
         sources::no_links(&command.program)?;
         self.source_env(engine_id, &mut command)?;
+        if self.catalog.backend() == ComputeBackend::AppleMps {
+            command
+                .env
+                .insert("PYTHONDONTWRITEBYTECODE".into(), "1".into());
+            command.env.insert("PYTHONNOUSERSITE".into(), "1".into());
+            command
+                .env
+                .insert("HINOMO_COMPUTE_BACKEND".into(), "apple_mps".into());
+            command
+                .env
+                .insert("PYTORCH_ENABLE_MPS_FALLBACK".into(), "0".into());
+            if is_kukkiri_engine(engine_id) {
+                let models = self
+                    .data_dir()
+                    .join("models")
+                    .join(engine_id)
+                    .join("kiyo-v4");
+                weights::verify_kukkiri_paths(&models)?;
+                fs::create_dir_all(&models)?;
+                self.protect_external(&models)?;
+                command
+                    .env
+                    .insert("KUKKIRI_WEIGHTS".into(), models.into_os_string());
+            } else {
+                let models = self.data_dir().join("models").join(engine_id);
+                sources::no_links(&models)?;
+                fs::create_dir_all(&models)?;
+                self.protect_external(&models)?;
+            }
+        }
         Ok(command)
     }
 }

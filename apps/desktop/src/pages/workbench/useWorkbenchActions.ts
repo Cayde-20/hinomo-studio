@@ -32,7 +32,7 @@ export function useWorkbenchActions({
   } = preview;
   const {
     batch, endText, sameAsSource, outputDirectory, checkpointMode, codec, activeStageOrder,
-    subtitleEnabled, sttEngineId, sourceLanguage, targetLanguage, buildSubtitle,
+    subtitleEnabled, sttLabel, sourceLanguage, targetLanguage, buildSubtitle,
     privateRemote, setRemoteApproval, enabledStages, watermarkEngineId, diffuChunkFrames,
     diffuMaxImgSize, diffuInferenceSteps, mosaicEngineId, ltxStagedPasses, upscaleEngineId,
     tspanTileSize, tspanTileOverlap, seedEncodeTile, seedDecodeTile, seedVaeOverlap, seedBatchSize,
@@ -59,7 +59,7 @@ export function useWorkbenchActions({
     return true;
   };
   const handleRunPreviewSample = async (confirmed = false) => {
-    if (isRunningPreview || promptForInstall("preview")) return;
+    if (isRunningPreview || preview.needsVideoStage || promptForInstall("preview")) return;
     if (hasRunningJob) {
       showToast({
         body: t("busy"),
@@ -264,7 +264,7 @@ export function useWorkbenchActions({
         setActiveDrawerTab("queue");
         const summaryPipeline = [
           ...activeStageOrder.map(stage => t(stageNames[stage])),
-          ...(subtitleEnabled ? [sttEngineId] : []),
+          ...(subtitleEnabled ? [sttLabel] : []),
         ].join(" -> ");
         showToast({
           body: t("queued") + " · " + summary.id + " · " + (privateMode ? t("private") : summaryPipeline),

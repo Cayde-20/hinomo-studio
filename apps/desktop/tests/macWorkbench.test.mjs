@@ -1,0 +1,306 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createElement, useState } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { LayerProvider } from "@astryxdesign/core/Layer";
+import { createServer } from "vite";
+
+test("Mac pages use the installed catalog and ignore saved Windows-only options", async () => {
+  const server = await createServer({
+    appType: "custom", logLevel: "error",
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  try {
+    const { default: Workbench } = await server.ssrLoadModule("/src/pages/WorkbenchPage.tsx");
+    const { default: Settings } = await server.ssrLoadModule("/src/pages/EngineSettingsPage.tsx");
+    const { default: Help } = await server.ssrLoadModule("/src/pages/HelpPage.tsx");
+    const { SubtitleSettings } = await server.ssrLoadModule("/src/pages/workbench/SubtitleSettings.tsx");
+    const { PipelineSettings } = await server.ssrLoadModule("/src/pages/workbench/PipelineSettings.tsx");
+    const { ExportSettings } = await server.ssrLoadModule("/src/pages/workbench/ExportSettings.tsx");
+    const { useWorkbenchDraft } = await server.ssrLoadModule("/src/pages/workbench/useWorkbenchDraft.ts");
+    const { previewButtonState } = await server.ssrLoadModule("/src/pages/workbench/selectors.ts");
+    const { macSubtitles } = await server.ssrLoadModule("/src/lib/platform.ts");
+    const { LanguageContext } = await server.ssrLoadModule("/src/lib/language");
+    const { translate } = await server.ssrLoadModule("/src/lib/i18n");
+    const props = {
+      mac: true, isVisible: true, enginesLoaded: true, engines: [
+        ["watermark-lama", "LaMa", "watermark_removal"],
+        ["watermark-propainterx", "ProPainterX", "watermark_removal"],
+        ["mosaic-kukkiri-kiyo-v4", "kukkiri kiyo-v4", "mosaic_restoration"],
+        ["mosaic-lada-basicvsrpp", "lada BasicVSR++", "mosaic_restoration"],
+        ["upscale-tspan", "TSPAN", "upscaling"],
+        ["upscale-seedvr2-3b", "SeedVR2 3B FP16", "upscaling"],
+        ["upscale-flashvsr-plus", "FlashVSR+ Turbo", "upscaling"],
+        ["stt-kotoba-whisper", "Kotoba-Whisper v2.0", "speech_recognition", 1.52],
+        ["stt-whisperx", "WhisperX large-v3", "speech_recognition", 4.37],
+      ].map(([id, display_name, stage, estimated_weights_gb]) => ({
+        id, display_name, stage, estimated_weights_gb, entrypoint: "entrypoint.py",
+        compute_backend: "apple_mps", resource_kind: "gpu",
+        min_vram_mb: 0, license: "test", installable: true, installed: false,
+        weights_ready: false, weights_bytes: 0, weights_note: "", disk_bytes: 0,
+        unavailable_reason: "not_installed",
+      })),
+      ffmpegStatus: {
+        available: true, video_backend: "video_toolbox", supported_codecs: ["h264", "hevc"],
+        source: "system_path", version: "9.1", auto_install_supported: false,
+      },
+      jobs: [], operations: [], cancelling: new Set(), pathLocks: new Set(), activityLog: [],
+      translationProfiles: [], termDictionaries: [], privateMode: false, powerEventsReady: false,
+      activeCategory: "all", portable: { running: false }, appUpdate: null,
+    };
+    globalThis.window = { __TAURI_INTERNALS__: {} };
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: { getItem: () => JSON.stringify({ checkpointMode: "near_lossless_nvenc", powerAction: "shutdown" }) },
+    });
+    const seed = "upscale-seedvr2-3b";
+    const flash = "upscale-flashvsr-plus";
+    const windowsFlash = { mode: "full", sparse_ratio: 1.5, local_range: 7, color_fix: true };
+    const cudaTier = { compute_backend: "cuda", recommended_params: {
+      [seed]: { scale: 4, precision: "fp8", color_correction: "lab", batch_size: 9,
+        blocks_to_swap: 8, vae_encode_tile_size: 512, vae_decode_tile_size: 256, vae_overlap: 64 },
+    } };
+    // Simulate a selection in the real draft without mounting a browser or starting any jobs.
+    function renderPanel(render, component, configure, overrides) {
+      let draft;
+      function Panel(values) {
+        const [configured, setConfigured] = useState(false);
+        draft = useWorkbenchDraft(values);
+        if (!configured) {
+          setConfigured(true);
+          draft.pipeline.toggleDeveloperOptions(true);
+          configure(draft);
+          return null;
+        }
+        return createElement(component, {
+          ...draft, missingActiveEngines: [], installButton: engine => engine?.id,
+        });
+      }
+      const panel = render(Panel, { ...props, ...overrides });
+      const summary = render(ExportSettings, { output: draft.output, missingActiveEngines: [] });
+      return { panel, summary, draft };
+    }
+    function renderUpscale(render, id, overrides = {}) {
+      const { panel, summary, draft } = renderPanel(render, PipelineSettings, ({ pipeline, upscale }) => {
+        pipeline.handleToggleStage("upscaling", true);
+        if (id) upscale.setUpscaleEngineId(id);
+        upscale.applySeedVr2Preset(cudaTier, seed, true);
+        if (id === seed) {
+          upscale.setSeedModelPath("custom.safetensors");
+          upscale.setDryRunUpscale(true);
+        }
+        if (id === flash) {
+          upscale.setTspanScale(4);
+          upscale.setFlash(windowsFlash);
+          upscale.setDryRunUpscale(true);
+        }
+      }, overrides);
+      const stage = draft.media.buildStages().find(s => s.stage === "upscaling");
+      return { panel, summary, stage, options: draft.upscale.upscaleOptions,
+        submission: draft.submission, error: draft.media.getPipelineError() };
+    }
+    function renderSubtitles(render, id, { video = false, mux, ...overrides } = {}) {
+      return renderPanel(render, SubtitleSettings, ({ pipeline, subtitles }) => {
+        pipeline.handleToggleStage("mosaic_restoration", video);
+        subtitles.setSubtitleEnabled(true);
+        if (id) subtitles.setSttEngineId(id);
+        if (mux !== undefined) subtitles.setSoftMux(mux);
+        // Stale Windows controls must not change Mac jobs, even in developer mode.
+        subtitles.setSourceLanguage("en");
+        subtitles.setTargetLanguage("ko");
+        subtitles.setRemoteProfileId("previous-profile");
+        subtitles.setLocalOnly(false);
+        subtitles.setDualSubtitles(true);
+        subtitles.setWriteSrt(false);
+        subtitles.setDryRunStt(true);
+      }, { privateMode: true, ...overrides });
+    }
+    for (const language of ["en", "ko", "zh-CN"]) {
+      const t = key => translate(language, key);
+      const markup = (component, values = props) => renderToStaticMarkup(
+        createElement(LayerProvider, null, createElement(LanguageContext.Provider, { value: t },
+          createElement(component, values))),
+      );
+      const render = (component, values) => markup(component, values).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+      const muxInput = ({ draft }) => {
+        const html = markup(SubtitleSettings, { subtitles: draft.subtitles, installButton: () => null });
+        const switches = html.match(/<input\b[^>]*role="switch"[^>]*>/g);
+        assert.equal(switches?.length, 2);
+        return switches[1];
+      };
+      const workbench = render(Workbench);
+      const settings = render(Settings);
+      assert.ok(workbench.includes(t("macTitle")));
+      assert.match(workbench, /H\.264 \/ AVC/);
+      assert.match(settings, /kukkiri kiyo-v4/);
+      assert.match(settings, /lada BasicVSR\+\+/);
+      assert.match(settings, /LaMa/);
+      assert.match(settings, /ProPainterX/);
+      assert.ok(settings.includes(t("license")));
+      assert.match(settings, /TSPAN/);
+      assert.match(settings, /SeedVR2 3B FP16/);
+      assert.match(settings, /FlashVSR\+ Turbo/);
+      assert.match(settings, /Kotoba-Whisper v2\.0/);
+      assert.match(settings, /WhisperX large-v3/);
+      assert.ok(workbench.includes(t("subtitles")));
+      const kotoba = renderSubtitles(render);
+      assert.match(kotoba.panel, /stt-kotoba-whisper/);
+      assert.match(kotoba.panel, /1\.5\s*GB/);
+      assert.match(kotoba.summary, /Kotoba-Whisper v2\.0/);
+      assert.ok(kotoba.summary.includes(t("macSrtOnly")));
+      assert.deepEqual(kotoba.draft.submission.buildSubtitle(), macSubtitles());
+      const speech = renderSubtitles(render, "stt-whisperx", { mux: true });
+      assert.equal(speech.draft.previewActions.needsVideoStage, true);
+      assert.deepEqual(previewButtonState(false, false, speech.draft.preview.needsVideoStage),
+        { disabled: true, reason: "noPreviewVideo" });
+      assert.ok(t("noPreviewVideo").length > 20);
+      assert.ok(speech.panel.includes(t("macSpeech")));
+      assert.match(speech.panel, /stt-whisperx/);
+      assert.match(speech.panel, /4\.4\s*GB/);
+      assert.match(speech.summary, /WhisperX large-v3/);
+      assert.ok(speech.summary.includes(t("macSrtOnly")));
+      assert.ok(!speech.summary.includes(t("passthrough")));
+      assert.doesNotMatch(speech.panel + speech.summary, /1\.5\s*GB|stt-kotoba-whisper|CPU|faster-whisper|CUDA|NVENC|silero-vad/);
+      for (const label of ["sourceLang", "targetLang", "remoteProfile", "dualSubtitles", "writeSrt"]) {
+        assert.ok(!speech.panel.includes(t(label)));
+      }
+      assert.deepEqual(speech.draft.subtitles.macSpeechOptions, [
+        { value: "stt-kotoba-whisper", label: "Kotoba-Whisper v2.0" },
+        { value: "stt-whisperx", label: "WhisperX large-v3" },
+      ]);
+      assert.deepEqual(speech.draft.media.activeEngines.map(e => e.id), ["stt-whisperx"]);
+      assert.equal(speech.draft.media.getPipelineError(), null);
+      assert.equal(speech.draft.submission.privateRemote, false);
+      assert.deepEqual(speech.draft.submission.buildSubtitle(), macSubtitles("stt-whisperx"));
+      assert.ok(speech.panel.includes(t("macSoftMux")));
+      assert.ok(speech.panel.includes(t("softMuxDisabledDesc")));
+      assert.match(muxInput(speech), /aria-disabled="true"/);
+      assert.doesNotMatch(muxInput(speech), /\schecked\b/);
+      const videoDefault = renderSubtitles(render, undefined, { video: true });
+      assert.ok(videoDefault.summary.includes(t("passthrough")));
+      assert.ok(!videoDefault.summary.includes(t("macSrtOnly")));
+      assert.equal(videoDefault.draft.previewActions.needsVideoStage, false);
+      assert.deepEqual(previewButtonState(false, false, videoDefault.draft.preview.needsVideoStage),
+        { disabled: false, reason: undefined });
+      assert.doesNotMatch(muxInput(videoDefault), /aria-disabled="true"|\schecked\b/);
+      assert.deepEqual(videoDefault.draft.submission.buildSubtitle(), macSubtitles());
+      const muxed = renderSubtitles(render, "stt-whisperx", { video: true, mux: true });
+      assert.ok(muxed.panel.includes(t("macSoftMuxDesc")));
+      assert.match(muxInput(muxed), /\schecked\b/);
+      assert.deepEqual(muxed.draft.submission.buildSubtitle(), macSubtitles("stt-whisperx", true));
+      assert.match(settings, /Apple MPS/);
+      assert.ok(settings.includes(t("engineEnvironment")));
+      const help = render(Help);
+      assert.ok(help.includes(t("pipeline")));
+      assert.ok(help.includes(t("macSpeech")));
+      assert.ok(help.includes(t("macUpscale")));
+      assert.doesNotMatch(workbench + settings + help, /NVENC|DiffuEraser|kiyo-ltx|CUDA|FP8|SeedVR2 7B/);
+      const apple = renderUpscale(render, seed);
+      assert.match(apple.panel, /SeedVR2 3B FP16/);
+      assert.match(apple.summary, /SeedVR2 3B FP16/);
+      assert.ok(apple.panel.includes(t("macSeedTitle")));
+      assert.ok(apple.panel.includes(t("macSeedMemory")));
+      assert.match(apple.panel, /7\.3\s*GB/);
+      assert.doesNotMatch(apple.panel + apple.summary, /FP8|CUDA|SeedVR2 7B|Precision|Color correction|VAE|Batch size|Blocks to swap|Model weights path/);
+      assert.doesNotMatch(apple.summary, /FlashVSR/);
+      assert.ok(!apple.panel.includes(t("macFlashMemory")));
+      for (const label of ["scaleFactor", "dryUpscale", "tileSize", "weightsFile"]) {
+        assert.ok(!apple.panel.includes(t(label)));
+      }
+      assert.deepEqual(apple.stage, {
+        stage: "upscaling", engine_id: seed, scale: 2, precision: "fp16", attention: "sdpa",
+        color_correction: "none", batch_size: 1, blocks_to_swap: 0,
+        vae_encode_tile_size: 128, vae_decode_tile_size: 128, vae_overlap: 32,
+        model_path: null, dry_run_upscale: false,
+      });
+      const { seedEncodeTile, seedDecodeTile, seedVaeOverlap, seedBatchSize } = apple.submission;
+      assert.deepEqual([seedEncodeTile, seedDecodeTile, seedVaeOverlap, seedBatchSize], [128, 128, 32, 1]);
+      const turbo = renderUpscale(render, flash);
+      assert.match(turbo.panel, /upscale-flashvsr-plus/);
+      assert.match(turbo.summary, /FlashVSR\+ Turbo/);
+      assert.ok(turbo.panel.includes(t("macFlashTitle")));
+      assert.ok(turbo.panel.includes(t("macFlashMemory")));
+      assert.match(turbo.panel, /7\s*GB/);
+      assert.doesNotMatch(turbo.panel + turbo.summary, /CUDA|tiny-long|VAE/);
+      assert.doesNotMatch(turbo.summary, /SeedVR2/);
+      assert.ok(!turbo.panel.includes(t("macSeedMemory")));
+      for (const label of ["scaleFactor", "dryUpscale", "tileSize", "tileOverlap", "weightsFile", "sparse", "local", "color"]) {
+        assert.ok(!turbo.panel.includes(t(label)));
+      }
+      assert.deepEqual(turbo.stage, {
+        stage: "upscaling", engine_id: flash, scale: 2, mode: "tiny",
+        tile_size: 128, tile_overlap: 8, attention: "sdpa", sparse_ratio: 2, local_range: 11,
+        color_fix: false, model_path: null, dry_run_upscale: false,
+      });
+      if (language === "en") {
+        const noWhisperX = renderSubtitles(render, "stt-whisperx", {
+          engines: props.engines.filter(engine => engine.id !== "stt-whisperx"),
+        });
+        assert.doesNotMatch(noWhisperX.panel + noWhisperX.summary, /WhisperX|4\.4\s*GB/);
+        assert.deepEqual(noWhisperX.draft.submission.buildSubtitle(), macSubtitles());
+        const noMpsSpeech = renderSubtitles(render, "stt-whisperx", {
+          engines: props.engines.map(e => e.stage === "speech_recognition" ? { ...e, compute_backend: "cuda" } : e),
+        });
+        assert.deepEqual(noMpsSpeech.draft.subtitles.macSpeechOptions, []);
+        assert.equal(noMpsSpeech.draft.media.getPipelineError(), "macResources");
+        const windowsSpeech = renderSubtitles(render, "stt-whisperx", { mac: false, privateMode: false, mux: true });
+        assert.equal(windowsSpeech.draft.preview.needsVideoStage, false);
+        assert.ok(windowsSpeech.panel.includes(t("sourceLang")));
+        assert.ok(windowsSpeech.panel.includes(t("targetLang")));
+        assert.equal(windowsSpeech.draft.submission.buildSubtitle().target_language, "ko");
+        assert.equal(windowsSpeech.draft.submission.buildSubtitle().remote_profile_id, "previous-profile");
+        assert.ok(windowsSpeech.panel.includes(t("softMuxEnabledDesc")));
+        assert.equal(windowsSpeech.draft.submission.buildSubtitle().soft_mux, true);
+        const extra = ["upscale-unknown", "upscale-seedvr2-7b"].map(id => ({
+          ...props.engines.find(e => e.id === seed), id, display_name: id,
+        }));
+        const defaults = renderUpscale(render, undefined, { engines: [...props.engines, ...extra] });
+        assert.deepEqual(defaults.options, [
+          { value: "upscale-tspan", label: "TSPAN" },
+          { value: seed, label: "SeedVR2 3B FP16" },
+          { value: flash, label: "FlashVSR+ Turbo" },
+        ]);
+        assert.equal(defaults.stage.engine_id, "upscale-tspan");
+        assert.equal(defaults.stage.scale, 2);
+        assert.ok(defaults.panel.includes(t("scaleFactor")));
+        assert.ok(defaults.panel.includes(t("tileSize")));
+        for (const id of [seed, flash]) {
+          const missingEngine = renderUpscale(render, id, { engines: props.engines.filter(e => e.id !== id) });
+          assert.deepEqual(missingEngine.options, defaults.options.filter(option => option.value !== id));
+          assert.equal(missingEngine.stage.engine_id, "upscale-tspan");
+        }
+        const cudaOnly = renderUpscale(render, seed, {
+          engines: props.engines.map(e => e.stage === "upscaling" ? { ...e, compute_backend: "cuda" } : e),
+        });
+        assert.deepEqual(cudaOnly.options, []);
+        assert.equal(cudaOnly.error, "macResources");
+        const windows = renderUpscale(render, seed, { mac: false });
+        assert.match(windows.panel, /SeedVR2 3B FP8/);
+        assert.match(windows.summary, /SeedVR2 3B FP8/);
+        assert.match(windows.panel, /VAE encode tile size/);
+        assert.deepEqual(windows.stage, {
+          stage: "upscaling", engine_id: seed, ...cudaTier.recommended_params[seed],
+          attention: "sdpa", model_path: "custom.safetensors", dry_run_upscale: true,
+        });
+        const legacyFlash = renderUpscale(render, flash, { mac: false });
+        assert.doesNotMatch(legacyFlash.panel + legacyFlash.summary, /FlashVSR\+ Turbo/);
+        for (const label of ["mode", "sparse", "local", "color", "dryUpscale"]) {
+          assert.ok(legacyFlash.panel.includes(t(label)));
+        }
+        assert.deepEqual(legacyFlash.stage, {
+          stage: "upscaling", engine_id: flash, ...windowsFlash, dry_run_upscale: true,
+        });
+      }
+      const missing = render(Workbench, { ...props, ffmpegStatus: { ...props.ffmpegStatus, available: false } });
+      assert.match(missing, /brew install ffmpeg/);
+      assert.doesNotMatch(missing, /H\.264 \/ AVC/);
+    }
+  } finally {
+    delete globalThis.window;
+    if (saved) Object.defineProperty(globalThis, "localStorage", saved);
+    else delete globalThis.localStorage;
+    await server.close();
+  }
+});
