@@ -1,12 +1,13 @@
 use hinomo_core::domain::{CheckpointMode, HardwareTier, OutputArtifact, Stage, TermEntry};
 use hinomo_core::job::JobState;
-use hinomo_media::{MediaInfo, NvencCodec};
+use hinomo_media::{MediaInfo, NvencCodec, VideoEncoderBackend};
 use hinomo_runtime::catalog::ResourceKind;
 use hinomo_runtime::installer::WeightsState;
 use hinomo_runtime::pipeline::{
     MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, UPSCALE_TSPAN_ENGINE_ID, WATERMARK_LAMA_ENGINE_ID,
 };
 use hinomo_runtime::privacy::{RecoveryInfo, RecoveryStage};
+use hinomo_runtime::supervisor::GpuVendor;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
@@ -45,6 +46,7 @@ pub struct EngineCatalogItem {
     pub byob: bool,
     pub resource_kind: ResourceKind,
     pub min_vram_mb: u64,
+    pub preflight_vram_mb: u64,
     pub entrypoint: Option<String>,
     pub installable: bool,
     pub installed: bool,
@@ -104,6 +106,12 @@ pub struct HardwareTierResponse {
     pub total_vram_mb: u64,
     pub available_vram_mb: u64,
     pub recommended_params: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    pub gpu_vendor: GpuVendor,
+    pub gpu_name: Option<String>,
+    pub gpu_arch: Option<String>,
+    pub encoder_backend: Option<VideoEncoderBackend>,
+    pub compute_backend: String,
+    pub supported_codecs: Option<Vec<NvencCodec>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

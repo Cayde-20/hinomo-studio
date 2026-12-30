@@ -1,4 +1,6 @@
-use crate::installer::{sources::state_file, stage_json, write_json_atomically, InstallerError};
+use crate::installer::{
+    sources::state_file, stage_json, write_json_atomically, ComputeBackend, InstallerError,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -16,13 +18,37 @@ struct Repo {
     branch: &'static str,
     rev: &'static str,
 }
-const REPOS: &[Repo] = &[
-    Repo {
-        name: "treehog2/kukkiri",
-        ids: &["mosaic-kukkiri-kiyo-v4", "mosaic-kukkiri-kiyo-ltx-v12"],
-        branch: "main",
-        rev: "8de1e03af4b005162c5c0f008a30e6b18962df8f",
-    },
+const KUKKIRI: Repo = Repo {
+    name: "treehog2/kukkiri",
+    ids: &["mosaic-kukkiri-kiyo-v4", "mosaic-kukkiri-kiyo-ltx-v12"],
+    branch: "main",
+    rev: "8de1e03af4b005162c5c0f008a30e6b18962df8f",
+};
+const ROCM_KUKKIRI: Repo = Repo {
+    name: "kjm0202/kukkiri",
+    branch: "exp/gfx1030-rocblas-torchops",
+    rev: "ba1dfca1bdecede0164137481d6ae911d6c5d633",
+    ..KUKKIRI
+};
+
+pub(crate) fn rocm_kukkiri_requirement() -> String {
+    format!(
+        "kukkiri @ https://github.com/{}/archive/{}.zip",
+        ROCM_KUKKIRI.name, ROCM_KUKKIRI.rev
+    )
+}
+
+// The installation marker, update check and compare link must all refer to
+// the same repository. Cache entries are keyed by repository, not engine ID.
+fn repos(backend: &ComputeBackend) -> impl Iterator<Item = &'static Repo> {
+    let kukkiri = match backend {
+        ComputeBackend::Cuda => &KUKKIRI,
+        ComputeBackend::Rocm { .. } => &ROCM_KUKKIRI,
+    };
+    std::iter::once(kukkiri).chain(COMMON_REPOS)
+}
+
+const COMMON_REPOS: &[Repo] = &[
     Repo {
         name: "numz/ComfyUI-SeedVR2_VideoUpscaler",
         ids: &["upscale-seedvr2-3b", "upscale-seedvr2-7b"],
@@ -42,9 +68,8 @@ const REPOS: &[Repo] = &[
         rev: "b515ffc6dba57fdc9ad84c66cadd87d05f27590a",
     },
 ];
-pub(crate) fn pinned(id: &str) -> Option<&'static str> {
-    REPOS
-        .iter()
+pub(crate) fn pinned(id: &str, backend: &ComputeBackend) -> Option<&'static str> {
+    repos(backend)
         .find(|repo| repo.ids.contains(&id))
         .map(|repo| repo.rev)
 }
@@ -295,9 +320,9 @@ impl Cache {
         report
     }
 
-    fn report(&self, offline: bool) -> Report {
+    fn report(&self, offline: bool, backend: &ComputeBackend) -> Report {
         let mut engines = BTreeMap::new();
-        for repo in REPOS {
+        for repo in repos(backend) {
             let empty = Entry::default();
             let entry = self.repos.get(repo.name).unwrap_or(&empty);
             for &id in repo.ids {
@@ -335,12 +360,13 @@ impl Cache {
         cancel: &CancellationToken,
         manual: bool,
         offline: bool,
+        backend: &ComputeBackend,
     ) -> bool {
         if offline || cancel.is_cancelled() || (!manual && !self.auto_check_updates) {
             return false;
         }
         let mut changed = false;
-        for repo in REPOS {
+        for repo in repos(backend) {
             let entry = self.repos.entry(repo.name.into()).or_default();
             if !manual
                 && entry.checked_at_unix_secs > 0
@@ -592,6 +618,7 @@ pub async fn dismiss_app(
 
 pub async fn check(
     data: &Path,
+    backend: &ComputeBackend,
     privacy: &UpdatePrivacy,
     private: bool,
     manual: bool,
@@ -601,7 +628,7 @@ pub async fn check(
     let mut cache = Cache::load(data)?;
     let now = now_secs();
     if cache
-        .refresh(&Github, now, &cancel, manual, offline())
+        .refresh(&Github, now, &cancel, manual, offline(), backend)
         .await
         && !cancel.is_cancelled()
     {
@@ -617,21 +644,30 @@ pub async fn check(
             )?;
         }
     }
-    Ok(cache.report(offline() || cancel.is_cancelled()))
+    Ok(cache.report(offline() || cancel.is_cancelled(), backend))
 }
 
-pub async fn set_auto(data: &Path, enabled: bool) -> Result<Report, InstallerError> {
+pub async fn set_auto(
+    data: &Path,
+    backend: &ComputeBackend,
+    enabled: bool,
+) -> Result<Report, InstallerError> {
     let _guard = LOCK.lock().await;
     let mut cache = Cache::load(data)?;
     cache.auto_check_updates = enabled;
     cache.save(data)?;
-    Ok(cache.report(offline()))
+    Ok(cache.report(offline(), backend))
 }
 
-pub async fn dismiss(data: &Path, id: &str, rev: &str) -> Result<Report, InstallerError> {
+pub async fn dismiss(
+    data: &Path,
+    backend: &ComputeBackend,
+    id: &str,
+    rev: &str,
+) -> Result<Report, InstallerError> {
     let _guard = LOCK.lock().await;
     let mut cache = Cache::load(data)?;
-    let report = cache.report(false);
+    let report = cache.report(false, backend);
     if !report
         .engines
         .get(id)
@@ -641,12 +677,11 @@ pub async fn dismiss(data: &Path, id: &str, rev: &str) -> Result<Report, Install
     }
     cache.dismissed.insert(id.into(), rev.into());
     cache.save(data)?;
-    Ok(cache.report(offline()))
+    Ok(cache.report(offline(), backend))
 }
 
-pub fn change_url(id: &str, rev: &str) -> Option<String> {
-    REPOS
-        .iter()
+pub fn change_url(backend: &ComputeBackend, id: &str, rev: &str) -> Option<String> {
+    repos(backend)
         .find(|r| r.ids.contains(&id) && valid_rev(rev))
         .map(|r| changes(r, rev))
 }
@@ -818,7 +853,7 @@ body",
             check(false, false, Err(()), None).await.unwrap().status,
             "dismissed"
         );
-        set_auto(data, false).await.unwrap();
+        set_auto(data, &ComputeBackend::Cuda, false).await.unwrap();
         let disabled = check(false, false, Err(()), None).await.unwrap();
         assert!(!disabled.auto_check_updates);
         assert_eq!(disabled.status, "dismissed");
@@ -866,7 +901,7 @@ body",
             );
             assert!(!file.exists());
         }
-        set_auto(data, false).await.unwrap();
+        set_auto(data, &ComputeBackend::Cuda, false).await.unwrap();
         let original = fs::read(&file).unwrap();
         privacy.set_private(true);
         let report = check_app_with(data, "1.2.2", &privacy, false, true, false, async |_, _| {
@@ -988,7 +1023,11 @@ body",
         let mut cache = Cache::load(tmp.path()).unwrap();
         let provider = SwitchOnFirst::default();
         let auto = provider.privacy.token(false, false);
-        assert!(!cache.refresh(&provider, 1, &auto, false, false).await);
+        assert!(
+            !cache
+                .refresh(&provider, 1, &auto, false, false, &ComputeBackend::Cuda)
+                .await
+        );
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
         assert!(cache
             .repos
@@ -996,7 +1035,11 @@ body",
             .all(|entry| entry.checked_at_unix_secs == 0));
         assert!(provider.privacy.token(false, false).is_cancelled());
         let manual = provider.privacy.token(true, true);
-        assert!(cache.refresh(&provider, 2, &manual, true, false).await);
+        assert!(
+            cache
+                .refresh(&provider, 2, &manual, true, false, &ComputeBackend::Cuda)
+                .await
+        );
         assert_eq!(provider.calls.load(Ordering::SeqCst), 5);
         provider.privacy.set_private(false);
         assert!(auto.is_cancelled());
@@ -1018,45 +1061,84 @@ body",
         assert!(cache.auto_check_updates);
         assert!(
             !cache
-                .refresh(&mock, 1, &privacy.token(true, false), false, false)
+                .refresh(
+                    &mock,
+                    1,
+                    &privacy.token(true, false),
+                    false,
+                    false,
+                    &ComputeBackend::Cuda
+                )
                 .await
         );
-        assert!(!cache.refresh(&mock, 1, &manual, true, true).await);
+        assert!(
+            !cache
+                .refresh(&mock, 1, &manual, true, true, &ComputeBackend::Cuda)
+                .await
+        );
         assert_eq!(mock.calls.load(Ordering::SeqCst), 0);
-        assert!(cache.refresh(&mock, 1, &manual, true, false).await);
+        assert!(
+            cache
+                .refresh(&mock, 1, &manual, true, false, &ComputeBackend::Cuda)
+                .await
+        );
         assert_eq!(mock.calls.load(Ordering::SeqCst), 4);
-        assert_eq!(cache.report(false).engines.len(), 6);
-        assert!(!cache.refresh(&mock, TTL, &auto, false, false).await);
-        assert!(cache.refresh(&mock, TTL + 1, &auto, false, false).await);
+        assert_eq!(cache.report(false, &ComputeBackend::Cuda).engines.len(), 6);
+        assert!(
+            !cache
+                .refresh(&mock, TTL, &auto, false, false, &ComputeBackend::Cuda)
+                .await
+        );
+        assert!(
+            cache
+                .refresh(&mock, TTL + 1, &auto, false, false, &ComputeBackend::Cuda)
+                .await
+        );
         assert_eq!(mock.calls.load(Ordering::SeqCst), 8);
         let id = "upscale-seedvr2-3b";
-        assert_eq!(cache.report(false).engines[id].summary, "message");
         assert_eq!(
-            cache.report(false).engines["watermark-propainterx"].status,
+            cache.report(false, &ComputeBackend::Cuda).engines[id].summary,
+            "message"
+        );
+        assert_eq!(
+            cache.report(false, &ComputeBackend::Cuda).engines["watermark-propainterx"].status,
             "up_to_date"
         );
         assert!(cache
-            .report(true)
+            .report(true, &ComputeBackend::Cuda)
             .engines
             .values()
             .all(|u| u.status == "unavailable"));
         cache.save(data).unwrap();
-        dismiss(data, id, &"a".repeat(40)).await.unwrap();
-        set_auto(data, false).await.unwrap();
+        dismiss(data, &ComputeBackend::Cuda, id, &"a".repeat(40))
+            .await
+            .unwrap();
+        set_auto(data, &ComputeBackend::Cuda, false).await.unwrap();
         cache = Cache::load(data).unwrap();
-        assert_eq!(cache.report(false).engines[id].status, "dismissed");
         assert_eq!(
-            cache.report(false).engines["upscale-seedvr2-7b"].status,
+            cache.report(false, &ComputeBackend::Cuda).engines[id].status,
+            "dismissed"
+        );
+        assert_eq!(
+            cache.report(false, &ComputeBackend::Cuda).engines["upscale-seedvr2-7b"].status,
             "update_available_unverified"
         );
-        assert!(!cache.refresh(&mock, TTL * 4, &auto, false, false).await);
+        assert!(
+            !cache
+                .refresh(&mock, TTL * 4, &auto, false, false, &ComputeBackend::Cuda)
+                .await
+        );
         mock.fail = true;
-        assert!(cache.refresh(&mock, TTL * 4, &manual, true, false).await);
+        assert!(
+            cache
+                .refresh(&mock, TTL * 4, &manual, true, false, &ComputeBackend::Cuda)
+                .await
+        );
         assert!(cache
-            .report(false)
+            .report(false, &ComputeBackend::Cuda)
             .engines
             .values()
             .all(|u| u.status == "unavailable"));
-        assert!(change_url(id, "../../other").is_none());
+        assert!(change_url(&ComputeBackend::Cuda, id, "../../other").is_none());
     }
 }

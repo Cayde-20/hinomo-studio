@@ -14,7 +14,7 @@ $exeName = 'hinomo-desktop.exe'
 $managed = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'portable-files.txt')
 $documents = @($managed -cnotmatch '^engines/')
 $engineFiles = @($managed -cmatch '^engines/')
-$excluded = '(?i)(^|/)(__pycache__|\.venv)(/|$)|\.(pyc|pdb|ckpt|safetensors|gguf|pth|pt|onnx|engine)$|^engines/sdk/test_(watermark_detect|cli_progress)\.py$'
+$excluded = '(?i)(^|/)(__pycache__|\.venv)(/|$)|\.(pyc|pdb|ckpt|safetensors|gguf|pth|pt|onnx|engine)$|^engines/sdk/test_(watermark_detect|cli_progress|hinomo_device)\.py$'
 
 function Assert-ExitCode([string]$command) {
     if ($LASTEXITCODE -ne 0) {
@@ -61,7 +61,6 @@ function Assert-Package([string]$folder) {
         $_.FullName.Substring($folder.Length + 1).Replace('\', '/')
     })
     Assert-FileList $paths (@($exeName) + $documents + $engineFiles)
-    if ($files.Count -ne 34) { throw 'Expected 34 files' }
     Write-Host "Package: $($files.Count) files, 11 engines, 0 excluded"
     Assert-NoPaths (Join-Path $folder $exeName)
 }
@@ -108,7 +107,7 @@ try {
     $repository = [IO.Directory]::GetParent($common).FullName
     $tracked = git ls-files engines
     Assert-ExitCode 'git ls-files'
-    $trackedEngines = @($tracked | Where-Object { $_ -cnotmatch '^engines/sdk/test_(watermark_detect|cli_progress)\.py$' })
+    $trackedEngines = @($tracked | Where-Object { $_ -cnotmatch '^engines/sdk/test_(watermark_detect|cli_progress|hinomo_device)\.py$' })
     Assert-FileList $trackedEngines $engineFiles
     Push-Location -LiteralPath $desktop
     try {

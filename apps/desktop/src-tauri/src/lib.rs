@@ -204,9 +204,15 @@ async fn check_engine_updates(
     private_mode: bool,
     force_manual: bool,
 ) -> Result<updates::Report, String> {
-    updates::check(state.data_dir(), &privacy, private_mode, force_manual)
-        .await
-        .map_err(|e| e.to_string())
+    updates::check(
+        state.data_dir(),
+        state.compute_backend(),
+        &privacy,
+        private_mode,
+        force_manual,
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -214,7 +220,7 @@ async fn set_auto_check_updates(
     state: State<'_, Arc<AppRuntime>>,
     enabled: bool,
 ) -> Result<updates::Report, String> {
-    updates::set_auto(state.data_dir(), enabled)
+    updates::set_auto(state.data_dir(), state.compute_backend(), enabled)
         .await
         .map_err(|e| e.to_string())
 }
@@ -225,14 +231,24 @@ async fn dismiss_engine_update(
     engine_id: String,
     latest_rev: String,
 ) -> Result<updates::Report, String> {
-    updates::dismiss(state.data_dir(), &engine_id, &latest_rev)
-        .await
-        .map_err(|e| e.to_string())
+    updates::dismiss(
+        state.data_dir(),
+        state.compute_backend(),
+        &engine_id,
+        &latest_rev,
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn open_engine_changes(engine_id: String, latest_rev: String) -> Result<(), String> {
-    let url = updates::change_url(&engine_id, &latest_rev).ok_or("invalid revision")?;
+fn open_engine_changes(
+    state: State<'_, Arc<AppRuntime>>,
+    engine_id: String,
+    latest_rev: String,
+) -> Result<(), String> {
+    let url = updates::change_url(state.compute_backend(), &engine_id, &latest_rev)
+        .ok_or("invalid revision")?;
     open_github_url(url)
 }
 
@@ -376,9 +392,14 @@ async fn submit_job(
     state: State<'_, Arc<AppRuntime>>,
     request: SubmitJobInput,
 ) -> Result<JobSummary, String> {
-    state.submit_job(request, move |event| {
-        let _ = app.emit("job-progress", event);
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        runtime.submit_job(request, move |event| {
+            let _ = app.emit("job-progress", event);
+        })
     })
+    .await
+    .map_err(|_| "job submission task failed".to_string())?
 }
 
 #[tauri::command]
@@ -702,7 +723,7 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=size=160x120:rate=24",
+                "testsrc2=size=320x240:rate=24",
                 "-f",
                 "lavfi",
                 "-i",

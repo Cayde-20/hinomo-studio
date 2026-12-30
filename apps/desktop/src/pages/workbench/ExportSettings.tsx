@@ -31,10 +31,15 @@ export function ExportSettings({
   const {
     t, activePresetGoal, sameAsSource, checkpointMode, powerAction, onlyIfAllSucceeded, resources,
     persist, outputDirectory, setOutputDirectory, sourcePath, hardwareTierInfo, subtitleEnabled,
-    sttEngineId, codec, setCodec, codecOptions, markManualEdit, manualChange,
+    sttEngineId, codec, setCodec, codecOptions, encoder, supportedCodecs, markManualEdit, manualChange,
     selectedEngineIdForStage, activeStageOrder, handleApplyTierPresets, handleBrowseOutputDir,
     applyPreset, lowVram,
   } = output;
+  const noCodecs = supportedCodecs?.length === 0;
+  const codecLabel = noCodecs ? "codecNoneAvailable"
+    : !encoder || !supportedCodecs ? "codecUnverified"
+    : encoder === "amf" ? "codecAmf" : "codec";
+  const hevcDisabled = supportedCodecs != null && !supportedCodecs.includes("hevc");
 
   return (
     <VStack gap={3}>
@@ -64,7 +69,7 @@ export function ExportSettings({
         {hardwareTierInfo && (
           <Text type="supporting" color="secondary">
             {hardwareTierInfo.detected
-              ? `GPU VRAM: ${hardwareTierInfo.total_vram_mb} MiB total · ${hardwareTierInfo.available_vram_mb} MiB free`
+              ? `${hardwareTierInfo.gpu_name ? `${hardwareTierInfo.gpu_name} · ` : ""}${hardwareTierInfo.compute_backend === "rocm" ? `ROCm${hardwareTierInfo.gpu_arch ? ` (${hardwareTierInfo.gpu_arch})` : ""} · ` : ""}VRAM: ${hardwareTierInfo.total_vram_mb} MiB total · ${hardwareTierInfo.available_vram_mb} MiB free`
               : t("tierMissing")}
           </Text>
         )}
@@ -150,16 +155,16 @@ export function ExportSettings({
       <Divider />
 
       <Selector
-        label={t("codec")} labelTooltip={t("codecHint")}
+        label={t(codecLabel)}
+        labelTooltip={t("codecHint")}
+        isDisabled={noCodecs}
+        disabledMessage={t("codecUnavailable")}
         value={codec}
         onChange={(val) => {
-          if (
-            val === "hevc" ||
-            val === "av1" ||
-            val === "h264"
-          ) {
+          const selected = codecOptions.find(option => option.value === val && !option.disabled);
+          if (selected) {
             markManualEdit();
-            setCodec(val);
+            setCodec(selected.value);
           }
         }}
         options={codecOptions}
@@ -172,14 +177,16 @@ export function ExportSettings({
       </MetadataList>
 
       <VStack gap={2}>
-        <Selector label={t("checkpoint")} labelTooltip={t("checkpointHint")} value={checkpointMode}
+        <Selector label={t("checkpoint")} labelTooltip={encoder ? t(encoder === "amf" ? "checkpointHintAmf" : "checkpointHint") : undefined} value={checkpointMode}
           options={[
             { value: "lossless_ffv1", label: t("lossless") },
-            { value: "near_lossless_nvenc", label: t("near") },
+            { value: "near_lossless_nvenc", label: t(!encoder ? "nearGeneric" : encoder === "amf" ? "nearAmf" : "near"), disabled: hevcDisabled },
           ]}
-          onChange={value => persist({
-            checkpointMode: value === "near_lossless_nvenc" ? value : "lossless_ffv1",
-          })}
+          onChange={value => {
+            if (value === "lossless_ffv1" || (value === "near_lossless_nvenc" && !hevcDisabled)) {
+              persist({ checkpointMode: value });
+            }
+          }}
         />
         <Selector label={t("power")} labelTooltip={t("powerHint")} value={powerEventsReady ? powerAction : "none"}
           isDisabled={!powerEventsReady}

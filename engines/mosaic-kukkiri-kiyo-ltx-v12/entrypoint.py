@@ -5,6 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk"))
 import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every native library)
+import hinomo_device  # noqa: E402
 
 import collections  # noqa: E402
 import cli_progress  # noqa: E402
@@ -23,7 +24,7 @@ NVDEC_SAFE_CODECS = frozenset({"h264", "hevc", "av1", "vp9"})
 MODELS = ("kiyo-ltx-v1.2",)
 SENSITIVITIES = ("low", "medium", "high")
 STAGED_MODES = ("auto", "single", "staged")
-DEVICES = ("auto", "cuda", "cpu")
+DEVICES = hinomo_device.DEVICES
 DEFAULT_MODEL = "kiyo-ltx-v1.2"
 DEFAULT_SENSITIVITY = "high"
 DEFAULT_STAGED_MODE = "auto"
@@ -35,14 +36,7 @@ DRY_RUN_FILTER_PARAMS = {
     "medium": (7, 40.0, 40.0),
     "high": (9, 60.0, 60.0),
 }
-OOM_MARKERS = (
-    "cuda out of memory",
-    "outofmemoryerror",
-    "memoryerror",
-    "cublas_status_alloc_failed",
-    "cudnn_status_alloc_failed",
-    "out of memory",
-)
+OOM_MARKERS = hinomo_device.GPU_OOM_MARKERS
 MODEL_MISSING_MARKERS = (
     "model not found",
     "weights not found",
@@ -103,7 +97,7 @@ def parse_request(spec):
 
     device = params.get("device", "auto")
     if type(device) is not str or device not in DEVICES:
-        _invalid("params.device must be auto, cuda or cpu")
+        _invalid("params.device must be auto, cuda, rocm or cpu")
 
     dry_run = params.get("dry_run_restore", False)
     if type(dry_run) is not bool:
@@ -437,21 +431,38 @@ def run_kukkiri_ltx_cli(session, request, modules):
     av, _, _ = modules
     if importlib.util.find_spec("kukkiri") is None:
         raise EngineFailure("MODEL_MISSING", "kukkiri package is not installed in the Engine environment")
-    if request["device"] == "cuda":
+    if request["device"] in ("auto", "cuda", "rocm"):
         try:
-            import torch
+            from kukkiri.device import use_discrete_amd_gpu
+
+            use_discrete_amd_gpu()
+        except Exception:
+            pass
+    torch_mod = sys.modules.get("torch")
+    if request["device"] in ("cuda", "rocm"):
+        try:
+            import torch as torch_mod
         except ImportError as error:
             raise EngineFailure("UNSUPPORTED", "torch is not installed in the Engine environment") from error
-        if not torch.cuda.is_available():
-            raise EngineFailure("UNSUPPORTED", "CUDA was requested but is not available")
-        free_bytes, _ = torch.cuda.mem_get_info()
+        if not torch_mod.cuda.is_available():
+            raise EngineFailure("UNSUPPORTED", "CUDA/ROCm was requested but is not available")
+        free_bytes, _ = torch_mod.cuda.mem_get_info()
         free_mb = free_bytes // (1024 * 1024)
         if request["min_free_vram_mb"] > 0 and free_mb < request["min_free_vram_mb"]:
-            torch.cuda.empty_cache()
+            torch_mod.cuda.empty_cache()
             raise EngineFailure(
                 "OOM",
                 f"available VRAM ({free_mb} MiB) is below LTX-2.5 guard ({request['min_free_vram_mb']} MiB)",
             )
+
+    use_rocm_shim = request["device"] == "rocm"
+    if not use_rocm_shim and request["device"] in ("auto", "cuda"):
+        if torch_mod is None:
+            try:
+                import torch as torch_mod
+            except ImportError:
+                torch_mod = None
+        use_rocm_shim = hinomo_device.is_rocm(torch_mod)
 
     output = request["output"]
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -487,11 +498,13 @@ def run_kukkiri_ltx_cli(session, request, modules):
                 return False
             cli_input = prepared
 
+        cli_prefix = (
+            [sys.executable, "-u", str(Path(hinomo_device.__file__).resolve()), "--kukkiri-cli"]
+            if use_rocm_shim
+            else [sys.executable, "-u", "-m", "kukkiri"]
+        )
         command = [
-            sys.executable,
-            "-u",
-            "-m",
-            "kukkiri",
+            *cli_prefix,
             "restore",
             str(cli_input),
             "-o",

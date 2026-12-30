@@ -118,6 +118,10 @@ test("Hardware matrix uses total VRAM, RAM, goal and detection", () => {
   assert.equal(pick({ total_vram_mb: 15360, total_ram_gb: 30 }), "upscale-seedvr2-3b");
   assert.equal(pick({ total_ram_gb: 29 }), "upscale-seedvr2-3b");
   const gpu = { ...system, total_vram_mb: 16303, available_vram_mb: 4096, total_ram_gb: 31 };
+  const radeon = { ...gpu, gpu_arch: "gfx1030", compute_backend: "rocm", available_vram_mb: 15000 };
+  for (const goal of ["fast", "balanced", "max_quality"] as const) {
+    assert.deepEqual(recommendPreset(radeon, goal), recommendPreset(gpu, goal));
+  }
   const maximum = recommendPreset(gpu, "max_quality");
   assert.equal(maximum.upscale, "upscale-seedvr2-3b");
   assert.equal(maximum.mosaic, "mosaic-kukkiri-kiyo-ltx-v12");

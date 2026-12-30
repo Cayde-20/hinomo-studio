@@ -19,6 +19,10 @@ export type HardwareTier =
   | "gb16"
   | "gb24_plus";
 
+export type GpuVendor = "nvidia" | "amd" | "unknown";
+
+export type VideoEncoderBackend = "nvenc" | "amf";
+
 export interface HardwareTierInfo {
   detected: boolean;
   tier: HardwareTier;
@@ -27,6 +31,12 @@ export interface HardwareTierInfo {
   total_vram_mb: number;
   available_vram_mb: number;
   recommended_params: Record<string, Record<string, unknown>>;
+  gpu_vendor?: GpuVendor;
+  gpu_name?: string | null;
+  gpu_arch?: string | null;
+  encoder_backend?: VideoEncoderBackend | null;
+  compute_backend?: string;
+  supported_codecs?: NvencCodec[] | null;
 }
 
 export type MosaicSensitivity = "low" | "medium" | "high";
@@ -210,6 +220,7 @@ export interface EngineCatalogItem {
   byob: boolean;
   resource_kind: ResourceKind;
   min_vram_mb: number;
+  preflight_vram_mb?: number;
   entrypoint: string | null;
   installable: boolean;
   installed: boolean;

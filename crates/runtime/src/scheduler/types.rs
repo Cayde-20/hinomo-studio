@@ -10,7 +10,7 @@ use hinomo_core::{
     },
     job::JobState,
 };
-use hinomo_media::{MediaTools, NvencCodec};
+use hinomo_media::{MediaTools, NvencCodec, VideoEncoderBackend};
 use serde_json::{Map, Value};
 use std::{io, num::NonZeroUsize, path::PathBuf};
 use thiserror::Error;
@@ -33,6 +33,8 @@ pub enum SchedulerError {
     State,
     #[error("Job is not resumable")]
     NotResumable,
+    #[error("Cannot resume {engine_id}: {reason}. Reinstall this engine for the current GPU in Engine Settings and resume again.")]
+    ResumeEngine { engine_id: String, reason: String },
     #[error("Job is already active")]
     JobAlreadyActive,
     #[error("Job storage failed: {0}")]
@@ -109,7 +111,19 @@ pub struct JobRequest {
 #[derive(Debug, Clone)]
 pub struct FinalEncodeConfig {
     pub codec: NvencCodec,
+    pub backend: VideoEncoderBackend,
     pub media_tools: MediaTools,
+}
+
+impl FinalEncodeConfig {
+    pub fn new(codec: NvencCodec, media_tools: MediaTools) -> Self {
+        let backend = media_tools.detect_encoder_backend();
+        Self {
+            codec,
+            backend,
+            media_tools,
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

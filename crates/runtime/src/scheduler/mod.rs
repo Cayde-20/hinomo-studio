@@ -40,7 +40,7 @@ use hinomo_core::{
     job::{JobBranch, JobState, JobStateMachine},
     translation::{parse_stt_track_json, ResponseClassification, TranslationDecision},
 };
-use hinomo_media::{ArtifactExpectation, MediaTools, NvencCodec};
+use hinomo_media::{ArtifactExpectation, MediaTools, NvencCodec, VideoEncoderBackend};
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -60,6 +60,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+type ResumeResolver = Arc<dyn Fn(&str) -> Result<EngineCommand, String> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Scheduler {
@@ -188,7 +190,7 @@ impl Scheduler {
     pub fn submit_with_options(&self, request: JobRequest, options: SubmitOptions) -> JobHandle {
         let claim = self.inner.try_claim_job(&request.job.id);
         match claim {
-            Ok(guard) => self.submit_claimed(request, options, guard, None),
+            Ok(guard) => self.submit_claimed(request, options, guard, None, None),
             Err(error) => {
                 let cancel = CancellationToken::new();
                 let worker = tokio::spawn(async move { Err(error) });
@@ -305,7 +307,7 @@ impl Scheduler {
             return Err(SchedulerError::InvalidJob);
         }
         let guard = self.inner.try_claim_job(&request.job.id)?;
-        Ok(self.submit_claimed(request, options, guard, Some(session)))
+        Ok(self.submit_claimed(request, options, guard, Some(session), None))
     }
 
     fn submit_claimed(
@@ -314,6 +316,7 @@ impl Scheduler {
         options: SubmitOptions,
         guard: ActiveJobGuard,
         recovery: Option<RecoverySession>,
+        resolver: Option<ResumeResolver>,
     ) -> JobHandle {
         let cancel = CancellationToken::new();
         let inner = self.inner.clone();
@@ -321,7 +324,7 @@ impl Scheduler {
         let worker = tokio::spawn(async move {
             let _active_guard = guard;
             let result = inner
-                .run(request, options, token, recovery.as_ref())
+                .run(request, options, token, recovery.as_ref(), resolver)
                 .await?;
             if matches!(result.state, JobState::Completed | JobState::Cancelled) {
                 if let Some(session) = recovery {
@@ -346,6 +349,27 @@ impl Scheduler {
         job_id: &str,
         options: SubmitOptions,
         engine_env: &BTreeMap<OsString, OsString>,
+    ) -> Result<JobHandle, SchedulerError> {
+        self.resume_stored(job_id, options, engine_env, None)
+    }
+
+    /// Resolve managed engines against the current installation. Completed stages may
+    /// have been uninstalled since their checkpoints were written.
+    pub fn resume_job_with_resolver(
+        &self,
+        job_id: &str,
+        options: SubmitOptions,
+        resolve: impl Fn(&str) -> Result<EngineCommand, String> + Send + Sync + 'static,
+    ) -> Result<JobHandle, SchedulerError> {
+        self.resume_stored(job_id, options, &BTreeMap::new(), Some(Arc::new(resolve)))
+    }
+
+    fn resume_stored(
+        &self,
+        job_id: &str,
+        options: SubmitOptions,
+        engine_env: &BTreeMap<OsString, OsString>,
+        resolver: Option<ResumeResolver>,
     ) -> Result<JobHandle, SchedulerError> {
         let guard = self.inner.try_claim_job(job_id)?;
         let stored = self
@@ -393,7 +417,7 @@ impl Scheduler {
             subtitle_output: None,
             priority: 0,
         };
-        Ok(self.submit_claimed(request, options, guard, None))
+        Ok(self.submit_claimed(request, options, guard, None, resolver))
     }
 
     pub async fn run_preview_sample(
@@ -714,6 +738,7 @@ impl SchedulerInner {
         options: SubmitOptions,
         user_cancel: CancellationToken,
         recovery: Option<&RecoverySession>,
+        resolver: Option<ResumeResolver>,
     ) -> Result<JobResult, SchedulerError> {
         if !request.stages.is_empty() || request.stt.is_some() {
             self.gpu.check_tree()?;
@@ -981,6 +1006,11 @@ impl SchedulerInner {
                 }),
             )
         } else {
+            let encoder_backend = options
+                .final_encode
+                .as_ref()
+                .map(|cfg| cfg.backend)
+                .unwrap_or(VideoEncoderBackend::Nvenc);
             let video = async {
                 let result = self
                     .run_video(
@@ -990,6 +1020,8 @@ impl SchedulerInner {
                         &machine,
                         &work_cancel,
                         &video_finished,
+                        encoder_backend,
+                        resolver.as_ref(),
                         progress_tx.as_ref(),
                     )
                     .await;
@@ -1097,7 +1129,7 @@ impl SchedulerInner {
                             } else {
                                 Some(format!(
                                     "encoding {} with audio passthrough",
-                                    final_encode.codec.encoder()
+                                    final_encode.codec.encoder_for(final_encode.backend)
                                 ))
                             },
                         });
@@ -1316,6 +1348,8 @@ impl SchedulerInner {
         machine: &Machine,
         cancel: &CancellationToken,
         video_finished: &AtomicBool,
+        encoder_backend: VideoEncoderBackend,
+        resolver: Option<&ResumeResolver>,
         progress: Option<&mpsc::UnboundedSender<JobProgressUpdate>>,
     ) -> VideoResult {
         let mut artifact = None;
@@ -1386,6 +1420,21 @@ impl SchedulerInner {
                     }
                     resumable = false;
                 }
+                // Keep the stored plan intact for identity and checkpoint checks. Only
+                // the command we are about to launch should use the current environment.
+                let command = if let Some(resolve) = resolver {
+                    let resolve = resolve.clone();
+                    let engine_id = stage.engine_id.clone();
+                    tokio::task::spawn_blocking(move || resolve(&engine_id))
+                        .await
+                        .map_err(|_| SchedulerError::Worker)?
+                        .map_err(|reason| SchedulerError::ResumeEngine {
+                            engine_id: stage.engine_id.clone(),
+                            reason,
+                        })?
+                } else {
+                    stage.command.clone()
+                };
                 let source = match &artifact {
                     Some(artifact) => {
                         SourceMedia::new(artifact.path()).map_err(|_| SchedulerError::InvalidJob)?
@@ -1428,7 +1477,7 @@ impl SchedulerInner {
                         .supervisor
                         .execute_with_events(
                             AttemptRequest {
-                                command: stage.command.clone(),
+                                command: command.clone(),
                                 job_id: request.job.id.clone(),
                                 stage_id: stage.stage_id.clone(),
                                 spec,
@@ -1466,6 +1515,7 @@ impl SchedulerInner {
                                     workspace,
                                     &verified,
                                     &checkpoint_validation,
+                                    encoder_backend,
                                     cancel,
                                 )
                                 .await?;
@@ -1835,17 +1885,15 @@ async fn encode_checkpoint(
     workspace: &Path,
     source: &ValidatedArtifact,
     validation: &ArtifactValidation,
+    backend: VideoEncoderBackend,
     cancel: &CancellationToken,
 ) -> Result<ValidatedArtifact, SchedulerError> {
     let path = workspace.join(format!("checkpoint-{}.mkv", Uuid::new_v4()));
     let mut command = tools
-        .final_encode_command(source.path(), &path, NvencCodec::Hevc)
+        .final_encode_command_with_backend(source.path(), &path, NvencCodec::Hevc, backend)
         .map_err(|_| SchedulerError::InvalidJob)?;
     let end = command.args.len() - 1;
-    command.args.splice(
-        end..end,
-        ["-rc", "constqp", "-qp", "12"].map(OsString::from),
-    );
+    command.args.splice(end..end, backend.near_lossless_args());
     let result = async {
         let mut child = crate::background_command(command.program)
             .args(command.args)
@@ -1951,7 +1999,7 @@ async fn publish_encoded_outputs(
     ));
     let command = match final_encode
         .media_tools
-        .final_encode_with_audio_and_subtitles_command(
+        .final_encode_with_audio_and_subtitles_command_with_backend(
             video.path(),
             source_media,
             clip_range,
@@ -1959,6 +2007,7 @@ async fn publish_encoded_outputs(
             mux_subtitle_lang.as_deref(),
             &destination,
             final_encode.codec,
+            final_encode.backend,
         ) {
         Ok(command) => command,
         Err(_) => {
