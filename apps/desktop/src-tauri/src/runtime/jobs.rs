@@ -577,6 +577,7 @@ impl AppRuntime {
                     let mut summary = entry.summary.clone();
                     summary.state = "running".into();
                     summary.phase = "resuming".into();
+                    summary.completed_stages.clear();
                     summary.completed = 0;
                     summary.total = 1;
                     summary.message = Some("resuming from saved checkpoint".into());
@@ -692,7 +693,9 @@ impl AppRuntime {
             codec: Some(codec),
             failure: None,
             stage_order: stored.stage_order,
-            completed_stages: stored.completed_stages,
+            // The persisted list records files on disk. Only count stages once the
+            // scheduler validates each artifact for this run.
+            completed_stages: Vec::new(),
             resumable: false,
             run_generation: next_generation,
         };

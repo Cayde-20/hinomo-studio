@@ -2365,7 +2365,8 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
 
 #[tokio::test]
 async fn resume_job_skips_completed_stage_one_and_drains_progress() {
-    verify_resume_checkpoint(CheckpointMode::LosslessFfv1, "ffv1").await;
+    verify_resume_checkpoint(CheckpointMode::LosslessFfv1, "ffv1", true).await;
+    verify_resume_checkpoint(CheckpointMode::LosslessFfv1, "ffv1", false).await;
 }
 #[tokio::test]
 #[cfg_attr(
@@ -2373,10 +2374,10 @@ async fn resume_job_skips_completed_stage_one_and_drains_progress() {
     ignore = "this test requires an NVENC HEVC constant-QP checkpoint"
 )]
 async fn resume_reuses_nvenc_checkpoint() {
-    verify_resume_checkpoint(CheckpointMode::NearLosslessNvenc, "hevc").await;
+    verify_resume_checkpoint(CheckpointMode::NearLosslessNvenc, "hevc", false).await;
 }
 
-async fn verify_resume_checkpoint(checkpoint_mode: CheckpointMode, codec: &str) {
+async fn verify_resume_checkpoint(checkpoint_mode: CheckpointMode, codec: &str, corrupt: bool) {
     if !lama_deps_available() {
         return;
     }
@@ -2591,6 +2592,10 @@ runpy.run_path({target:?}, run_name="__main__")
         vec![Stage::WatermarkRemoval]
     );
 
+    if corrupt {
+        // The saved file still exists but cannot be reused after media validation.
+        fs::write(&checkpoints[0].path, b"damaged checkpoint").unwrap();
+    }
     // Clear Stage 2 sentinel and resume via AppRuntime::resume_job.
     fs::remove_file(&stage2_flag).unwrap();
     let (tx2, mut rx2) = mpsc::unbounded_channel();
@@ -2620,9 +2625,18 @@ runpy.run_path({target:?}, run_name="__main__")
         resumed_events.len() - 1,
         "progress events must fully drain before terminal event: {resumed_events:?}"
     );
-    assert!(resumed_events
+    let reused = resumed_events
         .iter()
-        .any(|event| event.phase == "checkpoint_reused" && event.stage_id == "watermark-removal"));
+        .any(|event| event.phase == "checkpoint_reused" && event.stage_id == "watermark-removal");
+    assert_eq!(reused, !corrupt);
+    if corrupt {
+        let retry = resumed_events
+            .iter()
+            .find(|event| event.phase == "stage" && event.stage_id == "watermark-removal")
+            .unwrap();
+        assert!(retry.completed_stages.is_empty(), "{retry:?}");
+    }
+    assert!(resumed_summary.completed_stages.is_empty());
 
     let encoding = resumed_events
         .iter()
@@ -2635,8 +2649,8 @@ runpy.run_path({target:?}, run_name="__main__")
     assert_eq!(terminal.outputs.len(), 1);
     assert_eq!(
         fs::read_to_string(&stage1_log).unwrap().lines().count(),
-        1,
-        "Stage 1 must NOT be re-executed when resuming from checkpoint"
+        if corrupt { 2 } else { 1 },
+        "Only a damaged checkpoint should trigger a new first stage"
     );
 
     let info = MediaTools::default()
