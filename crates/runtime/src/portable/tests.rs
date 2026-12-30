@@ -528,6 +528,28 @@ fn interrupted_install_never_starts_mixed_adapters() {
 
 #[test]
 fn interrupted_restore_requires_signed_order_backup_and_ownership() {
+    // This fixture drops an exclusive lock and immediately tries to reacquire
+    // it. Run in isolation on macOS so a parallel test spawning a child cannot
+    // temporarily hold an inherited descriptor across that transition.
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("HINOMO_PORTABLE_RESTORE_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "portable::tests::interrupted_restore_requires_signed_order_backup_and_ownership",
+                "--nocapture",
+            ])
+            .env("HINOMO_PORTABLE_RESTORE_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let key = SigningKey::from_bytes(
         &ring::rand::generate(&ring::rand::SystemRandom::new())
             .unwrap()
@@ -598,7 +620,10 @@ fn interrupted_restore_requires_signed_order_backup_and_ownership() {
             assert_eq!(journal.rejected.as_deref(), Some(TAG));
             ownership(&root, &owned, &[]).unwrap();
         } else {
-            assert!(matches!(result, Err(Recovery)));
+            assert!(
+                matches!(result, Err(Recovery)),
+                "expected recovery for {fault}, got {result:?}"
+            );
             assert_eq!(journal.phase, Phase::RecoveryRequired);
             assert!(tx.dir().join("backup").is_dir());
             assert_eq!(fs::read(root.join(&paths[10])).unwrap(), b"new");
