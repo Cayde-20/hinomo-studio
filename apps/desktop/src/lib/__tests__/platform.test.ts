@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { translations } from "../i18n.ts";
 import { defaultEnabled, exportCodecs, isMacBackend, macEnabled, macSubtitles, macVideoError } from "../platform.ts";
 import type { EngineCatalogItem, FfmpegStatus } from "../types.ts";
 
@@ -23,7 +24,14 @@ test("Mac exports require a successful hardware probe for each codec", () => {
   assert.deepEqual(exportCodecs(true, { ...tools, available: false }), []);
   assert.deepEqual(exportCodecs(true, { ...tools, video_backend: "nvenc" }), []);
   assert.deepEqual(exportCodecs(true, tools), ["h264", "hevc"]);
-  assert.deepEqual(exportCodecs(true, { ...tools, supported_codecs: ["av1", "h264"] }), ["h264", "av1"]);
+  assert.deepEqual(exportCodecs(true, { ...tools, supported_codecs: ["av1", "h264"] }), ["h264"]);
+  assert.deepEqual(exportCodecs(true, { ...tools, supported_codecs: ["av1", "hevc"] }), ["hevc"]);
+  const av1Only: FfmpegStatus = { ...tools, supported_codecs: ["av1"] };
+  assert.deepEqual(exportCodecs(true, av1Only), []);
+  assert.equal(macVideoError(av1Only, [engine], false), "macNoEncoder");
+  for (const messages of Object.values(translations)) {
+    assert.equal(/AV1/i.test(messages.macCodec), false);
+  }
   assert.deepEqual(exportCodecs(false, null), ["hevc", "av1", "h264"]);
 });
 

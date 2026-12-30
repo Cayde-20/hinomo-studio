@@ -16,7 +16,7 @@ export function isMacBackend(engines: EngineCatalogItem[], ffmpeg: FfmpegStatus 
 export function exportCodecs(mac: boolean, status: FfmpegStatus | null): VideoCodec[] {
   if (!mac) return ["hevc", "av1", "h264"];
   if (!status?.available || status.video_backend !== "video_toolbox") return [];
-  return (["h264", "hevc", "av1"] as const).filter(codec => status.supported_codecs?.includes(codec));
+  return (["h264", "hevc"] as const).filter(codec => status.supported_codecs?.includes(codec));
 }
 
 export function macSubtitles(sttEngineId: SttEngineId = "stt-kotoba-whisper", softMux = false): SubtitleJobInput {

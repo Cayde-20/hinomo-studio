@@ -1,5 +1,5 @@
 import { PortableUpdate, RecoveryGuidance, type PortableControl } from "../components/PortableUpdate";
-import { isMacBackend } from "../lib/platform";
+import { exportCodecs, isMacBackend } from "../lib/platform";
 import { appVersionLabel, currentAppVersionLabel } from "../lib/appUpdate";
 import { formatFfmpegProgress } from "../lib/i18n";
 import { HelpHint } from "../components/HelpHint";
@@ -320,6 +320,7 @@ function EngineSettingsContent({
 
   const t = useTranslation();
   const mac = isMacBackend(engines, ffmpegStatus ?? null);
+  const codecs = exportCodecs(mac, ffmpegStatus);
   const [showPlanned, setShowPlanned] = useState(false);
   const visibleEngines = useMemo(() => engines.filter(engine => showPlanned || engine.entrypoint || engine.byob), [showPlanned, engines]);
   const filteredEngines = useMemo(
@@ -1236,8 +1237,8 @@ function EngineSettingsContent({
 
                         {mac && engine.unavailable_reason === "missing_resources" && <Banner status="warning" title={t("macResources")} />}
                         {mac && engine.unavailable_reason === "metal_unavailable" && <Banner status="warning" title={t("macMetalMissing")} />}
-                        {mac && engine.stage !== "speech_recognition" && ffmpegStatus?.available && !ffmpegStatus.supported_codecs?.length && <Banner status="warning" title={t("macNoEncoder")} />}
-                        {mac && ffmpegStatus?.available && !!ffmpegStatus.supported_codecs?.length && engine.id === "mosaic-kukkiri-kiyo-v4" && !ffmpegStatus.supported_codecs.includes("h264") && <Banner status="warning" title={t("macVideoMissing")} />}
+                        {mac && engine.stage !== "speech_recognition" && ffmpegStatus?.available && !codecs.length && <Banner status="warning" title={t("macNoEncoder")} />}
+                        {mac && codecs.length > 0 && engine.id === "mosaic-kukkiri-kiyo-v4" && !codecs.includes("h264") && <Banner status="warning" title={t("macVideoMissing")} />}
                         {engine.paths && <EngineFolders engine={engine} busy={isBusy || pathBusy} changePaths={changePaths} />}
                         {engine.installed && engine.paths?.source_missing && (
                           <HStack>

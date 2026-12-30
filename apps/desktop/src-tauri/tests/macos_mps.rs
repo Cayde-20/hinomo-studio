@@ -416,14 +416,13 @@ async fn macos_submission_guards() {
     let (tools, _) = MediaTools::discover(None, None).unwrap();
     eprintln!("Available hardware codecs {:?}", tools.supported_codecs());
     assert!(tools.supported_codecs().contains(&VideoCodec::H264));
-    if !tools.supported_codecs().contains(&VideoCodec::Av1) {
-        let mut av1 = request();
-        av1.codec = VideoCodec::Av1;
-        assert!(app
-            .submit_job(av1, |_| {})
-            .unwrap_err()
-            .contains("av1 hardware encoding"));
-    }
+    assert!(!tools.supported_codecs().contains(&VideoCodec::Av1));
+    let mut incompatible = request();
+    incompatible.codec = VideoCodec::Av1;
+    assert!(app
+        .submit_job(incompatible, |_| {})
+        .unwrap_err()
+        .contains("hardware encoding is unavailable"));
     app.set_media_tools(MediaTools::new(
         tools.ffmpeg_path(),
         temp.path().join("missing-ffprobe"),

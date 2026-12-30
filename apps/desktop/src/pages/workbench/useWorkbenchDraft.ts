@@ -251,7 +251,7 @@ export function useWorkbenchDraft({
     () => codecs.map(value => ({
       value,
       label: mac
-        ? { h264: "H.264 / AVC", hevc: "H.265 / HEVC", av1: "AV1" }[value]
+        ? (value === "hevc" ? "H.265 / HEVC" : "H.264 / AVC")
         : { h264: t("codecH264"), hevc: t("codecHevc"), av1: t("codecAv1") }[value],
     })),
     [t, codecs, mac]

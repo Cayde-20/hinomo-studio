@@ -1289,6 +1289,7 @@ impl SchedulerInner {
                                         .media_tools
                                         .video_backend()
                                         .encoder(final_encode.codec)
+                                        .unwrap_or_else(|_| final_encode.codec.codec_name())
                                 ))
                             },
                         });

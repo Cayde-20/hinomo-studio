@@ -164,13 +164,10 @@ export function ExportSettings({
         label={mac ? "Apple VideoToolbox" : t("codec")} labelTooltip={t(mac ? "macCodec" : "codecHint")}
         value={codec}
         onChange={(val) => {
-          if (
-            val === "hevc" ||
-            val === "av1" ||
-            val === "h264"
-          ) {
+          const option = codecOptions.find(option => option.value === val);
+          if (option) {
             markManualEdit();
-            setCodec(val);
+            setCodec(option.value);
           }
         }}
         options={codecOptions}

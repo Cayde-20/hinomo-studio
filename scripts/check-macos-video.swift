@@ -6,8 +6,7 @@ import VideoToolbox
 
 let codecs = [
     ("H.264", kCMVideoCodecType_H264),
-    ("HEVC", kCMVideoCodecType_HEVC),
-    ("AV1", kCMVideoCodecType_AV1)
+    ("HEVC", kCMVideoCodecType_HEVC)
 ]
 let required = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary
 for (label, codec) in codecs {

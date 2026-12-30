@@ -28,6 +28,8 @@ pub enum MediaError {
     InvalidDestination,
     #[error("invalid Output Artifact: {0}")]
     InvalidArtifact(&'static str),
+    #[error("{0:?} cannot encode {1:?}")]
+    UnsupportedCodec(VideoBackend, VideoCodec),
     #[error("media tool failed with exit code {0:?}")]
     ToolFailed(Option<i32>),
     #[error(transparent)]
@@ -246,21 +248,23 @@ impl VideoBackend {
         }
     }
 
-    pub fn encoder(self, codec: VideoCodec) -> &'static str {
-        match (self, codec) {
+    pub fn encoder(self, codec: VideoCodec) -> Result<&'static str, MediaError> {
+        Ok(match (self, codec) {
             (Self::Nvenc, VideoCodec::H264) => "h264_nvenc",
             (Self::Nvenc, VideoCodec::Hevc) => "hevc_nvenc",
             (Self::Nvenc, VideoCodec::Av1) => "av1_nvenc",
             (Self::VideoToolbox, VideoCodec::H264) => "h264_videotoolbox",
             (Self::VideoToolbox, VideoCodec::Hevc) => "hevc_videotoolbox",
-            (Self::VideoToolbox, VideoCodec::Av1) => "av1_videotoolbox",
-        }
+            (Self::VideoToolbox, VideoCodec::Av1) => {
+                return Err(MediaError::UnsupportedCodec(self, codec))
+            }
+        })
     }
 
-    fn encoder_options(self, codec: VideoCodec) -> Vec<OsString> {
-        let mut options = strings(["-c:v", self.encoder(codec)]);
+    fn encoder_options(self, codec: VideoCodec) -> Result<Vec<OsString>, MediaError> {
+        let mut options = strings(["-c:v", self.encoder(codec)?]);
         if self == Self::VideoToolbox {
-            // Never fall back to software, including on machines with AV1 decode only.
+            // Never fall back to software.
             options.extend(strings(["-allow_sw", "0", "-q:v", "80"]));
             // Preserve irregular FFV1 timestamps instead of quantizing them to the nominal FPS.
             options.extend(strings([
@@ -269,17 +273,22 @@ impl VideoBackend {
                 "-enc_time_base:v",
                 "demux",
             ]));
-            options.extend(match codec {
-                VideoCodec::H264 => strings(["-profile:v", "high"]),
-                VideoCodec::Hevc => strings(["-tag:v", "hvc1"]),
-                VideoCodec::Av1 => strings(["-tag:v", "av01"]),
-            });
+            if codec == VideoCodec::H264 {
+                options.extend(strings(["-profile:v", "high"]));
+            } else if codec == VideoCodec::Hevc {
+                options.extend(strings(["-tag:v", "hvc1"]));
+            }
         }
-        options
+        Ok(options)
     }
 
-    fn output_options(self, codec: VideoCodec, source: &Path, destination: &Path) -> Vec<OsString> {
-        let mut options = self.encoder_options(codec);
+    fn output_options(
+        self,
+        codec: VideoCodec,
+        source: &Path,
+        destination: &Path,
+    ) -> Result<Vec<OsString>, MediaError> {
+        let mut options = self.encoder_options(codec)?;
         // FFV1 checkpoints use a 1 ms Matroska clock. Retain it for the MP4
         // track too so the last packet ends on the same tick (e.g. 24 fps).
         let has_ext = |path: &Path, ext: &str| {
@@ -289,7 +298,7 @@ impl VideoBackend {
         if self == Self::VideoToolbox && has_ext(source, "mkv") && has_ext(destination, "mp4") {
             options.extend(strings(["-video_track_timescale", "1000"]));
         }
-        options
+        Ok(options)
     }
 }
 
@@ -344,17 +353,19 @@ impl MediaTools {
     /// Probe actual MP4 output instead of trusting an advertised encoder or decoder.
     /// Clones of the same tool pair share the result. Re-discovery starts a fresh check.
     pub fn supported_codecs(&self) -> &[VideoCodec] {
-        self.codecs.get_or_init(|| {
-            [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1]
+        self.codecs.get_or_init(|| match self.video_backend {
+            VideoBackend::Nvenc => vec![VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1],
+            VideoBackend::VideoToolbox => [VideoCodec::H264, VideoCodec::Hevc]
                 .into_iter()
-                .filter(|codec| {
-                    self.video_backend == VideoBackend::Nvenc || self.can_encode(*codec)
-                })
-                .collect()
+                .filter(|codec| self.can_encode(*codec))
+                .collect(),
         })
     }
 
     fn can_encode(&self, codec: VideoCodec) -> bool {
+        let Ok(options) = self.video_backend.encoder_options(codec) else {
+            return false;
+        };
         let mut command = hinomo_core::background_command(&self.ffmpeg);
         command
             .args([
@@ -370,7 +381,7 @@ impl MediaTools {
                 "-pix_fmt",
                 "yuv420p",
             ])
-            .args(self.video_backend.encoder_options(codec))
+            .args(options)
             .args([
                 "-movflags",
                 "frag_keyframe+empty_moov",
@@ -760,7 +771,7 @@ impl MediaTools {
         args.extend(strings(["-map", "0:v:0", "-map", "1:a?"]));
         args.extend(
             self.video_backend
-                .output_options(codec, video_source, destination),
+                .output_options(codec, video_source, destination)?,
         );
         args.extend(strings(["-pix_fmt", "yuv420p", "-c:a", "copy"]));
         if let Some(sub_codec) = subtitle_codec {
@@ -806,7 +817,7 @@ impl MediaTools {
         if let Some(codec) = codec {
             args.extend(
                 self.video_backend
-                    .output_options(codec, source, destination),
+                    .output_options(codec, source, destination)?,
             );
             if self.video_backend == VideoBackend::VideoToolbox {
                 args.extend(strings(["-pix_fmt", "yuv420p"]));
@@ -1037,9 +1048,8 @@ mod tests {
                 ["-profile:v", "high"],
             ),
             (VideoCodec::Hevc, "hevc_videotoolbox", ["-tag:v", "hvc1"]),
-            (VideoCodec::Av1, "av1_videotoolbox", ["-tag:v", "av01"]),
         ] {
-            let args = backend.encoder_options(codec);
+            let args = backend.encoder_options(codec).unwrap();
             assert!(args.windows(2).any(|pair| pair == ["-c:v", encoder]));
             assert!(args.windows(2).any(|pair| pair == ["-allow_sw", "0"]));
             assert!(args
@@ -1059,7 +1069,19 @@ mod tests {
             video_backend: VideoBackend::VideoToolbox,
             ..MediaTools::default()
         };
-        for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
+        // A serialized Windows job must fail before FFmpeg gets a chance to pick a default.
+        assert!(matches!(
+            tools.final_encode_command(
+                Path::new("restored.mkv"),
+                Path::new("output.mp4"),
+                VideoCodec::Av1,
+            ),
+            Err(MediaError::UnsupportedCodec(
+                VideoBackend::VideoToolbox,
+                VideoCodec::Av1
+            ))
+        ));
+        for codec in [VideoCodec::H264, VideoCodec::Hevc] {
             let args = tools
                 .final_encode_with_audio_and_subtitles_command(
                     Path::new("restored.mkv"),
@@ -1078,7 +1100,7 @@ mod tests {
                 ["-c:s", "mov_text"],
                 ["-metadata:s:s:0", "language=jpn"],
                 ["-c:a", "copy"],
-                ["-c:v", VideoBackend::VideoToolbox.encoder(codec)],
+                ["-c:v", VideoBackend::VideoToolbox.encoder(codec).unwrap()],
                 ["-allow_sw", "0"],
                 ["-video_track_timescale", "1000"],
             ] {
@@ -1096,8 +1118,9 @@ mod tests {
             (VideoBackend::VideoToolbox, "a.mkv", "b.mkv", false),
             (VideoBackend::Nvenc, "a.mkv", "b.mp4", false),
         ] {
-            let args =
-                backend.output_options(VideoCodec::H264, Path::new(source), Path::new(destination));
+            let args = backend
+                .output_options(VideoCodec::H264, Path::new(source), Path::new(destination))
+                .unwrap();
             assert_eq!(
                 args.iter().any(|arg| arg == "-video_track_timescale"),
                 set_clock
@@ -1155,7 +1178,7 @@ mod tests {
                 .collect();
             assert!(args
                 .windows(2)
-                .any(|pair| pair == ["-c:v", VideoBackend::Nvenc.encoder(codec)]));
+                .any(|pair| pair == ["-c:v", VideoBackend::Nvenc.encoder(codec).unwrap()]));
             assert!(args.windows(2).any(|pair| pair == ["-c:a", "copy"]));
         }
         assert_eq!(NvencCodec::default(), NvencCodec::Hevc);
@@ -1184,9 +1207,11 @@ mod tests {
         assert!(args.windows(2).any(|pair| pair == ["-t", "2.500"]));
         assert!(args.windows(2).any(|pair| pair == ["-map", "0:v:0"]));
         assert!(args.windows(2).any(|pair| pair == ["-map", "1:a?"]));
-        assert!(args
-            .windows(2)
-            .any(|pair| pair == ["-c:v", tools.video_backend().encoder(VideoCodec::Hevc)]));
+        assert!(args.windows(2).any(|pair| pair
+            == [
+                "-c:v",
+                tools.video_backend().encoder(VideoCodec::Hevc).unwrap()
+            ]));
         assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "yuv420p"]));
         assert!(args.windows(2).any(|pair| pair == ["-c:a", "copy"]));
 
