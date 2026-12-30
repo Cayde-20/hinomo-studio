@@ -36,6 +36,33 @@ const STDERR_TAIL_BYTES: usize = 2048;
 const MAX_UV_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 const UV_RELEASE_BASE: &str = "https://github.com/astral-sh/uv/releases/latest/download";
 
+/// The AMD wheels include hipInfo even on a PC without a system HIP SDK.
+/// Only use the helper belonging to an installed ROCm engine, never an
+/// executable next to an arbitrary user-supplied command.
+#[cfg(windows)]
+pub(crate) fn engine_hip_info(cmd: &EngineCommand) -> Option<PathBuf> {
+    if cmd.env.get(OsStr::new("HINOMO_COMPUTE_BACKEND"))? != "rocm"
+        || [
+            "HIP_VISIBLE_DEVICES",
+            "ROCR_VISIBLE_DEVICES",
+            "CUDA_VISIBLE_DEVICES",
+        ]
+        .iter()
+        .any(|key| cmd.env.contains_key(OsStr::new(key)) || std::env::var_os(key).is_some())
+        || !cmd.program.ends_with(r".venv\Scripts\python.exe")
+    {
+        return None;
+    }
+    let engine = cmd.program.ancestors().nth(3)?;
+    let data = Path::new(cmd.env.get(OsStr::new("HINOMO_DATA_DIR"))?);
+    if engine.parent()? != data.join("engines-env").join("envs") {
+        return None;
+    }
+    let helper = cmd.program.with_file_name("hipInfo.exe");
+    sources::no_links(&helper).ok()?;
+    (engine.join(MARKER_FILE).is_file() && helper.is_file()).then_some(helper)
+}
+
 #[derive(Debug, Error)]
 pub enum InstallerError {
     #[error("Engine ID is required")]
