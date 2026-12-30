@@ -2259,6 +2259,17 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
     assert_eq!(terminal1.state, "completed", "{terminal1:?}");
     assert_eq!(terminal1.completed_stages, submitted1.stage_order);
     assert!(!terminal1.resumable);
+    let mut verified = 0;
+    for event in events1.iter().filter(|event| event.state == "running") {
+        if event.phase == "checkpoint_saved" {
+            verified += 1;
+        }
+        if event.phase == "final_encode" {
+            assert_eq!(verified, submitted1.stage_order.len());
+        }
+        assert_eq!(event.completed_stages, submitted1.stage_order[..verified]);
+    }
+    assert_eq!(verified, submitted1.stage_order.len());
     let info1 = MediaTools::default()
         .probe(&terminal1.outputs[0].path)
         .unwrap();
@@ -2333,6 +2344,10 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
         .expect("timed out waiting for custom order job")
     {
         if event.phase == "stage" && stage_ids.last() != Some(&event.stage_id) {
+            assert_eq!(
+                event.completed_stages,
+                submitted2.stage_order[..stage_ids.len()]
+            );
             stage_ids.push(event.stage_id.clone());
         }
         if event.state != "running" {
@@ -2543,6 +2558,13 @@ runpy.run_path({target:?}, run_name="__main__")
         vec![Stage::WatermarkRemoval]
     );
     assert!(first_terminal.resumable);
+    assert_eq!(
+        first_events
+            .iter()
+            .filter(|e| e.phase == "checkpoint_saved")
+            .count(),
+        1
+    );
     assert_eq!(fs::read_to_string(&stage1_log).unwrap().lines().count(), 1);
 
     let checkpoints = runtime.sqlite.checkpoints(&submitted.id).unwrap();
@@ -2602,6 +2624,11 @@ runpy.run_path({target:?}, run_name="__main__")
         .iter()
         .any(|event| event.phase == "checkpoint_reused" && event.stage_id == "watermark-removal"));
 
+    let encoding = resumed_events
+        .iter()
+        .find(|e| e.phase == "final_encode")
+        .unwrap();
+    assert_eq!(encoding.completed_stages, submitted.stage_order);
     let terminal = &resumed_events[terminal_idx];
     assert_eq!(terminal.state, "completed");
     assert!(!terminal.resumable);

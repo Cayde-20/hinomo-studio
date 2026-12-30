@@ -82,6 +82,19 @@ impl AppRuntime {
                             entry.summary.completed = update.completed;
                             entry.summary.total = update.total;
                             entry.summary.message = update.message.clone();
+                            // Only scheduler checkpoints count. Engine and speech progress
+                            // have their own units and may arrive between video stages.
+                            let count = match update.phase.as_str() {
+                                "checkpoint_saved" | "checkpoint_reused" => {
+                                    update.completed as usize
+                                }
+                                "final_encode" => progress_stage_order.len(),
+                                _ => 0,
+                            };
+                            let done = &mut entry.summary.completed_stages;
+                            if let Some(stages) = progress_stage_order.get(done.len()..count) {
+                                done.extend_from_slice(stages);
+                            }
                         }
                         entry.summary.completed_stages.clone()
                     } else {

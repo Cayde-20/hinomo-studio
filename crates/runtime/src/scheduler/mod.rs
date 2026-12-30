@@ -1518,6 +1518,26 @@ impl SchedulerInner {
             if request.stages.is_empty() {
                 return Ok(());
             }
+            // Engine progress may reach 100% before validation or a retry. Report the
+            // verified prefix only after accepting a saved artifact or committing a new one.
+            let report_checkpoint = |index: usize, reused: bool| {
+                if let Some(tx) = progress {
+                    let _ = tx.send(JobProgressUpdate {
+                        job_id: request.job.id.clone(),
+                        stage_id: request.stages[index].stage_id.clone(),
+                        phase: if reused {
+                            "checkpoint_reused"
+                        } else {
+                            "checkpoint_saved"
+                        }
+                        .into(),
+                        completed: (index + 1) as u64,
+                        total: request.stages.len() as u64,
+                        message: (reused && !request.job.private_mode.0)
+                            .then(|| "skipped stage using saved checkpoint".into()),
+                    });
+                }
+            };
             let mut resumable = !checkpoints.is_empty();
             for (index, stage) in request.stages.iter().enumerate() {
                 if cancel.is_cancelled() {
@@ -1554,20 +1574,7 @@ impl SchedulerInner {
                             )
                             .await
                         {
-                            if let Some(tx) = progress {
-                                let _ = tx.send(JobProgressUpdate {
-                                    job_id: request.job.id.clone(),
-                                    stage_id: stage.stage_id.clone(),
-                                    phase: "checkpoint_reused".into(),
-                                    completed: 1,
-                                    total: 1,
-                                    message: if request.job.private_mode.0 {
-                                        None
-                                    } else {
-                                        Some("skipped stage using saved checkpoint".into())
-                                    },
-                                });
-                            }
+                            report_checkpoint(index, true);
                             artifact = Some(previous);
                             continue;
                         }
@@ -1698,6 +1705,7 @@ impl SchedulerInner {
                                     &verified,
                                 )?;
                             }
+                            report_checkpoint(index, false);
                             artifact = Some(verified);
                             break;
                         }

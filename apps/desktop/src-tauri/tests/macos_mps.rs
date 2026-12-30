@@ -438,6 +438,9 @@ async fn terminal(rx: &mut mpsc::UnboundedReceiver<JobProgressEvent>) -> JobProg
     tokio::time::timeout(Duration::from_secs(900), async {
         loop {
             let event = rx.recv().await.expect("missing job completion");
+            if event.phase == "final_encode" {
+                assert_eq!(event.completed_stages, event.stage_order, "{event:?}");
+            }
             if matches!(event.state.as_str(), "failed" | "completed" | "cancelled") {
                 return event;
             }
