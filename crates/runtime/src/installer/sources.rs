@@ -344,6 +344,34 @@ impl EngineInstaller {
                 }
             }
         }
+        if self.catalog.backend() == ComputeBackend::AppleMps {
+            // Mac launches protect every managed model directory against external
+            // paths. Validate new selections here without reclassifying old ones.
+            let models = data.join("models");
+            for (path, previous, is_model) in [
+                (&mut new.custom_model_dir, &old.custom_model_dir, true),
+                (
+                    &mut new.external_source_dir,
+                    &old.external_source_dir,
+                    false,
+                ),
+            ] {
+                let Some(selected) = path.as_ref().filter(|_| path != previous) else {
+                    continue;
+                };
+                let resolved = normalized(selected)?;
+                if is_model && resolved == normalized(&models.join(id))? {
+                    *path = None;
+                    continue;
+                }
+                for entry in self.catalog.entries() {
+                    let managed = normalized(&models.join(&entry.id))?;
+                    if resolved.starts_with(&managed) || managed.starts_with(&resolved) {
+                        return Err(InstallerError::PathOverlap(selected.clone(), managed));
+                    }
+                }
+            }
+        }
         if new.external_source_dir != old.external_source_dir {
             if let (Some(path), Some(spec)) = (&new.external_source_dir, spec) {
                 verify_source(path, spec, false)?;
@@ -738,6 +766,96 @@ mod tests {
             fs::write(target.join("unexpected.py"), b"extra").unwrap();
             assert!(verify_source(&target, spec, true).is_err());
         }
+    }
+
+    #[test]
+    fn apple_model_selection_preserves_external_files_and_allows_default() {
+        let mut fixture = crate::installer::tests::fixture(false);
+        let installer = &mut fixture.installer;
+        installer.catalog = EngineCatalog::for_backend(ComputeBackend::AppleMps).unwrap();
+        let data = installer.data_dir();
+        for id in ["upscale-seedvr2-3b", "watermark-propainterx"] {
+            let default = data.join("models").join(id);
+            let external = data.join("external").join(id);
+            fs::create_dir_all(&default).unwrap();
+            fs::create_dir_all(&external).unwrap();
+            let file = external.join(if id == "upscale-seedvr2-3b" {
+                "ema_vae_fp16.safetensors"
+            } else {
+                "ProPainter.pth"
+            });
+            fs::write(&file, b"owned by user").unwrap();
+            let choose = |path| EnginePaths {
+                custom_model_dir: Some(path),
+                ..Default::default()
+            };
+            installer.save_paths(id, choose(external.clone())).unwrap();
+            assert_eq!(installer.saved_model(id).unwrap(), Some(external.clone()));
+            assert!(matches!(
+                installer.clear_managed_weights(id),
+                Err(InstallerError::UnmanagedWeights)
+            ));
+            installer
+                .save_paths(id, choose(default.canonicalize().unwrap()))
+                .unwrap();
+            assert_eq!(installer.saved_model(id).unwrap(), None);
+            installer.protect_external(&default).unwrap();
+            assert_eq!(fs::read(&file).unwrap(), b"owned by user");
+        }
+    }
+
+    #[test]
+    fn apple_rejects_external_paths_overlapping_managed_models_before_save() {
+        let mut fixture = crate::installer::tests::fixture(false);
+        let installer = &mut fixture.installer;
+        installer.catalog = EngineCatalog::for_backend(ComputeBackend::AppleMps).unwrap();
+        let data = installer.data_dir();
+        let models = data.join("models");
+        let other = models.join("mosaic-kukkiri-kiyo-v4/kiyo-v4");
+        let external = data.join("external");
+        fs::create_dir_all(&other).unwrap();
+        fs::create_dir(&external).unwrap();
+        let id = "upscale-seedvr2-3b";
+        let choose = |path| EnginePaths {
+            custom_model_dir: Some(path),
+            ..Default::default()
+        };
+        installer.save_paths(id, choose(external.clone())).unwrap();
+        for path in [
+            data.to_owned(),
+            models.clone(),
+            other.clone(),
+            models.join(id).join("sub"),
+        ] {
+            fs::create_dir_all(&path).unwrap();
+            assert!(matches!(
+                installer.save_paths(id, choose(path)),
+                Err(InstallerError::PathOverlap(..))
+            ));
+        }
+        fs::write(other.join(SEED.entry), b"fixture").unwrap();
+        assert!(matches!(
+            installer.save_paths(
+                id,
+                EnginePaths {
+                    external_source_dir: Some(other.clone()),
+                    ..Default::default()
+                }
+            ),
+            Err(InstallerError::PathOverlap(..))
+        ));
+        assert_eq!(installer.saved_model(id).unwrap(), Some(external));
+        installer.protect_external(&other).unwrap();
+
+        // A selection saved by an older build stays protected until explicitly reset.
+        write_json_atomically(
+            &data.join("state/engine-paths.json"),
+            &serde_json::json!({(id): choose(models)}),
+        )
+        .unwrap();
+        assert!(installer.protect_external(&other).is_err());
+        installer.save_paths(id, EnginePaths::default()).unwrap();
+        installer.protect_external(&other).unwrap();
     }
 
     #[test]
