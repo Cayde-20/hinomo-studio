@@ -405,6 +405,7 @@ async fn restored_gpu_wait_cancellation_discards_private_video_and_preserves_sou
             SubmitOptions {
                 final_encode: Some(FinalEncodeConfig {
                     codec: NvencCodec::Hevc,
+                    backend: VideoEncoderBackend::Nvenc,
                     media_tools,
                 }),
                 progress: None,

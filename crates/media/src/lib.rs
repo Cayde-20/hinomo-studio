@@ -7,7 +7,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Output, Stdio},
-    sync::mpsc,
+    sync::{mpsc, Arc, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -185,6 +185,30 @@ impl MediaCommand {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum VideoEncoderBackend {
+    #[default]
+    Nvenc,
+    Amf,
+}
+
+impl VideoEncoderBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nvenc => "NVENC",
+            Self::Amf => "AMD VCE (AMF)",
+        }
+    }
+
+    pub fn near_lossless_args(self) -> Vec<OsString> {
+        match self {
+            Self::Nvenc => strings(["-rc", "constqp", "-qp", "12"]),
+            Self::Amf => strings(["-rc", "cqp", "-qp_i", "12", "-qp_p", "12"]),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NvencCodec {
     #[default]
     Hevc,
@@ -192,12 +216,21 @@ pub enum NvencCodec {
     H264,
 }
 
+pub type HardwareCodec = NvencCodec;
+
 impl NvencCodec {
     pub fn encoder(self) -> &'static str {
-        match self {
-            Self::Hevc => "hevc_nvenc",
-            Self::Av1 => "av1_nvenc",
-            Self::H264 => "h264_nvenc",
+        self.encoder_for(VideoEncoderBackend::Nvenc)
+    }
+
+    pub fn encoder_for(self, backend: VideoEncoderBackend) -> &'static str {
+        match (backend, self) {
+            (VideoEncoderBackend::Nvenc, Self::Hevc) => "hevc_nvenc",
+            (VideoEncoderBackend::Nvenc, Self::Av1) => "av1_nvenc",
+            (VideoEncoderBackend::Nvenc, Self::H264) => "h264_nvenc",
+            (VideoEncoderBackend::Amf, Self::Hevc) => "hevc_amf",
+            (VideoEncoderBackend::Amf, Self::Av1) => "av1_amf",
+            (VideoEncoderBackend::Amf, Self::H264) => "h264_amf",
         }
     }
 
@@ -225,10 +258,22 @@ pub enum MediaToolsSource {
     Missing,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EncoderCapabilities {
+    pub backend: Option<VideoEncoderBackend>,
+    /// None means probing could not finish. An empty list means all tested encoders failed.
+    pub supported_codecs: Option<Vec<NvencCodec>>,
+}
+
+const ENCODER_PROBE_BUDGET: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone)]
 pub struct MediaTools {
     ffmpeg: PathBuf,
     ffprobe: PathBuf,
+    // Cloned tool handles share one probe. A new discovery, including an in-place
+    // install at the same path, gets its own cache and cannot race an old probe.
+    encoders: Arc<OnceLock<EncoderCapabilities>>,
 }
 
 impl Default for MediaTools {
@@ -242,6 +287,7 @@ impl MediaTools {
         Self {
             ffmpeg: ffmpeg.into(),
             ffprobe: ffprobe.into(),
+            encoders: Arc::default(),
         }
     }
 
@@ -269,6 +315,126 @@ impl MediaTools {
 
     pub fn has_valid_ffprobe(&self) -> bool {
         tool_version(&self.ffprobe, "ffprobe").is_some()
+    }
+
+    pub fn probe_encoder_usable(&self, encoder: &str) -> bool {
+        self.probe_encoder_until(encoder, Instant::now() + ENCODER_PROBE_BUDGET) == Some(true)
+    }
+
+    fn probe_encoder_until(&self, encoder: &str, deadline: Instant) -> Option<bool> {
+        if encoder.is_empty() || Instant::now() >= deadline {
+            return None;
+        }
+        let args = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=256x256:d=0.04:r=25",
+            "-frames:v",
+            "1",
+            "-c:v",
+            encoder,
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "null",
+            "-",
+        ];
+        let mut child = match hinomo_core::background_command(&self.ffmpeg)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => return None,
+        };
+        loop {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status.success()),
+                Ok(None) => thread::sleep(Duration::from_millis(15)),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn forced_backend() -> Option<VideoEncoderBackend> {
+        match std::env::var("HINOMO_ENCODER_BACKEND")
+            .ok()?
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "amf" | "vce" => Some(VideoEncoderBackend::Amf),
+            "nvenc" => Some(VideoEncoderBackend::Nvenc),
+            _ => None,
+        }
+    }
+
+    fn probe_capabilities(&self, mut backend: Option<VideoEncoderBackend>) -> EncoderCapabilities {
+        let deadline = Instant::now() + ENCODER_PROBE_BUDGET;
+        let mut codecs = Vec::new();
+        for codec in [NvencCodec::Hevc, NvencCodec::H264, NvencCodec::Av1] {
+            for candidate in [VideoEncoderBackend::Nvenc, VideoEncoderBackend::Amf] {
+                if backend.is_some_and(|chosen| chosen != candidate) {
+                    continue;
+                }
+                match self.probe_encoder_until(codec.encoder_for(candidate), deadline) {
+                    Some(true) => {
+                        backend = Some(candidate);
+                        codecs.push(codec);
+                        break;
+                    }
+                    Some(false) => {}
+                    None => {
+                        return EncoderCapabilities {
+                            backend,
+                            supported_codecs: None,
+                        }
+                    }
+                }
+            }
+        }
+        EncoderCapabilities {
+            backend,
+            supported_codecs: Some(codecs),
+        }
+    }
+
+    pub fn encoder_capabilities(&self) -> &EncoderCapabilities {
+        self.encoders
+            .get_or_init(|| self.probe_capabilities(Self::forced_backend()))
+    }
+
+    pub fn detect_encoder_backend(&self) -> VideoEncoderBackend {
+        Self::forced_backend()
+            .or_else(|| self.encoder_capabilities().backend)
+            .unwrap_or_default()
+    }
+
+    pub fn detect_supported_codecs(&self, backend: VideoEncoderBackend) -> Vec<NvencCodec> {
+        let caps = self.encoder_capabilities();
+        if caps.backend.is_none() || caps.backend == Some(backend) {
+            caps.supported_codecs.clone().unwrap_or_default()
+        } else {
+            self.probe_capabilities(Some(backend))
+                .supported_codecs
+                .unwrap_or_default()
+        }
     }
 
     pub fn discover(
@@ -483,7 +649,22 @@ impl MediaTools {
         destination: &Path,
         codec: NvencCodec,
     ) -> Result<MediaCommand, MediaError> {
-        self.encode_command(source, destination, None, codec.encoder())
+        self.final_encode_command_with_backend(
+            source,
+            destination,
+            codec,
+            VideoEncoderBackend::Nvenc,
+        )
+    }
+
+    pub fn final_encode_command_with_backend(
+        &self,
+        source: &Path,
+        destination: &Path,
+        codec: NvencCodec,
+        backend: VideoEncoderBackend,
+    ) -> Result<MediaCommand, MediaError> {
+        self.encode_command(source, destination, None, codec.encoder_for(backend))
     }
 
     pub fn extract_audio_for_stt_command(
@@ -533,7 +714,7 @@ impl MediaTools {
         destination: &Path,
         codec: NvencCodec,
     ) -> Result<MediaCommand, MediaError> {
-        self.final_encode_with_audio_and_subtitles_command(
+        self.final_encode_with_audio_and_subtitles_command_with_backend(
             video_source,
             audio_source,
             clip_range,
@@ -541,6 +722,28 @@ impl MediaTools {
             None,
             destination,
             codec,
+            VideoEncoderBackend::Nvenc,
+        )
+    }
+
+    pub fn final_encode_with_audio_command_with_backend(
+        &self,
+        video_source: &Path,
+        audio_source: &Path,
+        clip_range: Option<ClipRange>,
+        destination: &Path,
+        codec: NvencCodec,
+        backend: VideoEncoderBackend,
+    ) -> Result<MediaCommand, MediaError> {
+        self.final_encode_with_audio_and_subtitles_command_with_backend(
+            video_source,
+            audio_source,
+            clip_range,
+            None,
+            None,
+            destination,
+            codec,
+            backend,
         )
     }
 
@@ -554,6 +757,30 @@ impl MediaTools {
         subtitle_language: Option<&str>,
         destination: &Path,
         codec: NvencCodec,
+    ) -> Result<MediaCommand, MediaError> {
+        self.final_encode_with_audio_and_subtitles_command_with_backend(
+            video_source,
+            audio_source,
+            clip_range,
+            subtitle_path,
+            subtitle_language,
+            destination,
+            codec,
+            VideoEncoderBackend::Nvenc,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn final_encode_with_audio_and_subtitles_command_with_backend(
+        &self,
+        video_source: &Path,
+        audio_source: &Path,
+        clip_range: Option<ClipRange>,
+        subtitle_path: Option<&Path>,
+        subtitle_language: Option<&str>,
+        destination: &Path,
+        codec: NvencCodec,
+        backend: VideoEncoderBackend,
     ) -> Result<MediaCommand, MediaError> {
         if video_source == destination
             || audio_source == destination
@@ -599,7 +826,7 @@ impl MediaTools {
             "-map",
             "1:a?",
             "-c:v",
-            codec.encoder(),
+            codec.encoder_for(backend),
             "-pix_fmt",
             "yuv420p",
             "-c:a",
@@ -906,6 +1133,57 @@ mod tests {
             assert!(args.windows(2).any(|pair| pair == ["-c:a", "copy"]));
         }
         assert_eq!(NvencCodec::default(), NvencCodec::Hevc);
+    }
+
+    #[test]
+    fn final_encode_supports_amd_amf_backend_and_cqp_args() {
+        assert_eq!(VideoEncoderBackend::Nvenc.label(), "NVENC");
+        assert_eq!(VideoEncoderBackend::Amf.label(), "AMD VCE (AMF)");
+        assert_eq!(
+            VideoEncoderBackend::Nvenc.near_lossless_args(),
+            strings(["-rc", "constqp", "-qp", "12"])
+        );
+        assert_eq!(
+            VideoEncoderBackend::Amf.near_lossless_args(),
+            strings(["-rc", "cqp", "-qp_i", "12", "-qp_p", "12"])
+        );
+        for (codec, expected) in [
+            (NvencCodec::Hevc, "hevc_amf"),
+            (NvencCodec::Av1, "av1_amf"),
+            (NvencCodec::H264, "h264_amf"),
+        ] {
+            assert_eq!(codec.encoder_for(VideoEncoderBackend::Amf), expected);
+            let cmd = MediaTools::default()
+                .final_encode_command_with_backend(
+                    Path::new("checkpoint.mkv"),
+                    Path::new("output.mp4"),
+                    codec,
+                    VideoEncoderBackend::Amf,
+                )
+                .unwrap();
+            let args: Vec<_> = cmd.args.iter().map(|a| a.to_str().unwrap()).collect();
+            assert!(args.windows(2).any(|pair| pair == ["-c:v", expected]));
+            assert!(args.windows(2).any(|pair| pair == ["-c:a", "copy"]));
+        }
+        let mux_cmd = MediaTools::default()
+            .final_encode_with_audio_and_subtitles_command_with_backend(
+                Path::new("processed.mkv"),
+                Path::new("source.mp4"),
+                None,
+                Some(Path::new("subs.srt")),
+                Some("ko"),
+                Path::new("final.mp4"),
+                NvencCodec::H264,
+                VideoEncoderBackend::Amf,
+            )
+            .unwrap();
+        let mux_args: Vec<_> = mux_cmd.args.iter().map(|a| a.to_str().unwrap()).collect();
+        assert!(mux_args.windows(2).any(|pair| pair == ["-c:v", "h264_amf"]));
+        assert!(mux_args
+            .windows(2)
+            .any(|pair| pair == ["-pix_fmt", "yuv420p"]));
+        assert!(mux_args.windows(2).any(|pair| pair == ["-c:a", "copy"]));
+        assert!(mux_args.windows(2).any(|pair| pair == ["-c:s", "mov_text"]));
     }
 
     #[test]
