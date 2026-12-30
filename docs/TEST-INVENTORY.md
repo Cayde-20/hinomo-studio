@@ -3,12 +3,13 @@
 ## Apple Silicon 실험판
 
 - [Mac CI](../.github/workflows/ci.yml)의 `verify-macos`는 Rust 형식·Clippy, Python SDK와 Lada·WhisperX 어댑터, 모의 IPC, 빌드 스크립트, 프런트엔드, arm64 앱과 DMG를 검사한다. [필터](../scripts/test-macos.py)는 Windows GPU 테스트 목록에 해당하는 실인코딩 검사를 분리한다. 아카이브 미지정 시 원본 아카이브 검사도 제외한다.
-- M4 Pro의 Rust 기본 검사에서는 `HINOMO_STRICT_TESTS=1`과 원본 아카이브를 사용해 336건이 통과했다. 원본 아카이브 없이 로컬에서 같은 Mac CI 필터를 적용한 314건도 통과했다. 두 수치는 중복 집계하지 않는다. 하위 프로세스에서 재실행된 1건은 한 번만 셌다. 별도 실행 22건 중 20건은 [Mac 실기](../apps/desktop/src-tauri/tests/macos_mps.rs), 2건은 NVENC 체크포인트와 CUDA LaMa 실기다.
+- M4 Pro의 Rust 기본 검사에서는 `HINOMO_STRICT_TESTS=1`과 원본 아카이브를 사용해 338건이 통과했다. 원본 아카이브 없이 로컬에서 같은 Mac CI 필터를 적용한 316건도 통과했다. 두 수치는 중복 집계하지 않는다. 하위 프로세스에서 재실행된 1건은 한 번만 셌다. 별도 실행 22건 중 20건은 [Mac 실기](../apps/desktop/src-tauri/tests/macos_mps.rs), 2건은 NVENC 체크포인트와 CUDA LaMa 실기다.
 - 포터블 업데이트의 [중단 복구 검사](../crates/runtime/src/portable/tests.rs)는 Mac에서만 별도 프로세스로 실행한다. 병렬 실행에서 독점 잠금을 해제한 직후 `Busy`가 발생한 사례를 재현했다. 잠금 획득과 복구 판정은 그대로 검사한다. 분리 후 런타임 121건을 4스레드로 20회 연속 실행했다.
 - Mac에서는 하드웨어 전용 H.264와 HEVC, 미지원 출력 차단, FFV1 프레임 시각, 실제 앱 설치·복구·비공개 처리, 일본어 자막과 AVPlayer 렌더링을 검사한다. 9개 엔진의 이용 조건을 확인한 뒤 [실기 명령](MACOS.md#apple-silicon-실기)을 한 번에 하나씩 실행한다.
 - [대기열 회귀 검사](../apps/desktop/src-tauri/src/runtime/tests.rs)는 중간 결과가 확정되기 전의 엔진 진행률, 영상 단계별 저장과 재사용, 최종 인코딩 시작 및 작업 종료를 구분한다. 기본 순서와 사용자 지정 순서, 실패 직후와 재개한 작업에서 완료 단계를 대조한다. 첫 번째 FFV1 파일을 비어 있지 않은 손상 파일로 바꾼 경우에는 해당 단계를 다시 실행하고, 온전한 경우에는 재사용한다.
 - [모델 폴더 검사](../crates/runtime/src/installer/sources.rs)는 Apple MPS에서 현재 엔진의 기본 경로 복원, 외부 파일 보존과 관리 모델 디렉터리 중첩 방지를 확인한다.
-- 프런트엔드 56건에는 플랫폼별 설정, 자막 전용 작업, 엔진 설치 알림과 미리보기 활성화 조건이 포함된다. Python은 SDK 72건, WhisperX 13건, Lada 10건, 빌드 도구 8건이다. 기본 환경에서 건너뛰는 PyTorch 3건과 실제 모델 2건은 FlashVSR+ 및 Lada 환경에서 별도로 실행한다.
+- [ProPainterX 정밀도 검사](MACOS-MODELS.md#propainterx-정밀도)는 Mac의 프리셋·미리보기·작업 요청, 이전 FP16 설정의 실행, 변환 오류 처리와 정상적인 검은 프레임을 포함한다. 실기 검사에서는 합성 영상의 마스크 내부 색을 확인한다.
+- 프런트엔드 56건에는 플랫폼별 설정, 자막 전용 작업, 엔진 설치 알림과 미리보기 활성화 조건이 포함된다. Python은 SDK 73건, WhisperX 13건, Lada 10건, 빌드 도구 8건이다. 기본 환경에서 건너뛰는 PyTorch 3건과 실제 모델 2건은 FlashVSR+ 및 Lada 환경에서 별도로 실행한다.
 - [엔진별 검증 기록](MACOS-MODELS.md)과 [패키지 점검 절차](MACOS-HANDOFF.md)에서 실험 범위와 남은 제약을 확인할 수 있다.
 
 ## Windows v1.3.0 기준 기록
