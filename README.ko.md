@@ -18,6 +18,14 @@
 
 무설치 ZIP에는 영문·한국어 안내서와 라이선스 문서가 포함되어 있습니다. 스크린샷과 소스 코드 링크는 GitHub 저장소에서 확인하실 수 있습니다.
 
+## Apple Silicon 실험판
+
+Apple Silicon Mac(macOS 15 이상)에서 9개 엔진을 지원합니다. M4 Pro 24GB에서 kukkiri kiyo-v4, Lada BasicVSR++, LaMa, ProPainterX, TSPAN, SeedVR2 3B, FlashVSR+ Turbo, 일본어 자막용 Kotoba-Whisper v2.0과 WhisperX large-v3를 앱에서 설치하고 실제 영상이나 자막을 내보냈습니다. 미리 검증한 가중치를 재사용했습니다. 1초짜리 영상에서 SeedVR2는 최대 5프레임, FlashVSR+는 최대 20프레임을 검사했습니다. ProPainterX는 비상업용 조건에 별도 동의해야 합니다. [모델별 검증표](docs/MACOS-MODELS.md)에서 검사 범위를 확인하세요.
+
+영상 추론은 MPS를 사용하고, MP4는 VideoToolbox 하드웨어로만 인코딩합니다. H.264(기본값)와 HEVC 중 해당 Mac에서 실제 인코딩 검사를 통과한 항목만 표시합니다. 검증한 M4 Pro에서는 둘 다 통과했습니다. 앱과 DMG는 로컬용으로 서명하고 Apple 공증은 포함하지 않습니다.
+
+저장소 루트에서 `python3 scripts/build-macos.py`로 빌드하세요. [Mac 설치·검증 안내](docs/MACOS.md)에 준비물과 출력 위치를 정리했습니다. 아래 스크린샷과 전체 기능 목록은 Windows 버전 기준입니다.
+
 ## 스크린샷
 
 실제 프론트엔드에 모의 데스크톱 응답을 연결하고, RTX 5070 Ti에서 `watermark-lama`와 `upscale-tspan`(2x)으로 실제 처리한 640×360 → 1280×720 결과 프레임을 표시했습니다.
@@ -309,9 +317,9 @@ powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 
 ## 검증 범위 및 플랫폼 지원
 
-자동화 검사는 Node 49건(`npm test`), Python SDK 32건(`test_*.py`), Windows Rust 318건을 대상으로 합니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 GPU 없이 Rust 295건을 실행합니다. 선택 작업인 `verify-portable-zip`은 배포 ZIP을 검사하고 `verify-real-gpu`는 NVENC 22건과 LaMa CUDA 종단 간 테스트 1건을 실행합니다.
+자동화 검사는 프런트엔드(`npm test`), Python SDK(`test_*.py`), Rust 워크스페이스를 대상으로 합니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 Windows 검사를, `verify-macos`는 arm64 빌드와 패키지 검사를 수행합니다. 하드웨어 의존 테스트는 분리했습니다. `verify-portable-zip`은 배포 ZIP을 검사하고 `verify-real-gpu`는 NVENC 22건과 LaMa CUDA 종단 간 테스트 1건을 실행합니다. MPS와 VideoToolbox는 [실기 검사](docs/MACOS.md)로 검증합니다.
 
-런타임 라이선스 고지 검사는 Windows용 Rust 외부 크레이트 215개를 고지 목록과 대조합니다. 실제 검증 결과와 미확인 범위는 릴리스 노트에서 확인할 수 있습니다.
+런타임 라이선스 고지 검사는 Windows용 Rust 외부 크레이트 215개와 [macOS용 216개](THIRD-PARTY-NOTICES-macOS.md)를 각각 대조합니다.
 
 [릴리스 노트](docs/RELEASE-NOTES-v1.3.0.md) · [검증 체크리스트](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA 가이드](docs/LINUX-CUDA-COMPAT.md)
 

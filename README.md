@@ -18,6 +18,14 @@
 
 The portable ZIP includes both guides and the license files. Screenshots and source links are available in the GitHub repository.
 
+## Apple Silicon preview
+
+The experimental arm64 build targets macOS 15 or later. On an M4 Pro with 24 GB of memory, we installed all nine supported engines in the app and exported video or Japanese subtitles with pre-verified weights. The [per-model record](docs/MACOS-MODELS.md) covers kukkiri kiyo-v4, Lada BasicVSR++, LaMa, ProPainterX, TSPAN, SeedVR2 3B, FlashVSR+ Turbo, Kotoba-Whisper v2.0 and WhisperX large-v3. The one-second tests covered up to five frames with SeedVR2 and 20 with FlashVSR+. ProPainterX requires a separate non-commercial opt-in.
+
+Video inference uses Apple MPS. MP4 export uses H.264 (default) or HEVC. The app shows each codec only after a successful VideoToolbox hardware encode test. Both codecs passed on the M4 Pro.
+
+For a local, ad hoc signed build, install the Xcode command line tools, stable Rust, Node.js with npm and Homebrew FFmpeg. Run `python3 scripts/build-macos.py` from the repository root. Open `target/release/bundle/macos/Hinomo Studio.app`, install kiyo-v4 in Engine Settings and preview 1–5 seconds before exporting. The first run downloads about 320 MB of model files. The DMG in `target/release/bundle/dmg` is for local use and has no Apple notarization. See the [Mac guide and test results](docs/MACOS.md). The screenshots and full feature list below describe the Windows version.
+
 ## Screenshots
 
 These screenshots show the actual frontend with simulated desktop responses. The displayed output frame was processed on an RTX 5070 Ti using `watermark-lama` and `upscale-tspan` (2x) to go from 640×360 to 1280×720.
@@ -309,9 +317,9 @@ The script remaps build paths, scans for local paths and account names, checks t
 
 ## Verification Scope & Platform Support
 
-The automated suite covers 49 Node tests (`npm test`), 32 Python SDK tests (`test_*.py`) and 318 Windows Rust tests. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` runs 295 Rust tests without a GPU. The optional `verify-portable-zip` job checks the release archive. The optional `verify-real-gpu` job runs 22 NVENC tests and one LaMa CUDA end-to-end test.
+The automated suite covers the frontend (`npm test`), Python SDK (`test_*.py`) and Rust workspace. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` checks Windows and `verify-macos` checks the arm64 build and packaging. Both defer hardware-dependent jobs. The optional `verify-portable-zip` job checks the release archive. The optional `verify-real-gpu` job runs 22 NVENC tests and one LaMa CUDA end-to-end test. [Mac hardware tests](docs/MACOS.md) exercise MPS and VideoToolbox on a physical device.
 
-The runtime notice check compares all 215 external Windows Rust crates with the license inventory. See the release notes for measured results and the limits of the verification.
+The runtime notice check compares 215 external Windows crates and [216 macOS crates](THIRD-PARTY-NOTICES-macOS.md) with their respective inventories.
 
 [Release notes](docs/RELEASE-NOTES-v1.3.0.md) · [Verification checklist](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA guide](docs/LINUX-CUDA-COMPAT.md)
 
