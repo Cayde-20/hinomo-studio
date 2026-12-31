@@ -40,7 +40,7 @@
 |---|---|
 | 모자이크 복원 | kukkiri 모델을 선택한 뒤 감도를 조절해 주세요. |
 | 워터마크 제거 | 직접 마스크를 그리거나 ProPainterX의 자동 탐지 기능과 보호 영역을 활용할 수 있습니다. |
-| 업스케일링 | 엔진을 선택한 뒤 타일 크기나 배치 설정을 조절해 주세요. |
+| 업스케일링 | 1.5배, 2배, 3배, 4배 중 선택하거나 출력 해상도를 직접 지정하고 타일 크기나 배치 설정을 조절할 수 있습니다. |
 | 자막 생성·번역 | 음성을 자막으로 변환하고 자막 트랙을 번역할 수 있습니다. 용어 사전도 적용할 수 있으며, 원격 번역에 실패한 구간은 설정해 둔 로컬 프로필로 다시 시도할 수 있습니다. |
 | 영상 처리 | 단계 순서와 구간을 정하고 1–5초 샘플을 비교하거나 체크포인트에서 재개할 수 있습니다. 마지막 단계가 kukkiri이고 MP4 영상의 코덱이 선택한 코덱과 같으며 픽셀 형식이 yuv420p이면 영상 스트림을 복사합니다. 그 외에는 NVENC로 인코딩합니다. 호환 오디오는 무손실 복사하며 비호환 트랙이 하나라도 있으면 모든 트랙을 AAC 256kbps로 변환합니다. |
 | 엔진 설정 | 원클릭 설치 시 기본 경로를 추천합니다. 설치 위치를 바꾸거나 기존 폴더를 연결하고 업스트림 업데이트 알림을 확인할 수 있습니다. |
@@ -172,9 +172,11 @@ Hinomo Studio/
 |   |-- sdk/
 |   |   |-- cli_progress.py
 |   |   |-- hinomo_ipc.py
+|   |   |-- kukkiri_output.py
 |   |   |-- seedvr2_runner.py
 |   |   |-- test_cli_progress.py
 |   |   |-- test_watermark_detect.py
+|   |   |-- upscale_output.py
 |   |   |-- upscale_weights.json
 |   |   `-- watermark_detect.py
 |   |-- stt-kotoba-whisper/
@@ -243,6 +245,12 @@ Hinomo Studio/
 | 음성 인식 | Kotoba-Whisper (faster-whisper) | 4,096 | 어댑터 |
 | 음성 인식 | WhisperX | 6,144 | 어댑터 |
 
+### 업스케일링 출력 해상도
+
+TSPAN, FlashVSR+, SeedVR2 3B·7B에서 **처리 단계 → 해상도 향상 → 출력 해상도**를 열어 주세요. 1280×720 영상을 1920×1080으로 만들려면 **1.5배 확대**를 선택하세요. AI로 2배 확대한 프레임 전체를 Lanczos로 줄입니다. **3배 확대**는 같은 방식으로 4배 모델을 사용합니다. 2배와 4배는 추가 축소 없이 저장합니다. 필요한 메모리는 AI가 처리하는 배율을 기준으로 잡아 주세요.
+
+**해상도 직접 지정**에서는 가로와 세로를 각각 원본의 4배 이내에서 양의 짝수로 입력하세요. 두 변을 모두 충족하는 가장 작은 AI 배율을 사용합니다. 영상을 불러오면 가로와 세로가 연동됩니다. **원본 화면 비율 유지**를 끄면 입력한 비율에 맞춰 영상이 늘어나거나 눌립니다. 일괄 처리 시 배율은 파일마다 계산해 가장 가까운 짝수 픽셀로 반올림하고, 직접 지정한 해상도는 모든 파일에 동일하게 적용합니다.
+
 ### 엔진별 추가 준비
 
 - **SeedVR2 3B·7B** — 원클릭 설치 시 고정 커밋의 소스(Apache-2.0)를 `<data_dir>/sources/seedvr2/<commit>/`에 설치하고 SHA-256을 검증한 가중치를 `<data_dir>/models/upscale-seedvr2-3b/` 또는 `<data_dir>/models/upscale-seedvr2-7b/`에 저장합니다.
@@ -305,7 +313,7 @@ cargo build -p hinomo-desktop --release --locked --features custom-protocol
 powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 ```
 
-스크립트는 빌드 경로를 치환하고 실행 파일과 압축 해제본에서 로컬 계정명과 절대 경로를 검사합니다. 허용 목록에 있는 35개 파일과 SHA-256도 확인합니다. 배포 담당자가 `-SigningKeyPath`를 지정하면 ZIP과 체크섬 옆에 `update-manifest.json`과 `update-manifest.json.sig`를 생성하고 서명을 검증합니다. 개인키는 저장소와 배포 폴더 밖에 보관하세요.
+스크립트는 빌드 경로를 치환하고 실행 파일과 압축 해제본에서 로컬 계정명과 절대 경로를 검사합니다. 허용 목록에 있는 36개 파일과 SHA-256도 확인합니다. 배포 담당자가 `-SigningKeyPath`를 지정하면 ZIP과 체크섬 옆에 `update-manifest.json`과 `update-manifest.json.sig`를 생성하고 서명을 검증합니다. 개인키는 저장소와 배포 폴더 밖에 보관하세요.
 
 ## 검증 범위 및 플랫폼 지원
 

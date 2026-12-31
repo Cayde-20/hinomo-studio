@@ -9,8 +9,9 @@ use hinomo_media::{ArtifactExpectation, MediaTools, NvencCodec};
 use hinomo_runtime::{
     persistence::SqliteStore,
     pipeline::{
-        build_video_pipeline_job, MosaicKukkiriLtxParams, MosaicKukkiriParams, UpscaleTspanParams,
-        VideoPipelineJobSpec, VideoStageSpec, WatermarkLamaParams, UPSCALE_TSPAN_ENGINE_ID,
+        build_video_pipeline_job, MosaicKukkiriLtxParams, MosaicKukkiriParams, UpscaleSize,
+        UpscaleTspanParams, VideoPipelineJobSpec, VideoStageSpec, WatermarkLamaParams,
+        UPSCALE_TSPAN_ENGINE_ID,
     },
     scheduler::{
         FinalEncodeConfig, JobRequest, NoCompletionHook, Scheduler, SchedulerError, SubmitOptions,
@@ -220,7 +221,7 @@ fn three_stage_request(root: &Path) -> JobRequest {
             VideoStageSpec::upscale_tspan(
                 engine_cmd("engines/upscale-tspan/entrypoint.py"),
                 UpscaleTspanParams {
-                    scale: 2,
+                    scale: 2.0,
                     dry_run_upscale: true,
                     ..UpscaleTspanParams::for_tier(HardwareTier::Gb16)
                 },
@@ -233,6 +234,109 @@ fn three_stage_request(root: &Path) -> JobRequest {
         priority: 0,
     })
     .unwrap()
+}
+
+#[tokio::test]
+async fn custom_upscale_checkpoint_survives_resume_and_hevc_nvenc() {
+    if !dependencies_available() {
+        return;
+    }
+    for (mode, extension, codec) in [
+        (CheckpointMode::NearLosslessNvenc, "mp4", "h264"),
+        (CheckpointMode::LosslessFfv1, "mkv", "ffv1"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (scheduler, sqlite, work_root, _) = make_scheduler(root.path());
+        let source = make_watermarked_av_source(root.path());
+        let tools = MediaTools::default();
+        let clip = ClipRange::new(500, 2000).unwrap();
+        let bounds = tools
+            .probe(&source)
+            .unwrap()
+            .expected_duration_bounds(Some(clip))
+            .unwrap();
+        assert_eq!(bounds, (1000, 2000));
+        let size = UpscaleSize {
+            width: 482,
+            height: 362,
+        };
+        let mut request = build_video_pipeline_job(VideoPipelineJobSpec {
+            job_id: "custom".into(),
+            source_media: SourceMedia::new(&source).unwrap(),
+            clip_range: Some(clip),
+            stage_order: StageOrder::new(vec![Stage::Upscaling]).unwrap(),
+            stages: vec![VideoStageSpec::upscale_tspan(
+                engine_cmd("engines/upscale-tspan/entrypoint.py"),
+                UpscaleTspanParams {
+                    output_size: Some(size),
+                    dry_run_upscale: true,
+                    ..UpscaleTspanParams::for_tier(HardwareTier::Gb16)
+                },
+            )
+            .unwrap()],
+            output_directory: root.path().join("outputs"),
+            private_mode: PrivateMode(false),
+            hardware_tier: Some(HardwareTier::Gb16),
+            priority: 0,
+        })
+        .unwrap();
+        request.set_checkpoint_mode(mode);
+        let options = |media_tools| SubmitOptions {
+            final_encode: Some(FinalEncodeConfig {
+                codec: NvencCodec::Hevc,
+                media_tools,
+            }),
+            progress: None,
+        };
+        let interrupted = scheduler
+            .submit_with_options(
+                request,
+                options(MediaTools::new(
+                    root.path().join("missing-encoder"),
+                    "ffprobe",
+                )),
+            )
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(interrupted.state, JobState::Failed);
+        let saved = sqlite.checkpoints("custom").unwrap();
+        assert_eq!(saved.len(), 1, "{:?}", interrupted.attempts);
+        let checkpoint = &saved[0].path;
+        assert!(checkpoint.ends_with(format!("upscale-tspan.{extension}")));
+        let expected = ArtifactExpectation {
+            dimensions: Some((size.width, size.height)),
+            duration_ms: Some(bounds),
+            video_codec: Some(codec.into()),
+            ..Default::default()
+        };
+        let info = tools.verify_artifact(checkpoint, &expected).unwrap();
+        if mode == CheckpointMode::NearLosslessNvenc {
+            assert!(info.is_mp4_container());
+            assert_eq!(info.pix_fmt.as_deref(), Some("yuv420p"));
+        }
+
+        let result = scheduler
+            .resume_job("custom", options(MediaTools::default()))
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(result.state, JobState::Completed, "{:?}", result.failure);
+        assert!(result.attempts.is_empty());
+        tools
+            .verify_artifact(
+                &result.outputs[0].path,
+                &ArtifactExpectation {
+                    video_codec: Some("hevc".into()),
+                    audio_codecs: Some(vec!["aac".into()]),
+                    ..expected
+                },
+            )
+            .unwrap();
+        assert!(sqlite.checkpoints("custom").unwrap().is_empty());
+        assert_workspace_clean(&work_root);
+    }
 }
 
 #[tokio::test]
@@ -434,7 +538,7 @@ async fn custom_stage_order_executes_in_specified_order() {
             VideoStageSpec::upscale_tspan(
                 engine_cmd("engines/upscale-tspan/entrypoint.py"),
                 UpscaleTspanParams {
-                    scale: 2,
+                    scale: 2.0,
                     dry_run_upscale: true,
                     ..UpscaleTspanParams::for_tier(HardwareTier::Gb12)
                 },
@@ -1629,7 +1733,7 @@ runpy.run_path({target:?}, run_name="__main__")
             VideoStageSpec::upscale_tspan(
                 engine_cmd("engines/upscale-tspan/entrypoint.py"),
                 UpscaleTspanParams {
-                    scale: 2,
+                    scale: 2.0,
                     dry_run_upscale: true,
                     ..Default::default()
                 },

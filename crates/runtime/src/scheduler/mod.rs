@@ -520,10 +520,7 @@ impl Scheduler {
                 &stage.engine_id,
                 CheckpointMode::default(),
                 PathBuf::from(format!("preview-{index}.mkv")),
-                ArtifactValidation::Media(ArtifactExpectation {
-                    video_codec: Some("ffv1".into()),
-                    ..Default::default()
-                }),
+                crate::pipeline::video_artifact_validation(stage.stage, &params)?,
             );
             let attempt = AttemptRequest {
                 command: stage.engine_command,

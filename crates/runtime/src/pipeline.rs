@@ -405,9 +405,56 @@ impl MosaicKukkiriLtxParams {
     }
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpscaleSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl UpscaleSize {
+    fn from_params(params: &Map<String, Value>) -> Result<Option<Self>, PipelineError> {
+        params
+            .get("output_size")
+            .map(|value| {
+                serde_json::from_value(value.clone()).map_err(|_| {
+                    PipelineError::InvalidParams("output_size requires width and height")
+                })
+            })
+            .transpose()
+    }
+}
+
+// Keep the integer representation used by existing IPC specs and checkpoints.
+fn scale_value(scale: f64) -> Value {
+    if scale.fract() == 0.0 {
+        json!(scale as u32)
+    } else {
+        json!(scale)
+    }
+}
+
+fn validate_upscale_output(scale: f64, size: Option<UpscaleSize>) -> Result<(), PipelineError> {
+    if !matches!(scale, 1.5 | 2.0 | 3.0 | 4.0) {
+        return Err(PipelineError::InvalidParams("scale must be 1.5, 2, 3 or 4"));
+    }
+    if let Some(size) = size {
+        if [size.width, size.height]
+            .iter()
+            .any(|n| *n == 0 || n % 2 != 0)
+        {
+            return Err(PipelineError::InvalidParams(
+                "output_size dimensions must be positive even integers",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct UpscaleTspanParams {
-    pub scale: u32,
+    pub scale: f64,
+    pub output_size: Option<UpscaleSize>,
     pub tile_size: u32,
     pub tile_overlap: u32,
     pub model_path: Option<PathBuf>,
@@ -417,7 +464,8 @@ pub struct UpscaleTspanParams {
 impl Default for UpscaleTspanParams {
     fn default() -> Self {
         Self {
-            scale: 2,
+            scale: 2.0,
+            output_size: None,
             tile_size: 512,
             tile_overlap: 32,
             model_path: None,
@@ -430,7 +478,8 @@ impl UpscaleTspanParams {
     pub fn for_tier(tier: HardwareTier) -> Self {
         let defaults = recommended_params(UPSCALE_TSPAN_ENGINE_ID, tier);
         Self {
-            scale: defaults.get("scale").and_then(Value::as_u64).unwrap_or(2) as u32,
+            scale: defaults.get("scale").and_then(Value::as_f64).unwrap_or(2.0),
+            output_size: None,
             tile_size: defaults
                 .get("tile_size")
                 .and_then(Value::as_u64)
@@ -445,9 +494,7 @@ impl UpscaleTspanParams {
     }
 
     pub fn validate(&self) -> Result<(), PipelineError> {
-        if !matches!(self.scale, 2 | 4) {
-            return Err(PipelineError::InvalidParams("TSPAN scale must be 2 or 4"));
-        }
+        validate_upscale_output(self.scale, self.output_size)?;
         if !(64..=2048).contains(&self.tile_size) {
             return Err(PipelineError::InvalidParams(
                 "TSPAN tile_size must be between 64 and 2048",
@@ -471,7 +518,10 @@ impl UpscaleTspanParams {
     pub fn to_ipc_params(&self) -> Result<Map<String, Value>, PipelineError> {
         self.validate()?;
         let mut params = Map::new();
-        params.insert("scale".into(), json!(self.scale));
+        params.insert("scale".into(), scale_value(self.scale));
+        if let Some(size) = self.output_size {
+            params.insert("output_size".into(), json!(size));
+        }
         params.insert("tile_size".into(), json!(self.tile_size));
         params.insert("tile_overlap".into(), json!(self.tile_overlap));
         if let Some(path) = &self.model_path {
@@ -484,7 +534,8 @@ impl UpscaleTspanParams {
 
 #[derive(Debug, Clone)]
 pub struct UpscaleSeedVr2Params {
-    pub scale: u32,
+    pub scale: f64,
+    pub output_size: Option<UpscaleSize>,
     pub precision: String,
     pub attention: String,
     pub color_correction: String,
@@ -501,7 +552,8 @@ impl UpscaleSeedVr2Params {
     pub fn for_tier(engine_id: &str, tier: HardwareTier) -> Self {
         let defaults = recommended_params(engine_id, tier);
         Self {
-            scale: defaults.get("scale").and_then(Value::as_u64).unwrap_or(2) as u32,
+            scale: defaults.get("scale").and_then(Value::as_f64).unwrap_or(2.0),
+            output_size: None,
             precision: defaults
                 .get("precision")
                 .and_then(Value::as_str)
@@ -559,9 +611,7 @@ impl UpscaleSeedVr2Params {
     }
 
     pub fn validate(&self) -> Result<(), PipelineError> {
-        if !matches!(self.scale, 2 | 4) {
-            return Err(PipelineError::InvalidParams("SeedVR2 scale must be 2 or 4"));
-        }
+        validate_upscale_output(self.scale, self.output_size)?;
         if !matches!(self.precision.as_str(), "fp8" | "bf16" | "fp16") {
             return Err(PipelineError::InvalidParams(
                 "SeedVR2 precision must be fp8, bf16 or fp16",
@@ -606,7 +656,10 @@ impl UpscaleSeedVr2Params {
     pub fn to_ipc_params(&self) -> Result<Map<String, Value>, PipelineError> {
         self.validate()?;
         let mut params = Map::new();
-        params.insert("scale".into(), json!(self.scale));
+        params.insert("scale".into(), scale_value(self.scale));
+        if let Some(size) = self.output_size {
+            params.insert("output_size".into(), json!(size));
+        }
         params.insert("precision".into(), json!(self.precision));
         params.insert("attention".into(), json!(self.attention));
         params.insert("color_correction".into(), json!(self.color_correction));
@@ -816,6 +869,20 @@ pub fn resolve_video_params(
         params.extend(recommended_params(id, tier));
     }
     params.extend(options.clone());
+    if matches!(
+        id,
+        UPSCALE_TSPAN_ENGINE_ID
+            | UPSCALE_SEEDVR2_3B_ENGINE_ID
+            | UPSCALE_SEEDVR2_7B_ENGINE_ID
+            | UPSCALE_FLASHVSR_PLUS_ENGINE_ID
+    ) {
+        let scale = params
+            .get("scale")
+            .and_then(Value::as_f64)
+            .unwrap_or_default();
+        validate_upscale_output(scale, UpscaleSize::from_params(&params)?)?;
+        params.insert("scale".into(), scale_value(scale));
+    }
     if id == UPSCALE_FLASHVSR_PLUS_ENGINE_ID {
         let tile = params.get("tile_size").and_then(Value::as_u64).unwrap_or(0);
         let overlap = params
@@ -824,7 +891,6 @@ pub fn resolve_video_params(
             .unwrap_or(u64::MAX);
         if tile < 128
             || overlap.saturating_mul(2) >= tile
-            || !matches!(params["scale"].as_u64(), Some(2 | 4))
             || !matches!(params["mode"].as_str(), Some("tiny" | "tiny-long" | "full"))
             || !matches!(params["attention"].as_str(), Some("sdpa" | "flash_attn"))
             || !params["sparse_ratio"]
@@ -837,6 +903,22 @@ pub fn resolve_video_params(
         }
     }
     Ok(params)
+}
+
+pub(crate) fn video_artifact_validation(
+    stage: Stage,
+    params: &Map<String, Value>,
+) -> Result<ArtifactValidation, PipelineError> {
+    let dimensions = if stage == Stage::Upscaling {
+        UpscaleSize::from_params(params)?.map(|size| (size.width, size.height))
+    } else {
+        None
+    };
+    Ok(ArtifactValidation::Media(ArtifactExpectation {
+        dimensions,
+        video_codec: Some("ffv1".into()),
+        ..Default::default()
+    }))
 }
 
 pub fn build_video_pipeline_job(spec: VideoPipelineJobSpec) -> Result<JobRequest, PipelineError> {
@@ -901,12 +983,10 @@ pub fn build_video_pipeline_job(spec: VideoPipelineJobSpec) -> Result<JobRequest
         let artifact_name = stage_spec
             .artifact_name
             .unwrap_or_else(|| PathBuf::from(format!("{}.mkv", stage_spec.engine_id)));
-        let validation = stage_spec.validation.unwrap_or_else(|| {
-            ArtifactValidation::Media(ArtifactExpectation {
-                video_codec: Some("ffv1".into()),
-                ..Default::default()
-            })
-        });
+        let validation = match stage_spec.validation {
+            Some(validation) => validation,
+            None => video_artifact_validation(stage, &merged_params)?,
+        };
         let backoff = OomBackoffPolicy::for_engine(&stage_spec.engine_id);
 
         ordered_stages.push(VideoStage {
@@ -1368,6 +1448,52 @@ pub(crate) fn extract_preview_pairs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upscale_output_survives_defaults_and_constrains_the_checkpoint() {
+        let catalog = EngineCatalog::builtin().unwrap();
+        let resolve = |value: Value| {
+            resolve_video_params(
+                &catalog,
+                UPSCALE_TSPAN_ENGINE_ID,
+                Some(HardwareTier::Gb8),
+                value.as_object().unwrap(),
+            )
+        };
+        assert_eq!(resolve(json!({})).unwrap()["scale"], 2);
+        assert_eq!(resolve(json!({"scale":1.5})).unwrap()["scale"], 1.5);
+        let params = resolve(json!({"output_size":{"width":1920,"height":1080}})).unwrap();
+        for (mode, codec) in [
+            (CheckpointMode::NearLosslessNvenc, "h264"),
+            (CheckpointMode::LosslessFfv1, "ffv1"),
+        ] {
+            let (_, validation) = video_output(
+                UPSCALE_TSPAN_ENGINE_ID,
+                mode,
+                "upscale.mkv".into(),
+                video_artifact_validation(Stage::Upscaling, &params).unwrap(),
+            );
+            let ArtifactValidation::Media(mut expected) = validation else {
+                panic!("expected a media checkpoint");
+            };
+            expected.constrain_duration((1000, 2000)).unwrap();
+            assert_eq!(expected.dimensions, Some((1920, 1080)));
+            assert_eq!(expected.video_codec.as_deref(), Some(codec));
+            assert_eq!(expected.duration_ms, Some((1000, 2000)));
+        }
+        for invalid in [
+            json!({"scale":2.5}),
+            json!({"scale":"3"}),
+            json!({"output_size":{"width":1920}}),
+            json!({"output_size":{"width":0,"height":1080}}),
+            json!({"output_size":{"width":1920,"height":1079}}),
+        ] {
+            assert!(matches!(
+                resolve(invalid),
+                Err(PipelineError::InvalidParams(_))
+            ));
+        }
+    }
 
     #[test]
     fn minor_2_mask_regions_enforce_normalized_fit_bounds() {
