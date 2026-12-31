@@ -6,8 +6,8 @@ import type { AppUpdate } from "../types.ts";
 
 test("Only an available app release shows the banner", () => {
   const update: AppUpdate = {
-    status: "update_available", current_version: "1.3.0", latest_version: "1.3.1",
-    latest_tag: "v1.3.1", summary: "", release_url: "", auto_check_updates: true,
+    status: "update_available", current_version: "1.3.1", latest_version: "1.3.2",
+    latest_tag: "v1.3.2", summary: "", release_url: "", auto_check_updates: true,
   };
   assert.equal(shouldShowAppUpdateBanner(update), true);
   assert.equal(shouldShowAppUpdateBanner(null), false);
@@ -19,7 +19,7 @@ test("Only an available app release shows the banner", () => {
 
 test("App version labels preserve a single prefix and empty versions", () => {
   assert.equal(appVersionLabel("1.10.0"), "v1.10.0");
-  assert.equal(appVersionLabel("v1.3.0"), "v1.3.0");
+  assert.equal(appVersionLabel("v1.3.1"), "v1.3.1");
   assert.equal(appVersionLabel(""), "");
 });
 
@@ -27,14 +27,14 @@ test("Browser preview keeps app update actions local", async () => {
   const preview = await checkAppUpdate(false, true);
   assert.equal(preview.status, "unavailable");
   assert.equal(preview.release_url, "");
-  assert.deepEqual(await dismissAppUpdate("v1.3.1"), preview);
+  assert.deepEqual(await dismissAppUpdate("v1.3.2"), preview);
   await openAppRelease("https://example.org/");
 });
 
 test("Private manual results stay session-only after returning to normal mode", () => {
   const release: AppUpdate = {
-    status: "update_available", current_version: "1.3.0", latest_version: "1.3.1",
-    latest_tag: "v1.3.1", summary: "", release_url: "", auto_check_updates: true,
+    status: "update_available", current_version: "1.3.1", latest_version: "1.3.2",
+    latest_tag: "v1.3.2", summary: "", release_url: "", auto_check_updates: true,
   };
   const result = appUpdateResult(release, true, "");
   const dismissed = sessionDismissal(result, false);
@@ -46,10 +46,10 @@ test("Private manual results stay session-only after returning to normal mode", 
 });
 
 test("Current version survives an interrupted initial update check", async () => {
-  assert.equal(currentAppVersionLabel(null), "v1.3.0");
+  assert.equal(currentAppVersionLabel(null), "v1.3.1");
   const preview = await checkAppUpdate(false, false);
-  assert.equal(currentAppVersionLabel({ ...preview, current_version: "" }), "v1.3.0");
-  assert.equal(currentAppVersionLabel(preview), "v1.3.0");
+  assert.equal(currentAppVersionLabel({ ...preview, current_version: "" }), "v1.3.1");
+  assert.equal(currentAppVersionLabel(preview), "v1.3.1");
 });
 
 test("Portable replacement never offers manual installation after a security failure", () => {
@@ -70,7 +70,7 @@ test("Startup recovery survives up-to-date and unavailable release reports", asy
   assert.equal(startup, "recovery");
   const preview = await checkAppUpdate(false, false);
   for (const status of ["up_to_date", "unavailable", "update_available"] as const) {
-    const release = appUpdateResult({ ...preview, status, latest_tag: "v1.3.0" }, false, "");
+    const release = appUpdateResult({ ...preview, status, latest_tag: "v1.3.1" }, false, "");
     assert.equal(shouldShowAppUpdateBanner(release), status === "update_available");
     assert.equal(showRecoveryNotice(startup, null), true);
   }
@@ -80,7 +80,7 @@ test("Startup recovery survives up-to-date and unavailable release reports", asy
 });
 
 test("Rechecking an app release disables actions without reporting active work", async () => {
-  const update: AppUpdate = { ...await checkAppUpdate(false, false), status: "update_available", latest_tag: "v1.3.1" };
+  const update: AppUpdate = { ...await checkAppUpdate(false, false), status: "update_available", latest_tag: "v1.3.2" };
   const checking = portableView(update, null, "ready", true, false);
   assert.equal(checking.disabled, true);
   assert.equal(checking.status, "ready");
@@ -91,7 +91,7 @@ test("Rechecking an app release disables actions without reporting active work",
 });
 
 test("A dismissed release keeps its progress and failure banner until acknowledged", async () => {
-  const update: AppUpdate = { ...await checkAppUpdate(false, false), status: "dismissed", latest_tag: "v1.3.1" };
+  const update: AppUpdate = { ...await checkAppUpdate(false, false), status: "dismissed", latest_tag: "v1.3.2" };
   assert.equal(portableView(update, null, "ready", false, false).banner, null);
   for (const status of ["downloading", "verifying", "preparing"] as const) {
     const progress = portableView(update, { update, status, running: true }, null, false, false);

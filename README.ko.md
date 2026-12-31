@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a></p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/Version-v1.3.0-2563eb">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v1.3.1-2563eb">
   <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-16804b">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078d4">
   <img alt="GPU" src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-76b900">
@@ -52,12 +52,14 @@
 
 Windows 11 x64, NVIDIA CUDA GPU와 드라이버, Microsoft Edge WebView2 Runtime을 준비해 주세요. 영상을 재인코딩하려면 GPU와 FFmpeg 모두 NVENC를 지원해야 하며, 앱은 `nvidia-smi`로 GPU를 감지합니다. PATH에 `ffmpeg`와 `ffprobe`가 없어도 앱 실행 후 상단 안내 배너나 엔진 설정에서 **FFmpeg 자동 설치** 버튼으로 내려받아 체크섬을 검증한 뒤 바로 사용할 수 있습니다. 자동 설치 시 두 파일은 앱 데이터 폴더의 `<data_dir>/tools/ffmpeg/bin`에 저장됩니다. 수동으로 준비할 때는 `ffmpeg.exe`와 `ffprobe.exe`를 모두 해당 위치에 넣거나 두 파일이 있는 폴더를 `PATH`에 추가해 주세요.
 
-**v1.2.3 이하에서 업그레이드하는 경우** 앱을 종료하고 처음 한 번은 v1.3.0을 수동으로 설치하세요. 새 폴더에 압축을 풀고 기존 데이터는 보존하세요. v1.3.0부터는 이후 서명된 버전을 업데이트 배너에서 설치할 수 있습니다.
+**v1.3.0 사용자**는 앱의 업데이트 배너에서 **지금 업데이트**를 누르면 서명 검증 후 v1.3.1이 자동으로 설치됩니다. 프라이빗 모드를 해제하고 진행 중인 작업을 먼저 마치세요.
+
+**v1.2.3 이하 사용자**는 앱을 종료하고 이번 한 번만 v1.3.1을 수동으로 설치하세요. 새 폴더에 압축을 풀고 기존 데이터는 보존하세요.
 
 1. ZIP과 `.sha256` 파일을 같은 폴더에 내려받아 주세요. 해당 폴더에서 다음 명령을 실행하고 결과가 `True`인지 확인해 주세요.
 
 ```powershell
-$zip = 'HinomoStudio-v1.3.0-windows-x64-portable.zip'
+$zip = 'HinomoStudio-v1.3.1-windows-x64-portable.zip'
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 (Get-Content -LiteralPath "$zip.sha256" -Raw).TrimEnd() -ceq "$hash  $zip"
 ```
@@ -165,7 +167,8 @@ Hinomo Studio/
 |   |-- M6-RELEASE-CHECKLIST.md
 |   |-- RELEASE-NOTES-v1.0.0.md
 |   |-- RELEASE-NOTES-v1.1.0.md
-|   `-- RELEASE-NOTES-v1.3.0.md
+|   |-- RELEASE-NOTES-v1.3.0.md
+|   `-- RELEASE-NOTES-v1.3.1.md
 |-- engines/
 |   |-- mosaic-kukkiri-kiyo-ltx-v12/
 |   |-- mosaic-kukkiri-kiyo-v4/
@@ -262,7 +265,13 @@ TSPAN, FlashVSR+, SeedVR2 3B·7B에서 **처리 단계 → 해상도 향상 → 
 - **Hinomo Studio 업데이트** — 엔진 설정에서 직접 새 버전을 확인하거나 자동 확인을 켜세요. 작업·미리보기·설치가 끝나고 전원 예약이 없을 때 **지금 업데이트**를 누르면 앱이 Ed25519 서명과 ZIP·개별 파일의 SHA-256을 검증합니다. 도우미가 관리 파일을 백업하고 교체한 뒤 새 앱의 정상 기동을 확인합니다. 기동에 실패하면 새 프로세스의 종료를 확인한 뒤 자동으로 이전 버전을 복원합니다. 프라이빗 모드에서는 자동 조회와 앱 내 교체를 차단하고 수동 조회 결과를 메모리에만 보관합니다. 검증에 실패한 버전은 설치하지 마세요.
 - **업스트림 업데이트 알림** — 엔진 설정에서 kukkiri, SeedVR2, ProPainterX, FlashVSR+의 새 커밋을 확인하고 변경 내역 링크를 열거나 현재 검증 버전을 유지할 수 있습니다. 프라이빗 모드에서는 자동 조회를 차단하고 수동 조회만 허용합니다.
 
-### v1.3.0 안정성 개선
+### v1.3.1 주요 변경점
+
+- kukkiri의 MP4를 그대로 사용합니다. 다른 영상 엔진은 새 데스크톱 작업에서 기본적으로 중간 파일을 H.264(CRF 14)로 저장합니다. 기존 무손실 설정, 미리보기, 체크포인트 모드를 생략한 IPC 요청은 FFV1을 유지합니다. 다음 단계의 결과를 검증하면 직전 파일을 정리해 디스크 사용량을 줄입니다.
+- WMV의 WMA·WMA Pro처럼 MP4와 호환되지 않는 오디오가 있으면 자동으로 AAC 256kbps로 변환합니다. 최종 인코딩 실패 시 일반 모드에서는 FFmpeg 오류 로그를 표시하고 프라이빗 모드에서는 경로를 숨깁니다.
+- TSPAN, FlashVSR+, SeedVR2 3B·7B에 1.5배·3배 확대와 출력 해상도 직접 지정을 추가했습니다.
+
+### 안정성 및 복구
 
 - 데스크톱 런타임, 스케줄러, 작업대를 작업 관리·자원 검사·편집 기능별 모듈로 분리했습니다.
 - 하위 프로세스까지 종료됐는지 확인한 뒤 GPU를 다시 사용하고 임시 파일을 정리합니다. 작업·출력 폴더가 있는 각 볼륨에서 자막은 16 MiB, 영상은 256 MiB 이상의 여유 공간을 확인합니다.
@@ -318,11 +327,11 @@ powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 
 ## 검증 범위 및 플랫폼 지원
 
-자동화 검사는 Node 54건(`npm test`), Python SDK 32건(`test_*.py`), Windows Rust 347건을 대상으로 합니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 GPU 없이 Rust 323건을 실행합니다. 선택 작업인 `verify-portable-zip`은 배포 ZIP을 검사하고 `verify-real-gpu`는 NVENC 23건과 LaMa CUDA 종단 간 테스트 1건을 실행합니다.
+자동화 검사에는 Node 60건(`npm test`), Python SDK 43건(`test_*.py`)과 Windows Rust 워크스페이스 테스트가 포함됩니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 GPU 없이 실행합니다. 선택 작업인 `verify-portable-zip`은 배포 ZIP을 검사하고 `verify-real-gpu`는 NVENC 23건과 LaMa CUDA 종단 간 테스트 1건을 실행합니다.
 
 런타임 라이선스 고지 검사는 Windows용 Rust 외부 크레이트 215개를 고지 목록과 대조합니다. 실제 검증 결과와 미확인 범위는 릴리스 노트에서 확인할 수 있습니다.
 
-[릴리스 노트](docs/RELEASE-NOTES-v1.3.0.md) · [검증 체크리스트](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA 가이드](docs/LINUX-CUDA-COMPAT.md)
+[릴리스 노트](docs/RELEASE-NOTES-v1.3.1.md) · [검증 체크리스트](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA 가이드](docs/LINUX-CUDA-COMPAT.md)
 
 ## 라이선스 및 제3자 고지
 

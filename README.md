@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a></p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/Version-v1.3.0-2563eb">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v1.3.1-2563eb">
   <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-16804b">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078d4">
   <img alt="GPU" src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-76b900">
@@ -52,12 +52,14 @@ These screenshots show the actual frontend with simulated desktop responses. The
 
 Use Windows 11 x64 with an NVIDIA CUDA GPU and driver and Microsoft Edge WebView2 Runtime. Video re-encoding requires NVENC support in both the GPU and FFmpeg, and GPU detection uses `nvidia-smi`. If `ffmpeg` and `ffprobe` are not on PATH yet, click **Install FFmpeg** in the top banner or Engine Settings after launching the app to download and verify them automatically. Automatic installation saves both tools to `<data_dir>/tools/ffmpeg/bin` in the app data folder. For manual setup, put both `ffmpeg.exe` and `ffprobe.exe` there or add their folder to `PATH`.
 
-**Upgrading from v1.2.3 or earlier?** Close Hinomo and install v1.3.0 manually once. Extract it into a new folder and keep your existing data. Starting with v1.3.0, the portable app can install later signed releases from the update banner.
+**On v1.3.0?** Finish active jobs and leave private mode. Select **Update now** in the app banner to verify the signature and install v1.3.1 automatically.
+
+**On v1.2.3 or earlier?** Close Hinomo and install v1.3.1 manually once. Extract the ZIP into a new folder and keep your existing data.
 
 1. Download the ZIP and its `.sha256` file into the same folder. Run the following in PowerShell and continue only if it prints `True`.
 
 ```powershell
-$zip = 'HinomoStudio-v1.3.0-windows-x64-portable.zip'
+$zip = 'HinomoStudio-v1.3.1-windows-x64-portable.zip'
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 (Get-Content -LiteralPath "$zip.sha256" -Raw).TrimEnd() -ceq "$hash  $zip"
 ```
@@ -165,7 +167,8 @@ Hinomo Studio/
 |   |-- M6-RELEASE-CHECKLIST.md
 |   |-- RELEASE-NOTES-v1.0.0.md
 |   |-- RELEASE-NOTES-v1.1.0.md
-|   `-- RELEASE-NOTES-v1.3.0.md
+|   |-- RELEASE-NOTES-v1.3.0.md
+|   `-- RELEASE-NOTES-v1.3.1.md
 |-- engines/
 |   |-- mosaic-kukkiri-kiyo-ltx-v12/
 |   |-- mosaic-kukkiri-kiyo-v4/
@@ -262,7 +265,13 @@ Open **Pipeline → Upscaling → Output resolution** for TSPAN, FlashVSR+ or Se
 - **Hinomo Studio updates** — In Engine Settings, check for releases manually or enable automatic checks. When no jobs, previews, installs or power actions are active, select **Update now** to verify the Ed25519 signature and the SHA-256 hashes of the ZIP and its files. The helper backs up managed files, replaces them and checks that the new app starts. If startup fails, it rolls back after confirming the new process has exited. Private mode disables automatic checks and in-app replacement. Manual check results stay in memory. Do not install a release that fails verification.
 - **Upstream update alerts** — Engine Settings checks for new commits in kukkiri, SeedVR2, ProPainterX and FlashVSR+. Open the changelog link or keep the current verified version. Private mode blocks automatic checks and allows manual checks only.
 
-### Reliability in v1.3.0
+### What's new in v1.3.1
+
+- Hinomo reuses kukkiri MP4s. For other video engines, new desktop jobs default to H.264 (CRF 14) intermediates. Saved lossless settings, previews and IPC requests without a checkpoint mode retain FFV1. It frees disk space by removing the previous intermediate once the next stage passes verification.
+- MP4-incompatible audio such as WMA or WMA Pro in WMV files triggers automatic conversion to 256 kbps AAC. If final encoding fails, normal mode shows the FFmpeg error log and private mode hides file paths.
+- TSPAN, FlashVSR+ and SeedVR2 3B/7B now support 1.5×, 3× and custom output resolutions.
+
+### Reliability and recovery
 
 - The desktop runtime, scheduler and Workbench are split into smaller modules for job management, resource checks and editing controls.
 - The scheduler checks process-tree termination before reusing the GPU or deleting temporary files. It checks each distinct work and output volume for at least 16 MiB for subtitles or 256 MiB for video.
@@ -318,11 +327,11 @@ The script remaps build paths, scans for local paths and account names, checks t
 
 ## Verification Scope & Platform Support
 
-The automated suite covers 54 Node tests (`npm test`), 32 Python SDK tests (`test_*.py`) and 347 Windows Rust tests. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` runs 323 Rust tests without a GPU. The optional `verify-portable-zip` job checks the release archive. The optional `verify-real-gpu` job runs 23 NVENC tests and one LaMa CUDA end-to-end test.
+The automated suite includes 60 Node tests (`npm test`), 43 Python SDK tests (`test_*.py`) and the Windows Rust workspace tests. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` runs without a GPU. The optional `verify-portable-zip` job checks the archive and `verify-real-gpu` runs 23 NVENC tests and one end-to-end LaMa CUDA test.
 
 The runtime notice check compares all 215 external Windows Rust crates with the license inventory. See the release notes for measured results and the limits of the verification.
 
-[Release notes](docs/RELEASE-NOTES-v1.3.0.md) · [Verification checklist](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA guide](docs/LINUX-CUDA-COMPAT.md)
+[Release notes](docs/RELEASE-NOTES-v1.3.1.md) · [Verification checklist](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA guide](docs/LINUX-CUDA-COMPAT.md)
 
 ## License & Third-Party Notices
 
