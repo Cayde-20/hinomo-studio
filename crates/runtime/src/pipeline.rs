@@ -66,22 +66,41 @@ pub(crate) fn is_kukkiri(engine_id: &str) -> bool {
     )
 }
 
+pub(crate) fn checkpoint_mode(
+    params: &Map<String, Value>,
+) -> Result<CheckpointMode, serde_json::Error> {
+    params
+        .get(CHECKPOINT_PARAM)
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+/// A format override changes only the extension of the exact planned filename.
+pub(crate) fn checkpoint_mp4_name(
+    engine_id: &str,
+    mode: CheckpointMode,
+    planned: &Path,
+) -> Option<PathBuf> {
+    (is_kukkiri(engine_id) || mode != CheckpointMode::LosslessFfv1)
+        .then(|| planned.with_extension("mp4"))
+}
+
 pub(crate) fn video_output(
     engine_id: &str,
     mode: CheckpointMode,
-    mut path: PathBuf,
+    path: PathBuf,
     validation: ArtifactValidation,
 ) -> (PathBuf, ArtifactValidation) {
-    let kukkiri = is_kukkiri(engine_id);
-    if !kukkiri && mode == CheckpointMode::LosslessFfv1 {
+    let Some(path) = checkpoint_mp4_name(engine_id, mode, &path) else {
         return (path, validation);
-    }
-    path.set_extension("mp4");
+    };
     let mut expected = match validation {
         ArtifactValidation::Media(expected) => expected,
         ArtifactValidation::NonEmptyFile => ArtifactExpectation::default(),
     };
-    if kukkiri {
+    if is_kukkiri(engine_id) {
         expected.video_codec = None;
         expected.allowed_video_codecs = Some(vec!["h264".into(), "hevc".into(), "av1".into()]);
     } else {

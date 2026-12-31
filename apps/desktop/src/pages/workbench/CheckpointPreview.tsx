@@ -8,7 +8,7 @@ import { Text } from "@astryxdesign/core/Text";
 import { ArrowPathIcon, PauseIcon, PlayIcon } from "@heroicons/react/24/outline";
 import { playCheckpoint } from "../../lib/checkpointPlayback";
 import { stageNames, useTranslation } from "../../lib/language";
-import { extractPreviewFrame, formatDurationMs, probeMedia } from "../../lib/tauriBridge";
+import { extractCheckpointFrame, formatDurationMs, probeCheckpoint } from "../../lib/tauriBridge";
 import type { CheckpointFile, MediaInfo } from "../../lib/types";
 
 const mediaStyle: CSSProperties = {
@@ -82,12 +82,12 @@ export function CheckpointPreview({ file, onClose, openFolder }: {
     }
     const load = async () => {
       if (!view) {
-        const sample = await probeMedia(file.path, true);
+        const sample = await probeCheckpoint(file);
         if (!active) return;
         setInfo(sample.media_info);
         setFrame(sample.preview_frame_data_url);
       } else {
-        const sample = await extractPreviewFrame(file.path, view.at);
+        const sample = await extractCheckpointFrame(file, view.at);
         if (active) setFrame(sample.data_url);
       }
     };

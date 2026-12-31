@@ -67,10 +67,27 @@ async fn cancel_power_action(state: State<'_, Arc<AppRuntime>>) -> Result<bool, 
 async fn probe_media(
     state: State<'_, Arc<AppRuntime>>,
     path: PathBuf,
-    from_start: Option<bool>,
 ) -> Result<ProbeMediaResponse, String> {
+    state.probe_media(path).await
+}
+
+#[tauri::command]
+async fn probe_checkpoint(
+    state: State<'_, Arc<AppRuntime>>,
+    file: CheckpointFile,
+) -> Result<ProbeMediaResponse, String> {
+    state.inner().probe_checkpoint(file).await
+}
+
+#[tauri::command]
+async fn extract_checkpoint_frame(
+    state: State<'_, Arc<AppRuntime>>,
+    file: CheckpointFile,
+    timestamp_ms: u64,
+) -> Result<FrameResponse, String> {
     state
-        .probe_with_frame(path, from_start.unwrap_or(false))
+        .inner()
+        .extract_checkpoint_frame(file, timestamp_ms)
         .await
 }
 
@@ -643,6 +660,8 @@ fn run_with_gate(failure: Option<portable::Error>) {
         get_ffmpeg_status,
         install_ffmpeg,
         probe_media,
+        probe_checkpoint,
+        extract_checkpoint_frame,
         extract_preview_frame,
         list_engines,
         save_engine_paths,
@@ -729,7 +748,7 @@ mod tests {
     ) {
         let _ = get_ffmpeg_status(make_state()).await;
         let _ = install_ffmpeg(app.clone(), make_state()).await;
-        let _ = probe_media(make_state(), PathBuf::new(), None).await;
+        let _ = probe_media(make_state(), PathBuf::new()).await;
         let _ = extract_preview_frame(make_state(), PathBuf::new(), 0).await;
         let _ = list_engines(make_state()).await;
         let _ = install_engine(app.clone(), make_state(), String::new(), false).await;

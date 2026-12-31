@@ -115,18 +115,16 @@ impl AppRuntime {
             if entry.summary.state != "completed" {
                 return Err("Job is not complete".into());
             }
-            let mut output = entry
+            if entry.summary.private_mode && entry.summary.output_directory.as_os_str().is_empty() {
+                return Err("Private output location is hidden".into());
+            }
+            let output = entry
                 .summary
                 .outputs
                 .into_iter()
                 .nth(index)
                 .ok_or("Missing output")?;
-            let mut directory = entry.summary.output_directory;
-            if let Some(parent) = entry.hidden_output_parent {
-                directory = parent;
-                output.path = directory.join(output.path);
-            }
-            (directory, output)
+            (entry.summary.output_directory, output)
         } else {
             self.sqlite
                 .completed_output(job_id, index)
@@ -147,7 +145,7 @@ impl AppRuntime {
             return Err("Job is active or private".into());
         }
         self.sqlite
-            .delete_checkpoint(&self.data_dir.join("work"), file)
+            .delete_retained_checkpoint(&self.data_dir.join("work"), file)
             .map_err(|e| e.to_string())
     }
 
@@ -198,7 +196,7 @@ impl AppRuntime {
         let mut failed = 0;
         for file in files {
             if !detached.contains(&file.job_id)
-                || self.sqlite.delete_checkpoint(&root, file).is_err()
+                || self.sqlite.delete_retained_checkpoint(&root, file).is_err()
             {
                 failed += 1;
             }

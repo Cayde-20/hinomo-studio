@@ -1,4 +1,4 @@
-import { trackQueue, isTerminalJobState } from "../../lib/jobState";
+import { canOpenJobOutput, trackQueue, isTerminalJobState } from "../../lib/jobState";
 import { useEffect, useMemo, useState } from "react";
 import { cancelJob, resumeJob } from "../../lib/tauriBridge";
 import type { JobSummary } from "../../lib/types";
@@ -35,7 +35,7 @@ export function useWorkbenchJobs({
         job.outputs.map((artifact, index) => ({
           jobId: job.id,
           privateMode: job.private_mode,
-          completed: job.state === "completed",
+          canOpen: canOpenJobOutput(job),
           index,
           artifact,
         }))

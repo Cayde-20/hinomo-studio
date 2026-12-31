@@ -1,7 +1,9 @@
 //! Managed files for stopped, non-private jobs. Paths supplied by the UI are
 //! snapshots for comparison only. Every action re-resolves the database entry.
 use super::*;
+use crate::pipeline::{checkpoint_mode, checkpoint_mp4_name, CHECKPOINT_PARAM};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::time::SystemTime;
 
@@ -22,6 +24,37 @@ struct FileStage {
     stage: Stage,
     stage_id: String,
     artifact_name: PathBuf,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    engine_id: String,
+    #[serde(
+        default,
+        deserialize_with = "format_params",
+        skip_serializing_if = "Map::is_empty"
+    )]
+    params: Map<String, Value>,
+}
+
+// Retain only the output-format selector, not engine arguments or user settings.
+fn format_params<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Map<String, Value>, D::Error> {
+    let mut params = Map::deserialize(d)?;
+    params.retain(|key, _| key == CHECKPOINT_PARAM);
+    Ok(params)
+}
+
+impl FileStage {
+    fn matches_attempt_name(&self, name: &Path) -> bool {
+        match name.extension().and_then(|s| s.to_str()) {
+            // Kept for older lossless outputs, even if today's writer would use MP4.
+            Some("mkv") => name == self.artifact_name,
+            Some("mp4") => checkpoint_mode(&self.params).is_ok_and(|mode| {
+                checkpoint_mp4_name(&self.engine_id, mode, &self.artifact_name)
+                    .as_deref()
+                    .unwrap_or(&self.artifact_name)
+                    == name
+            }),
+            _ => false,
+        }
+    }
 }
 
 pub(super) fn discard_unused_records(tx: &Transaction<'_>) -> Result<(), StoreError> {
@@ -58,8 +91,9 @@ fn checkpoint_file(
     let workspace = workspace.canonicalize().ok()?;
     let parent = path.parent()?;
     let name = path.file_name()?.to_str()?;
-    // Lossless engine output lives one attempt deep. Near-lossless encodes
-    // receive a fresh checkpoint UUID directly under the job workspace.
+    // Older near-lossless encodes used a workspace-level UUID filename.
+    // The current writer emits the exact planned (or format-adjusted) filename
+    // inside an attempt; older runs may still have the planned MKV there.
     let encoded = parent == workspace
         && name
             .strip_prefix("checkpoint-")
@@ -68,8 +102,7 @@ fn checkpoint_file(
     if !(encoded
         || (parent.parent()? == workspace
             && uuid_dir(parent)
-            && Path::new(name) == step.artifact_name
-            && name.ends_with(".mkv")))
+            && step.matches_attempt_name(Path::new(name))))
     {
         return None;
     }
@@ -177,13 +210,13 @@ impl SqliteStore {
             .saturating_sub(u128::from(days) * 86_400_000);
         for file in self.job_storage(work_root)?.files {
             if u128::from(file.modified_ms) <= cutoff {
-                let _ = self.delete_checkpoint(work_root, &file);
+                let _ = self.delete_retained_checkpoint(work_root, &file);
             }
         }
         Ok(())
     }
 
-    pub fn delete_checkpoint(
+    pub fn delete_retained_checkpoint(
         &self,
         work_root: &Path,
         snapshot: &CheckpointFile,
@@ -302,5 +335,167 @@ impl SqliteStore {
         }
         tx.commit()?;
         Ok(detached)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID;
+    use hinomo_core::domain::{PrivateMode, SourceMedia, StageOrder};
+    use std::time::Duration;
+
+    struct Saved {
+        _tmp: tempfile::TempDir,
+        store: SqliteStore,
+        root: PathBuf,
+        path: PathBuf,
+        source: PathBuf,
+        output: PathBuf,
+    }
+
+    fn stopped(engine: &str, mode: Option<&str>, filename: &str, at_root: bool) -> Saved {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("work");
+        let workspace = root.join(Uuid::new_v4().to_string());
+        let attempt = workspace.join(Uuid::new_v4().to_string());
+        fs::create_dir_all(&attempt).unwrap();
+        let source = tmp.path().join("source.mp4");
+        let output = tmp.path().join("output/final.mp4");
+        fs::create_dir(output.parent().unwrap()).unwrap();
+        fs::write(&source, b"source").unwrap();
+        fs::write(&output, b"final").unwrap();
+        let path = if at_root {
+            workspace.join(filename)
+        } else {
+            attempt.join(filename)
+        };
+        fs::write(&path, b"checkpoint").unwrap();
+        let store = SqliteStore::open(&tmp.path().join("test.sqlite")).unwrap();
+        let stage = Stage::MosaicRestoration;
+        let job = Job {
+            id: "test-job".into(),
+            stage_order: StageOrder::new(vec![stage]).unwrap(),
+            source_media: SourceMedia::new(&source).unwrap(),
+            output_directory: output.parent().unwrap().into(),
+            clip_range: None,
+            private_mode: PrivateMode(false),
+        };
+        let mut params = serde_json::json!({"model_path":"sensitive-engine-option"});
+        if let Some(mode) = mode {
+            params[CHECKPOINT_PARAM] = mode.into();
+        }
+        let plan = serde_json::json!([{"stage": stage, "stage_id": "step", "engine_id":engine,
+            "artifact_name":"result.mkv", "params":params, "args":["sensitive-argument"]}]);
+        store
+            .begin_with_plan(&job, &workspace, &plan.to_string())
+            .unwrap();
+        let artifact = ValidatedArtifact::from_existing(&workspace, &path).unwrap();
+        store.commit_checkpoint(&job.id, "step", &artifact).unwrap();
+        store.finish(&job.id, JobState::Failed, &[], 0).unwrap();
+        Saved {
+            _tmp: tmp,
+            store,
+            root,
+            path,
+            source,
+            output,
+        }
+    }
+
+    #[test]
+    fn retained_formats_survive_history_and_delete_only_the_selected_file() {
+        let legacy = format!("checkpoint-{}.mkv", Uuid::new_v4());
+        for (engine, mode, name, root_level) in [
+            (
+                "upscale-tspan",
+                Some("near_lossless_nvenc"),
+                "result.mp4",
+                false,
+            ),
+            (MOSAIC_KUKKIRI_LTX_ENGINE_ID, None, "result.mp4", false),
+            ("upscale-tspan", None, "result.mkv", false),
+            (MOSAIC_KUKKIRI_LTX_ENGINE_ID, None, "result.mkv", false),
+            (
+                "upscale-tspan",
+                Some("near_lossless_nvenc"),
+                legacy.as_str(),
+                true,
+            ),
+        ] {
+            let s = stopped(engine, mode, name, root_level);
+            let files = s.store.job_storage(&s.root).unwrap().files;
+            assert_eq!(files.len(), 1, "{engine}/{name}");
+            assert_eq!(files[0].path, s.path.canonicalize().unwrap());
+            s.store.remove_job_history(&["test-job"]).unwrap();
+            assert_eq!(s.store.job_storage(&s.root).unwrap().files, files);
+            let plan: String = s
+                .store
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT plan FROM jobs WHERE id='test-job'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert!(!plan.contains("sensitive-"));
+            s.store
+                .delete_retained_checkpoint(&s.root, &files[0])
+                .unwrap();
+            assert!(!s.path.exists());
+            assert!(s.store.checkpoints("test-job").unwrap().is_empty());
+            assert!(s.source.is_file() && s.output.is_file());
+        }
+    }
+
+    #[test]
+    fn unplanned_names_and_wrong_format_are_not_manageable() {
+        for (mode, name, root_level) in [
+            (Some("near_lossless_nvenc"), "not-result.mp4", false),
+            (Some("near_lossless_nvenc"), "result.mp4", true),
+            (None, "result.mp4", false),
+            (None, "not-result.mkv", false),
+        ] {
+            let s = stopped("upscale-tspan", mode, name, root_level);
+            assert!(s.store.job_storage(&s.root).unwrap().files.is_empty());
+            s.store.set_checkpoint_retention(7).unwrap();
+            s.store.expire_checkpoints(&s.root).unwrap();
+            assert!(s.path.is_file());
+        }
+    }
+
+    #[test]
+    fn startup_expires_mp4_and_mkv_only_when_old_and_snapshots_must_match() {
+        for (mode, name) in [
+            (None, "result.mkv"),
+            (Some("near_lossless_nvenc"), "result.mp4"),
+        ] {
+            let s = stopped("upscale-tspan", mode, name, false);
+            let file = s.store.job_storage(&s.root).unwrap().files.remove(0);
+            s.store.set_checkpoint_retention(7).unwrap();
+            s.store.expire_checkpoints(&s.root).unwrap();
+            assert!(s.path.exists());
+            let old = SystemTime::now() - Duration::from_secs(8 * 86400);
+            File::options()
+                .write(true)
+                .open(&s.path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+            assert!(s.store.delete_retained_checkpoint(&s.root, &file).is_err());
+            assert!(s.path.exists());
+            s.store.expire_checkpoints(&s.root).unwrap();
+            assert!(!s.path.exists());
+            assert!(s.store.checkpoints("test-job").unwrap().is_empty());
+            assert!(s.source.is_file() && s.output.is_file());
+        }
+    }
+
+    #[test]
+    fn scheduler_removes_only_its_db_record() {
+        let s = stopped("upscale-tspan", None, "result.mkv", false);
+        s.store.delete_checkpoint("test-job", "step").unwrap();
+        assert!(s.store.job_storage(&s.root).unwrap().files.is_empty());
+        assert!(s.path.exists());
     }
 }

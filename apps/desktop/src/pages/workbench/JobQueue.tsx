@@ -1,5 +1,5 @@
 import { stageNames, useTranslation } from "../../lib/language";
-import { isTerminalJobState } from "../../lib/jobState";
+import { canOpenJobOutput, isTerminalJobState } from "../../lib/jobState";
 import { openJobOutput } from "../../lib/tauriBridge";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Button } from "@astryxdesign/core/Button";
@@ -254,7 +254,7 @@ export function JobQueue({
                         <StackItem size="fill" style={{ minWidth: 0, flexBasis: "12rem" }}>
                           <Text type="supporting" color="secondary">{artifact.path}</Text>
                         </StackItem>
-                        {job.state === "completed" && <OutputActions jobId={job.id} index={index} />}
+                        {canOpenJobOutput(job) && <OutputActions jobId={job.id} index={index} />}
                       </HStack>
                     ))}
                     <Divider />
@@ -291,7 +291,7 @@ export function JobQueue({
                   endContent={
                     <HStack gap={2} vAlign="center" wrap="wrap">
                       {entry.privateMode && <Badge label={t("private")} variant="purple" />}
-                      {entry.completed && <OutputActions jobId={entry.jobId} index={entry.index} />}
+                      {entry.canOpen && <OutputActions jobId={entry.jobId} index={entry.index} />}
                     </HStack>
                   }
                 />

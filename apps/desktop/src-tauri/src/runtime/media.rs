@@ -8,6 +8,7 @@ use base64::Engine as _;
 use hinomo_core::domain::{
     recommended_params, ClipRange, HardwareTier, PreviewSample, PrivateMode, SourceMedia,
 };
+use hinomo_runtime::persistence::CheckpointFile;
 use hinomo_runtime::pipeline::{
     PipelineError, PreviewStagesRequest, VideoStageSpec, WatermarkLamaParams,
     MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, MOSAIC_KUKKIRI_LTX_ENGINE_ID,
@@ -18,6 +19,7 @@ use hinomo_runtime::pipeline::{
 use hinomo_runtime::supervisor::detect_hardware_tier as runtime_detect_hardware_tier;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 fn hardware_tier_key(tier: HardwareTier) -> &'static str {
     match tier {
@@ -91,18 +93,31 @@ impl AppRuntime {
     }
 
     pub async fn probe_media(&self, path: PathBuf) -> Result<ProbeMediaResponse, String> {
-        self.probe_with_frame(path, false).await
+        self.probe_with_frame(move || Ok(path.clone()), false).await
     }
 
-    pub(crate) async fn probe_with_frame(
+    pub async fn probe_checkpoint(
+        self: &Arc<Self>,
+        file: CheckpointFile,
+    ) -> Result<ProbeMediaResponse, String> {
+        let runtime = Arc::clone(self);
+        self.probe_with_frame(
+            move || runtime.resolve_checkpoint(&file).map(|f| f.path),
+            true,
+        )
+        .await
+    }
+
+    async fn probe_with_frame(
         &self,
-        path: PathBuf,
+        resolve: impl Fn() -> Result<PathBuf, String> + Send + 'static,
         from_start: bool,
     ) -> Result<ProbeMediaResponse, String> {
         let work = self.begin_protected_work()?;
         let tools = self.current_media_tools();
         tokio::task::spawn_blocking(move || {
             let _work = work;
+            let path = resolve()?;
             let media_info = tools.probe(&path).map_err(|error| error.to_string())?;
             let duration_ms = (media_info.duration_seconds * 1000.0).floor() as u64;
             let preview_timestamp_ms = if from_start {
@@ -111,7 +126,7 @@ impl AppRuntime {
                 (duration_ms / 2).min(1000)
             };
             let png = tools
-                .extract_frame_png(&path, preview_timestamp_ms)
+                .extract_frame_png(&resolve()?, preview_timestamp_ms)
                 .map_err(|error| error.to_string())?;
             Ok(ProbeMediaResponse {
                 path,
@@ -129,12 +144,33 @@ impl AppRuntime {
         path: PathBuf,
         timestamp_ms: u64,
     ) -> Result<FrameResponse, String> {
+        self.extract_frame(move || Ok(path), timestamp_ms).await
+    }
+
+    pub async fn extract_checkpoint_frame(
+        self: &Arc<Self>,
+        file: CheckpointFile,
+        timestamp_ms: u64,
+    ) -> Result<FrameResponse, String> {
+        let runtime = Arc::clone(self);
+        self.extract_frame(
+            move || runtime.resolve_checkpoint(&file).map(|f| f.path),
+            timestamp_ms,
+        )
+        .await
+    }
+
+    async fn extract_frame(
+        &self,
+        resolve: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
+        timestamp_ms: u64,
+    ) -> Result<FrameResponse, String> {
         let work = self.begin_protected_work()?;
         let tools = self.current_media_tools();
         tokio::task::spawn_blocking(move || {
             let _work = work;
             let png = tools
-                .extract_frame_png(&path, timestamp_ms)
+                .extract_frame_png(&resolve()?, timestamp_ms)
                 .map_err(|error| error.to_string())?;
             Ok(FrameResponse {
                 timestamp_ms,

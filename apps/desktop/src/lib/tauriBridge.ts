@@ -332,11 +332,17 @@ export const readCheckpointPlayback = (session: string) =>
 export const stopCheckpointPlayback = (session: string) =>
   invoke<void>("stop_checkpoint_playback", { session });
 
-export async function probeMedia(path: string, fromStart = false): Promise<ProbeMediaResponse> {
+export const probeCheckpoint = (file: CheckpointFile) =>
+  invoke<ProbeMediaResponse>("probe_checkpoint", { file });
+
+export const extractCheckpointFrame = (file: CheckpointFile, timestampMs: number) =>
+  invoke<FrameResponse>("extract_checkpoint_frame", { file, timestampMs });
+
+export async function probeMedia(path: string): Promise<ProbeMediaResponse> {
   if (!isTauriRuntime()) {
     requireTauri("Media probing");
   }
-  return invoke<ProbeMediaResponse>("probe_media", { path, fromStart });
+  return invoke<ProbeMediaResponse>("probe_media", { path });
 }
 
 export async function extractPreviewFrame(

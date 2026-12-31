@@ -221,6 +221,89 @@ async fn probe_and_frame_extraction_return_png_data_url_without_disk_cache() {
     assert_eq!(runtime.sqlite_job_count().unwrap(), 0);
 }
 
+#[tokio::test]
+async fn checkpoint_probe_and_still_require_the_same_current_snapshot_as_playback() {
+    use hinomo_core::{
+        domain::{Job, StageOrder},
+        job::JobState,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(test_runtime(tmp.path()));
+    let source = tmp.path().join("source.mp4");
+    fs::write(&source, b"source").unwrap();
+    let workspace = runtime
+        .data_dir
+        .join("work")
+        .join(Uuid::new_v4().to_string());
+    let attempt = workspace.join(Uuid::new_v4().to_string());
+    fs::create_dir_all(&attempt).unwrap();
+    let video = attempt.join("result.mp4");
+    let has_tools = ffmpeg_available();
+    if has_tools {
+        make_test_video(&video, 1);
+    } else {
+        fs::write(&video, b"checkpoint").unwrap();
+    }
+    let stage = Stage::MosaicRestoration;
+    let job = Job {
+        id: "preview-fixture".into(),
+        source_media: SourceMedia::new(source).unwrap(),
+        clip_range: None,
+        stage_order: StageOrder::new(vec![stage]).unwrap(),
+        output_directory: tmp.path().join("output"),
+        private_mode: PrivateMode(false),
+    };
+    let plan = serde_json::json!([{"stage":stage,"stage_id":"step","artifact_name":"result.mkv","engine_id":MOSAIC_KUKKIRI_LTX_ENGINE_ID}]);
+    runtime
+        .sqlite
+        .begin_with_plan(&job, &workspace, &plan.to_string())
+        .unwrap();
+    let db = rusqlite::Connection::open(runtime.data_dir.join("hinomo.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO checkpoints(job_id,stage_id,path) VALUES(?1,'step',?2)",
+        rusqlite::params![job.id, video.to_str().unwrap()],
+    )
+    .unwrap();
+    runtime
+        .sqlite
+        .finish(&job.id, JobState::Failed, &[], 0)
+        .unwrap();
+    let snap = runtime.job_storage().unwrap().files.remove(0);
+    if has_tools {
+        let probe = runtime.probe_checkpoint(snap.clone()).await.unwrap();
+        assert_eq!(probe.preview_timestamp_ms, 0);
+        assert!(probe
+            .preview_frame_data_url
+            .starts_with("data:image/png;base64,"));
+        let frame = runtime
+            .extract_checkpoint_frame(snap.clone(), 200)
+            .await
+            .unwrap();
+        assert_eq!(frame.timestamp_ms, 200);
+        assert!(frame.data_url.starts_with("data:image/png;base64,"));
+    }
+    fs::write(&video, b"changed").unwrap();
+    for file in [
+        snap.clone(),
+        hinomo_runtime::persistence::CheckpointFile {
+            path: job.source_media.path().into(),
+            ..snap
+        },
+    ] {
+        assert_eq!(
+            runtime.probe_checkpoint(file.clone()).await.unwrap_err(),
+            "Checkpoint changed or unavailable"
+        );
+        assert_eq!(
+            runtime
+                .extract_checkpoint_frame(file, 200)
+                .await
+                .unwrap_err(),
+            "Checkpoint changed or unavailable"
+        );
+    }
+}
+
 fn python_for_tests() -> PathBuf {
     env::var_os("HINOMO_PYTHON")
         .map(PathBuf::from)
@@ -1122,6 +1205,14 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
         .outputs
         .iter()
         .all(|a| a.path.components().count() == 1));
+    for folder in [false, true] {
+        assert_eq!(
+            runtime
+                .open_job_output(&event.job_id, 0, folder)
+                .unwrap_err(),
+            "Private output location is hidden"
+        );
+    }
     let output = |ext: &str| {
         root.path().join("media").join(
             &event

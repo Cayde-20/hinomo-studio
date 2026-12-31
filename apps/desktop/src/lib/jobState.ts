@@ -16,6 +16,10 @@ export function trackQueue(prev: Queue | null, ids: string[], failed = false): Q
 
 const INITIAL_RUNNING_PHASES = new Set(["queued", "resuming"]);
 
+export function canOpenJobOutput(job: Pick<JobSummary, "state" | "output_directory">): boolean {
+  return job.state === "completed" && job.output_directory !== "";
+}
+
 export function isTerminalJobState(state: string): boolean {
   return TERMINAL_JOB_STATES.has(state);
 }

@@ -87,7 +87,7 @@ After a regular job fails or is interrupted, select **Preview** on a saved stage
 
 Playback is silent and limited to 1,024 pixels on the longer side. Pause to load the frame at the saved resolution. Preview leaves the intermediate file unchanged. To keep a copy, use **Open folder** and copy the file outside the workspace.
 
-- **Delete file** permanently removes the confirmed intermediate file. The source, final outputs and job history remain. Resuming starts from the first missing stage.
+- **Delete file** permanently removes the confirmed intermediate file. The source, final outputs and job history remain. Resume continues after the latest valid video checkpoint, or from the beginning if none remains. Earlier checkpoints may already have been removed once a later stage succeeded.
 - **Intermediate files** shows individual sizes and the total, with a bulk delete option for the listed files. Active jobs and private sessions are excluded.
 - **Auto-delete on startup** defaults to **Keep indefinitely**. Choose 7 or 30 days to clear eligible files on subsequent launches based on their last modification time. This also applies to existing files.
 
@@ -97,7 +97,7 @@ Playback is silent and limited to 1,024 pixels on the longer side. Pause to load
 - The **trash** button next to Refresh clears completed, failed, interrupted and cancelled jobs after confirmation. Running and queued jobs stay in the queue. Clearing all history always requires confirmation.
 - For both individual and bulk removal, the dialog shows the count and size of linked intermediate files, if any. It keeps them by default. **Also delete intermediate files** permanently deletes only files linked to the selected jobs. Files kept from previous history removals remain available in **Intermediate files**.
 - Removing history disables resume and removes the corresponding entries from **Output Artifacts**. Source and output files stay on disk.
-- Use **Open File** to open a completed video or subtitle in the default app, or **Open Folder** to see its location. Both actions are available in **Job Queue** and **Output Artifacts**.
+- Use **Open File** to open a completed video or subtitle in the default app, or **Open Folder** to see its location. Both actions are available in **Job Queue** and **Output Artifacts**, except when private recovery hides the destination.
 
 ## Architecture
 
