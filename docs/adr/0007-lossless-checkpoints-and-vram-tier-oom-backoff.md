@@ -1,6 +1,14 @@
-# 무손실 Checkpoint·오디오 패스스루 및 VRAM 티어별 OOM 자동 완화
+# Checkpoint·오디오 패스스루 및 VRAM 티어별 OOM 자동 완화
 
-다단계 오프라인 파이프라인에서 **Stage** 간 반복 재인코딩으로 인한 세대 화질 열화를 막기 위해 **Checkpoint** 중간 영상은 무손실/준무손실 포맷(예: FFV1)을 사용하고, 최종 **Output Artifact**만 NVENC H.265 기본(AV1·H.264 선택)으로 인코딩하며 원본 오디오는 무손실 패스스루한다. 또한 실행 전 GPU 메모리를 감지해 **Hardware Tier**(8/12/16/24GB+)별 안전 프리셋(FP8·GGUF·BlockSwap·VAE Tiling)을 자동 적용하고, 실행 중 OOM이 발생하면 타일 크기·배치를 한 단계 낮춰 1회 자동 재시도한다.
+데스크톱 UI의 신규 설정 기본값은 경량 H.264(`near_lossless_nvenc`)다. Rust 요청에서 체크포인트 모드를 생략하면 기존 작업과의 호환을 위해 `LosslessFfv1`(`lossless_ffv1`)을 사용한다.
+
+kukkiri는 두 모드 모두 자체 MP4를 유지한다. CLI가 생성한 `restored.mp4`는 전체 영상을 디코딩해 검증하고 재인코딩 없이 사용한다. 프라이빗 작업은 최종 출력이 성공할 때까지 복원본을 보존한다. 다른 엔진은 경량 모드에서 H.264 MP4(libx264, CRF 14, fast, yuv420p)를 직접 기록하고 무손실 모드에서 FFV1 MKV를 기록한다.
+
+마지막 비디오 단계가 kukkiri이고 입력과 출력이 모두 MP4일 때, 입력 영상 코덱이 선택한 최종 코덱과 같고 픽셀 형식이 `yuv420p`이면 영상 스트림을 복사한다(`-c:v copy`). 입력은 FFprobe의 `format_name`에 `mp4`가 포함되고 `major_brand`가 지원하는 MP4 브랜드일 때만 인정한다. QuickTime MOV 등 그 외의 경우는 선택한 코덱으로 NVENC 인코딩한다(기본 HEVC, 선택 AV1·H.264).
+
+최종 MP4의 오디오는 영상 처리 방식과 별도로 결정한다. 모든 원본 오디오 트랙이 AAC, MP3, AC3, EAC3, ALAC, Opus, FLAC, MP2 중 하나이면 무손실 복사한다. WMA 등 비호환 트랙이 하나라도 있으면 모든 오디오 트랙을 AAC 256 kbps로 변환한다. 재개 시에도 원본을 다시 검사한다.
+
+실행 전 GPU 메모리를 감지해 **Hardware Tier**(8/12/16/24GB+)별 안전 프리셋(FP8·GGUF·BlockSwap·VAE Tiling)을 자동 적용하고, 실행 중 OOM이 발생하면 타일 크기·배치를 한 단계 낮춰 1회 자동 재시도한다.
 
 ## Considered Options
 
@@ -9,5 +17,5 @@
 
 ## Consequences
 
-- 무손실 **Checkpoint**는 임시 디스크 사용량이 크므로 **Job** 시작 전 여유 디스크 용량 사전 검증과 완료/취소 시 즉각 정리가 필수다.
+- 다음 단계의 체크포인트가 완료되면 이전 단계의 체크포인트를 정리하고 재개에 필요한 최신 결과를 유지한다. FFV1은 임시 디스크 사용량이 크므로 작업 전 여유 공간을 확인한다.
 - 자동 완화 재시도로 실행된 **Stage**는 최종 리포트에 적용된 타일/양자화 변경 내역을 투명하게 기록해야 한다.

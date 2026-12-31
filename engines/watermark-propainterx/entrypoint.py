@@ -25,7 +25,7 @@ from watermark_detect import EngineFailure, require
 
 WEIGHTS = sdk.WEIGHT_SETS["watermark-propainterx"]
 BASE_URL = "https://github.com/sczhou/ProPainter/releases/download/v0.1.0/"
-CODECS = {".mkv": "ffv1", ".mp4": "libx264rgb"}
+CODECS = {".mkv": "ffv1", ".mp4": "libx264"}
 
 
 def parse_request(spec):
@@ -243,10 +243,16 @@ def encode(session, path, output, clip, p, model, detector):
         codec = CODECS[output.suffix.lower()]
         with av.open(str(output), "w") as sink:
             video = sink.add_stream(codec, rate=rate)
-            video.width, video.height = stream.width, stream.height
-            video.pix_fmt = "bgr0" if codec == "ffv1" else "rgb24"
-            if codec == "libx264rgb":
-                video.options = {"crf": "0"}
+            width, height = stream.codec_context.width, stream.codec_context.height
+            context = video.codec_context
+            if codec == "ffv1":
+                context.pix_fmt = "bgr0"
+                context.options = {"level": "3", "slicecrc": "1"}
+            else:
+                width, height = width - width % 2, height - height % 2
+                context.pix_fmt = "yuv420p"
+                context.options = {"crf": "14", "preset": "fast"}
+            context.width, context.height = width, height
             video.time_base = Fraction(1, rate)
             frames = masked_frames(session, source, stream, clip, p, detector)
             done = 0
@@ -254,7 +260,7 @@ def encode(session, path, output, clip, p, model, detector):
                 inpaint(session, batch, p, model, output.parent)
                 for rgb, _ in batch:
                     check_cancel(session)
-                    frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
+                    frame = av.VideoFrame.from_ndarray(rgb[:height, :width], format="rgb24")
                     frame.pts, frame.time_base = done, Fraction(1, rate)
                     for packet in video.encode(frame):
                         sink.mux(packet)

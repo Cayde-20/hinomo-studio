@@ -8,10 +8,12 @@ import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every n
 
 import collections  # noqa: E402
 import cli_progress  # noqa: E402
+import kukkiri_output  # noqa: E402
 import importlib.util  # noqa: E402
 import math  # noqa: E402
 import os  # noqa: E402
 import subprocess  # noqa: E402
+import shutil  # noqa: E402
 import tempfile  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
@@ -139,7 +141,7 @@ def configure_video_stream(sink, codec, width, height, rate):
         context.options = {"level": "3", "slicecrc": "1"}
     else:
         context.pix_fmt = "yuv420p"
-        context.options = {"crf": "18", "preset": "medium"}
+        context.options = {"crf": "14", "preset": "fast"}
     time_base = Fraction(rate.denominator, rate.numerator)
     context.time_base = time_base
     return video, context, time_base
@@ -284,6 +286,18 @@ def _trim_for_cli(session, source_path, destination, clip_range, av):
     return _prepare_nvdec_input(session, source_path, destination, clip_range, av)
 
 
+def _finish_result(session, tmp_out, output, av, *, expected_duration_s, retain_restored=False):
+    try:
+        if not kukkiri_output.validate_video(tmp_out, av, session.cancelled, expected_duration_s=expected_duration_s):
+            return False
+    except Exception as exc:
+        raise EngineFailure("ENGINE_CRASH", "kukkiri produced an invalid restored.mp4") from exc
+    if output.suffix.lower() != ".mp4":
+        return _transcode_result(session, tmp_out, output, av)
+    kukkiri_output.publish_mp4(tmp_out, output, retain_restored)
+    return True
+
+
 def _transcode_result(session, restored_path, output_path, av):
     codec = CODECS[output_path.suffix.lower()]
     try:
@@ -345,8 +359,9 @@ def run_kukkiri_cli(session, request, modules):
     output.parent.mkdir(parents=True, exist_ok=True)
     session.progress(0, 100, "preparing kukkiri")
 
-    with tempfile.TemporaryDirectory(prefix=".kukkiri-", dir=str(output.parent)) as tmp_name:
-        tmp_dir = Path(tmp_name)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=".kukkiri-", dir=str(output.parent)))
+    completed = False
+    try:
         cli_input = request["source"]
         if request["clip_range"] is not None or needs_nvdec_transcode(request["source"], av):
             prepared = tmp_dir / "nvdec_input.mp4"
@@ -374,6 +389,7 @@ def run_kukkiri_cli(session, request, modules):
 
         with av.open(str(cli_input)) as container:
             stream = container.streams.video[0]
+            expected_duration_s = kukkiri_output.video_duration_s(container, stream)
             frames = estimate_total(container, stream, stream.average_rate or Fraction(24, 1), None)
 
         tail = collections.deque(maxlen=64)
@@ -438,7 +454,12 @@ def run_kukkiri_cli(session, request, modules):
                 )
             raise EngineFailure("ENGINE_CRASH", "kukkiri CLI produced no output video")
 
-        return _transcode_result(session, tmp_out, output, av)
+        completed = _finish_result(session, tmp_out, output, av, expected_duration_s=expected_duration_s,
+                                   retain_restored=request["private"])
+        return completed
+    finally:
+        if not request["private"] and (completed or output.suffix.lower() == ".mkv"):
+            shutil.rmtree(tmp_dir)
 
 
 def run(session, request):
@@ -455,6 +476,8 @@ def run(session, request):
     if not finished:
         session.emit("cancelled")
         return 0
+    if not request["dry_run"] and request["output"].suffix.lower() == ".mp4":
+        session.progress(100, 100, "restore complete")
     session.result(request["output"])
     return 0
 

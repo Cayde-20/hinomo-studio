@@ -844,6 +844,45 @@ fn private_recovery_fixture() -> (tempfile::TempDir, PathBuf) {
     (root, session)
 }
 
+#[test]
+fn private_recovery_label_uses_only_known_stored_mosaic_engine_ids() {
+    let (root, dir) = private_recovery_fixture();
+    let runtime = test_runtime(root.path());
+    let path = dir.join("recovery-meta.json");
+    let base: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for (final_id, mosaic_id, expected) in [
+        (None, None, None),
+        (Some("unknown"), None, None),
+        (
+            Some(MOSAIC_KUKKIRI_LTX_ENGINE_ID),
+            None,
+            Some("kiyo-ltx-v1.2"),
+        ),
+        (
+            Some(MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID),
+            None,
+            Some("kiyo-v4"),
+        ),
+        (
+            Some(UPSCALE_TSPAN_ENGINE_ID),
+            Some(MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID),
+            Some("kiyo-v4"),
+        ),
+    ] {
+        let mut meta = base.clone();
+        if let Some(id) = final_id {
+            meta["final_video_engine_id"] = id.into();
+        }
+        if let Some(id) = mosaic_id {
+            meta["mosaic_engine_id"] = id.into();
+        }
+        fs::write(&path, meta.to_string()).unwrap();
+        let sessions = runtime.list_recoverable_private_sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].model_label.as_deref(), expected);
+    }
+}
+
 fn compile_test_ffprobe(dir: &Path, program: &str) {
     let stub = dir.join("ffprobe.rs");
     fs::write(&stub, program).unwrap();
@@ -1010,6 +1049,8 @@ async fn private_compound_retry_preserves_contract_and_uses_original_folder() {
     let meta: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.join("recovery-meta.json")).unwrap()).unwrap();
     assert_eq!(meta["final_codec"], "h264");
+    assert_eq!(meta["final_video_engine_id"], UPSCALE_TSPAN_ENGINE_ID);
+    assert_eq!(meta["mosaic_engine_id"], MOSAIC_KUKKIRI_LTX_ENGINE_ID);
     assert_eq!(meta["expected_stage_count"], 3);
     assert_eq!(meta["completed_stage_count"], 3);
     assert!(meta["final_video_artifact"]
@@ -1027,8 +1068,13 @@ async fn private_compound_retry_preserves_contract_and_uses_original_folder() {
         r#"
 import sys, subprocess
 args = sys.argv[1:]
+if "-xerror" in args:
+    sys.exit(subprocess.call(["ffmpeg", *args]))
 assert float(args[args.index("-ss")+1]) == 0.5 and float(args[args.index("-t")+1]) == 1
 args[args.index("h264_nvenc")] = "libx264"
+i = args.index("-rc")
+assert args[i:i+6] == ["-rc","vbr","-cq","19","-b:v","0"]
+del args[i:i+6]
 sys.exit(subprocess.call(["ffmpeg", *args]))
 "#,
     )
@@ -1126,12 +1172,31 @@ async fn failed_private_encode(
         .unwrap()
         .success());
     let mut runtime = test_runtime(root.path());
-    runtime.set_media_tools(MediaTools::new(
-        root.path().join("missing-encoder"),
-        "ffprobe",
-    ));
+    #[cfg(windows)]
+    let encoder = {
+        let file = root.path().join("fail-encode.cmd");
+        fs::write(
+            &file,
+            "@echo off\r\nif not \"%~3\"==\"-xerror\" exit /b 1\r\nffmpeg %*\r\n",
+        )
+        .unwrap();
+        file
+    };
+    #[cfg(unix)]
+    let encoder = {
+        use std::os::unix::fs::PermissionsExt;
+        let file = root.path().join("fail-encode");
+        fs::write(
+            &file,
+            "#!/bin/sh\n[ \"$3\" = -xerror ] || exit 1\nexec ffmpeg \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        file
+    };
+    runtime.set_media_tools(MediaTools::new(encoder, "ffprobe"));
     let script = r#"
-import sys, shutil, subprocess
+import sys, subprocess
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import hinomo_ipc
@@ -1139,11 +1204,9 @@ session = hinomo_ipc.EngineSession()
 spec = session.receive_run()
 session.emit('ready')
 out = Path(spec['output_path'])
-work = out.parent / ".kukkiri-ltx-job"
-work.mkdir()
+assert out.suffix == ".mp4"
 assert (out.parent.parent / "recovery-meta.json").is_file()
-subprocess.run(["ffmpeg","-v","error","-i",spec["source_media"],"-an","-c:v","libx264",str(work/"restored.mp4")],check=True)
-subprocess.run(["ffmpeg","-v","error","-ss","0.5","-t","1","-i",spec["source_media"],"-an","-c:v","ffv1",str(out)], check=True)
+subprocess.run(["ffmpeg","-v","error","-ss","0.5","-t","1","-i",spec["source_media"],"-an","-c:v","libx264",str(out)], check=True)
 session.result(str(out))
 "#;
     runtime.engine_command_overrides.insert(
@@ -1233,6 +1296,9 @@ async fn private_missing_audio_retains_restored_video_for_encode_only_retry() {
 
 #[cfg(windows)]
 async fn verify_private_audio_recovery(drop_audio: bool) {
+    if !lama_deps_available() {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("private-original.mkv");
     assert!(hinomo_core::background_command("ffmpeg")
@@ -1284,12 +1350,25 @@ async fn verify_private_audio_recovery(drop_audio: bool) {
             "clip_range":{"start_ms":500,"end_ms":1500}, "has_audio":true
         }).to_string()).unwrap();
     let mut runtime = test_runtime(root.path());
-    let script = r#"
+    fs::write(
+        root.path().join("kukkiri.py"),
+        r#"
 import sys, shutil
 from pathlib import Path
+assert sys.argv[1] == "restore"
+out = Path(sys.argv[sys.argv.index("-o")+1])
+assert Path(sys.argv[2]).samefile(out.parent / "nvdec_input.mp4")
+shutil.copyfile(sys.argv[2], out)
+shutil.rmtree(out.parent / "restored.mp4.kukkiri-job")
+"#,
+    )
+    .unwrap();
+    let script = r#"
+import sys
+from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-import hinomo_ipc
-session = hinomo_ipc.EngineSession()
+import entrypoint
+session = entrypoint.hinomo_ipc.EngineSession()
 spec = session.receive_run()
 session.emit('ready')
 params = spec['params']
@@ -1298,22 +1377,20 @@ job = Path(params['resume_job_dir'])
 assert (job / 'part001.hevc').read_bytes() == b'data'
 assert Path(spec['source_media']).name == 'private-original.mkv'
 assert spec['clip_range'] == {'start_ms':500,'end_ms':1500}
-import subprocess
-restored = job.parent / "restored.mp4"
-shutil.copyfile(job.parent / "nvdec_input.mp4", restored)
-shutil.rmtree(job)
-subprocess.run(["ffmpeg","-v","error","-i",str(restored),"-c:v","ffv1",spec["output_path"]],check=True)
-session.result(spec['output_path'])
+assert Path(spec['output_path']).suffix == ".mp4"
+sys.exit(entrypoint.run(session, entrypoint.parse_request(spec)))
 "#;
     runtime.engine_command_overrides.insert(
         MOSAIC_KUKKIRI_LTX_ENGINE_ID.into(),
         EngineCommand {
-            env: Default::default(),
+            env: [("PYTHONPATH".into(), root.path().into())].into(),
             program: python_for_tests(),
             args: vec![
                 "-c".into(),
                 script.into(),
-                test_engines_dir().join("sdk").into_os_string(),
+                test_engines_dir()
+                    .join(MOSAIC_KUKKIRI_LTX_ENGINE_ID)
+                    .into_os_string(),
             ],
         },
     );
@@ -1325,9 +1402,14 @@ session.result(spec['output_path'])
 import sys, subprocess
 from pathlib import Path
 args = sys.argv[1:]
+if "-xerror" in args:
+    sys.exit(subprocess.call(["ffmpeg", *args]))
 assert Path(args[args.index("-ss")+5]).name == "private-original.mkv", args
 assert float(args[args.index("-ss")+1]) == 0.5 and float(args[args.index("-t")+1]) == 1
 args[args.index("hevc_nvenc")] = "libx265"
+i = args.index("-rc")
+assert args[i:i+6] == ["-rc","vbr","-cq","20","-b:v","0"]
+del args[i:i+6]
 args[-1:-1] = ["-x265-params","pools=1:frame-threads=1:log-level=error"]
 if Path(__file__).with_suffix(".drop").exists():
     args.insert(-1, "-an")
@@ -2292,7 +2374,7 @@ async fn resume_job_skips_completed_stage_one_and_drains_progress() {
 }
 #[tokio::test]
 async fn resume_reuses_nvenc_checkpoint() {
-    verify_resume_checkpoint(CheckpointMode::NearLosslessNvenc, "hevc").await;
+    verify_resume_checkpoint(CheckpointMode::NearLosslessNvenc, "h264").await;
 }
 
 async fn verify_resume_checkpoint(checkpoint_mode: CheckpointMode, codec: &str) {
@@ -4264,7 +4346,7 @@ fn m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size() {
     );
     assert_eq!(
         specs_3b[1].artifact_name,
-        Some(PathBuf::from("mosaic-kukkiri-kiyo-ltx-v12.mkv"))
+        Some(PathBuf::from("mosaic-kukkiri-kiyo-ltx-v12.mp4"))
     );
     assert_eq!(specs_3b[1].params["model"], "kiyo-ltx-v1.2");
     assert_eq!(specs_3b[1].params["skip_check"], true);

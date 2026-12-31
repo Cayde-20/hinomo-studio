@@ -201,6 +201,7 @@ async fn lama_ffv1_to_nvenc_with_clip_range_audio_and_private_mode() {
             &ArtifactExpectation {
                 dimensions: Some((320, 240)),
                 video_codec: Some("hevc".into()),
+                allowed_video_codecs: None,
                 audio_codecs: Some(vec!["aac".into()]),
                 duration_ms: Some((1500, 300)),
             },

@@ -27,6 +27,8 @@ pub enum SchedulerError {
     Cancelled,
     #[error("Engine Stage failed")]
     StageFailed,
+    #[error("FFmpeg final output failed ({0})")]
+    FinalOutputFailed(String),
     #[error("GPU ownership could not be safely released")]
     GpuUnavailable,
     #[error("Job state transition rejected")]

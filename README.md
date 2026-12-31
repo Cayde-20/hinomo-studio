@@ -42,7 +42,7 @@ These screenshots show the actual frontend with simulated desktop responses. The
 | Watermark removal | Draw a mask or use ProPainterX detection and keep zones. |
 | Upscaling | Choose an engine and adjust tile size or batch settings. |
 | Subtitles and translation | Transcribe speech, translate subtitle tracks and apply a glossary. A configured local profile can retry failed remote chunks. |
-| Media pipeline | Reorder stages, select a clip and compare a 1–5 second sample. Resume from lossless FFV1 checkpoints and export with NVENC and original audio passthrough. |
+| Media pipeline | Reorder stages, select a clip, compare a 1–5 second sample and resume from a checkpoint. If kukkiri runs last and its MP4 matches the selected codec and yuv420p pixel format, the app copies the video stream. Otherwise it encodes with NVENC. Compatible audio is copied without loss. If any track is incompatible, all tracks are converted to AAC at 256 kbps. |
 | Engine settings | One-click setup suggests default paths. Choose custom locations, link existing folders and check upstream update alerts. |
 | Private mode | Keep source paths out of persistent history, require per-job approval for remote translation and recover valid sessions anonymously after a crash. |
 | Power control | Optionally sleep or shut down after the queue finishes. The default 60-second countdown is cancellable. |
@@ -50,7 +50,7 @@ These screenshots show the actual frontend with simulated desktop responses. The
 
 ## Quick Start (Portable ZIP)
 
-Use Windows 11 x64 with an NVIDIA CUDA GPU and driver and Microsoft Edge WebView2 Runtime. Video export requires NVENC support in both the GPU and FFmpeg, and GPU detection uses `nvidia-smi`. If `ffmpeg` and `ffprobe` are not on PATH yet, click **Install FFmpeg** in the top banner or Engine Settings after launching the app to download and verify them automatically. Automatic installation saves both tools to `<data_dir>/tools/ffmpeg/bin` in the app data folder. For manual setup, put both `ffmpeg.exe` and `ffprobe.exe` there or add their folder to `PATH`.
+Use Windows 11 x64 with an NVIDIA CUDA GPU and driver and Microsoft Edge WebView2 Runtime. Video re-encoding requires NVENC support in both the GPU and FFmpeg, and GPU detection uses `nvidia-smi`. If `ffmpeg` and `ffprobe` are not on PATH yet, click **Install FFmpeg** in the top banner or Engine Settings after launching the app to download and verify them automatically. Automatic installation saves both tools to `<data_dir>/tools/ffmpeg/bin` in the app data folder. For manual setup, put both `ffmpeg.exe` and `ffprobe.exe` there or add their folder to `PATH`.
 
 **Upgrading from v1.2.3 or earlier?** Close Hinomo and install v1.3.0 manually once. Extract it into a new folder and keep your existing data. Starting with v1.3.0, the portable app can install later signed releases from the update banner.
 
@@ -212,7 +212,7 @@ Hinomo Studio/
 | `apps/desktop/` | React and Astryx views, translations, preferences and preset selection. The TypeScript bridge sends commands and subscribes to events. |
 | `apps/desktop/src-tauri/` | Tauri entry point and asynchronous commands. AppRuntime resolves paths, initializes shared state and connects the frontend to the Rust crates. |
 | `crates/core/` | Pure rules for jobs, time ranges, stage order, hardware tiers, IPC messages and translation fallback. Independent of Tauri, databases and GPU drivers. |
-| `crates/media/` | FFprobe metadata, frame timing, FFV1 intermediates, NVENC encoding and audio stream copying. |
+| `crates/media/` | FFprobe metadata, frame timing, checkpoint validation, video stream copying or NVENC encoding, and audio copying or AAC conversion. |
 | `crates/runtime/` | Queues and GPU admission, subprocess supervision, isolated installs, SQLite persistence, keyring access, private sessions and power actions. |
 | `engines/` | Each of the 11 adapters has an entrypoint.py and a pyproject.toml. LaMa also ships uv.lock. The installer builds a separate environment per engine. |
 | `engines/sdk/` | Shared Python message handling, watermark detection, SeedVR2 execution and the weight checksum manifest. |
@@ -305,11 +305,11 @@ Run the [packaging script](scripts/package-portable-zip.ps1) from the repository
 powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 ```
 
-The script remaps build paths, scans for local paths and account names, checks the 34-file allowlist, extracts the archive and verifies SHA-256. Release maintainers can pass `-SigningKeyPath` to generate and verify `update-manifest.json` and `update-manifest.json.sig` alongside the ZIP and checksum. Keep the private key outside the repository and release directory.
+The script remaps build paths, scans for local paths and account names, checks the 35-file allowlist, extracts the archive and verifies SHA-256. Release maintainers can pass `-SigningKeyPath` to generate and verify `update-manifest.json` and `update-manifest.json.sig` alongside the ZIP and checksum. Keep the private key outside the repository and release directory.
 
 ## Verification Scope & Platform Support
 
-The automated suite covers 49 Node tests (`npm test`), 32 Python SDK tests (`test_*.py`) and 318 Windows Rust tests. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` runs 295 Rust tests without a GPU. The optional `verify-portable-zip` job checks the release archive. The optional `verify-real-gpu` job runs 22 NVENC tests and one LaMa CUDA end-to-end test.
+The automated suite covers 54 Node tests (`npm test`), 32 Python SDK tests (`test_*.py`) and 347 Windows Rust tests. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` runs 323 Rust tests without a GPU. The optional `verify-portable-zip` job checks the release archive. The optional `verify-real-gpu` job runs 23 NVENC tests and one LaMa CUDA end-to-end test.
 
 The runtime notice check compares all 215 external Windows Rust crates with the license inventory. See the release notes for measured results and the limits of the verification.
 

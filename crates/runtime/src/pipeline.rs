@@ -32,8 +32,7 @@ pub(crate) const CHECKPOINT_PARAM: &str = "_hinomo_checkpoint_mode";
 
 impl JobRequest {
     pub fn set_checkpoint_mode(&mut self, mode: CheckpointMode) {
-        let intermediate = self.stages.len().saturating_sub(1);
-        for stage in &mut self.stages[..intermediate] {
+        for stage in &mut self.stages {
             match mode {
                 CheckpointMode::LosslessFfv1 => {
                     stage.params.remove(CHECKPOINT_PARAM);
@@ -59,6 +58,39 @@ pub const WATERMARK_LAMA_ENGINE_ID: &str = "watermark-lama";
 pub const WATERMARK_DIFFUERASER_ENGINE_ID: &str = "watermark-diffueraser";
 pub const MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID: &str = "mosaic-kukkiri-kiyo-v4";
 pub const MOSAIC_KUKKIRI_LTX_ENGINE_ID: &str = "mosaic-kukkiri-kiyo-ltx-v12";
+
+pub(crate) fn is_kukkiri(engine_id: &str) -> bool {
+    matches!(
+        engine_id,
+        MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID | MOSAIC_KUKKIRI_LTX_ENGINE_ID
+    )
+}
+
+pub(crate) fn video_output(
+    engine_id: &str,
+    mode: CheckpointMode,
+    mut path: PathBuf,
+    validation: ArtifactValidation,
+) -> (PathBuf, ArtifactValidation) {
+    let kukkiri = is_kukkiri(engine_id);
+    if !kukkiri && mode == CheckpointMode::LosslessFfv1 {
+        return (path, validation);
+    }
+    path.set_extension("mp4");
+    let mut expected = match validation {
+        ArtifactValidation::Media(expected) => expected,
+        ArtifactValidation::NonEmptyFile => ArtifactExpectation::default(),
+    };
+    if kukkiri {
+        expected.video_codec = None;
+        expected.allowed_video_codecs = Some(vec!["h264".into(), "hevc".into(), "av1".into()]);
+    } else {
+        expected.video_codec = Some("h264".into());
+        expected.allowed_video_codecs = None;
+    }
+    (path, ArtifactValidation::Media(expected))
+}
+
 pub const UPSCALE_TSPAN_ENGINE_ID: &str = "upscale-tspan";
 pub const UPSCALE_SEEDVR2_3B_ENGINE_ID: &str = "upscale-seedvr2-3b";
 pub const UPSCALE_SEEDVR2_7B_ENGINE_ID: &str = "upscale-seedvr2-7b";
@@ -647,32 +679,24 @@ impl VideoStageSpec {
         engine_command: EngineCommand,
         params: MosaicKukkiriParams,
     ) -> Result<Self, PipelineError> {
-        Ok(Self {
-            stage: Stage::MosaicRestoration,
-            engine_id: MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID.into(),
+        Ok(Self::custom(
+            Stage::MosaicRestoration,
+            MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID,
             engine_command,
-            params: params.to_ipc_params()?,
-            stage_id: None,
-            artifact_name: Some(PathBuf::from("mosaic-kukkiri-kiyo-v4.mkv")),
-            required_vram_mb: 0,
-            validation: None,
-        })
+            params.to_ipc_params()?,
+        ))
     }
 
     pub fn mosaic_kukkiri_ltx(
         engine_command: EngineCommand,
         params: MosaicKukkiriLtxParams,
     ) -> Result<Self, PipelineError> {
-        Ok(Self {
-            stage: Stage::MosaicRestoration,
-            engine_id: MOSAIC_KUKKIRI_LTX_ENGINE_ID.into(),
+        Ok(Self::custom(
+            Stage::MosaicRestoration,
+            MOSAIC_KUKKIRI_LTX_ENGINE_ID,
             engine_command,
-            params: params.to_ipc_params()?,
-            stage_id: None,
-            artifact_name: Some(PathBuf::from("mosaic-kukkiri-kiyo-ltx-v12.mkv")),
-            required_vram_mb: 0,
-            validation: None,
-        })
+            params.to_ipc_params()?,
+        ))
     }
 
     pub fn upscale_tspan(
@@ -729,16 +753,28 @@ impl VideoStageSpec {
         engine_command: EngineCommand,
         params: Map<String, Value>,
     ) -> Self {
-        Self {
+        let engine_id = engine_id.into();
+        let mut spec = Self {
             stage,
-            engine_id: engine_id.into(),
+            engine_id,
             engine_command,
             params,
             stage_id: None,
             artifact_name: None,
             required_vram_mb: 0,
             validation: None,
+        };
+        if is_kukkiri(&spec.engine_id) {
+            let (path, validation) = video_output(
+                &spec.engine_id,
+                CheckpointMode::default(),
+                PathBuf::from(&spec.engine_id),
+                ArtifactValidation::default(),
+            );
+            spec.artifact_name = Some(path);
+            spec.validation = Some(validation);
         }
+        spec
     }
 }
 

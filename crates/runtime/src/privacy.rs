@@ -301,6 +301,8 @@ pub struct KukkiriCheckpoint {
 #[serde(default)]
 pub struct OutputContract {
     pub final_codec: NvencCodec,
+    pub final_video_engine_id: Option<String>,
+    pub mosaic_engine_id: Option<String>,
     pub stage_order: Vec<Stage>,
     pub expected_stage_count: usize,
     pub completed_stage_count: usize,
@@ -314,6 +316,8 @@ impl Default for OutputContract {
     fn default() -> Self {
         Self {
             final_codec: NvencCodec::Hevc,
+            final_video_engine_id: None,
+            mosaic_engine_id: None,
             stage_order: vec![Stage::MosaicRestoration],
             expected_stage_count: 1,
             completed_stage_count: 0,

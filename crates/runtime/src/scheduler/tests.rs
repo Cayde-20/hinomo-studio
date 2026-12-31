@@ -1,4 +1,134 @@
 use super::*;
+use hinomo_media::NvencCodec;
+
+#[tokio::test]
+async fn legacy_mkv_checkpoints_resume_without_rerunning_kukkiri_or_lama() {
+    use crate::pipeline::{MOSAIC_KUKKIRI_LTX_ENGINE_ID, WATERMARK_LAMA_ENGINE_ID};
+    for (engine, stage, encoder, codec) in [
+        (
+            MOSAIC_KUKKIRI_LTX_ENGINE_ID,
+            Stage::MosaicRestoration,
+            "ffv1",
+            "ffv1",
+        ),
+        (
+            WATERMARK_LAMA_ENGINE_ID,
+            Stage::WatermarkRemoval,
+            "libx265",
+            "hevc",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let scheduler = make_test_scheduler(root);
+        let db = &scheduler.inner.sqlite;
+        let mut request = checkpoint_request(root);
+        if codec == "ffv1" {
+            request.stages.truncate(1);
+            request.job.stage_order = hinomo_core::domain::StageOrder::new(vec![stage]).unwrap();
+        } else {
+            let upscale = &mut request.stages[1];
+            upscale.command.program = std::env::var_os("HINOMO_PYTHON")
+                .unwrap_or_else(|| "python".into())
+                .into();
+            upscale.command.args = vec![Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../engines/upscale-tspan/entrypoint.py")
+                .into_os_string()];
+            upscale
+                .params
+                .insert("dry_run_upscale".into(), Value::Bool(true));
+            upscale.params.insert("scale".into(), Value::from(2));
+        }
+        let spec = &mut request.stages[0];
+        spec.engine_id = engine.into();
+        spec.stage = stage;
+        spec.stage_id = crate::pipeline::canonical_stage_id(stage).into();
+        spec.artifact_name = format!("{engine}.mkv").into();
+        spec.params.clear();
+        if codec == "hevc" {
+            spec.params.insert(
+                CHECKPOINT_PARAM.into(),
+                serde_json::json!(CheckpointMode::NearLosslessNvenc),
+            );
+        }
+        let id = request.job.id.clone();
+        let failed = scheduler.submit(request).wait().await.unwrap();
+        assert_eq!(failed.state, JobState::Failed);
+        let stored = db.load_resumable_job(&id).unwrap();
+        let plan = serde_json::to_string(&stored.stages).unwrap();
+        let workspace = db
+            .begin_with_plan(&stored.job, &root.join("work/proposed"), &plan)
+            .unwrap();
+        let path = if codec == "hevc" {
+            assert_eq!(stored.stages.len(), 2);
+            assert!(!stored.stages[1].params.contains_key(CHECKPOINT_PARAM));
+            workspace.join(format!("checkpoint-{}.mkv", Uuid::new_v4()))
+        } else {
+            workspace.join(format!("{engine}.mkv"))
+        };
+        let mut cmd = hinomo_core::background_command("ffmpeg");
+        cmd.args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:duration=0.5",
+            "-c:v",
+            encoder,
+        ]);
+        if codec == "hevc" {
+            cmd.args(["-x265-params", "pools=1:frame-threads=1:log-level=error"]);
+        }
+        assert!(cmd.arg(&path).status().unwrap().success());
+        let artifact = ValidatedArtifact::from_existing(&workspace, &path).unwrap();
+        db.commit_checkpoint(&id, &stored.stages[0].stage_id, &artifact)
+            .unwrap();
+        db.finish(&id, JobState::Failed, &[], 0).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let result = scheduler
+            .resume_job(
+                &id,
+                SubmitOptions {
+                    progress: Some(tx),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(
+            result.state,
+            JobState::Completed,
+            "{engine}: {:?}",
+            result.failure
+        );
+        assert_eq!(result.attempts.len(), usize::from(codec == "hevc"));
+        let update = rx.try_recv().unwrap();
+        assert_eq!(update.phase, "checkpoint_reused");
+        assert_eq!(update.stage_id, stored.stages[0].stage_id);
+        let info = MediaTools::default()
+            .verify_artifact(&result.outputs[0].path, &ArtifactExpectation::default())
+            .unwrap();
+        assert_eq!(info.video_codec, "ffv1");
+        assert_eq!(info.width, if codec == "hevc" { 320 } else { 160 });
+    }
+}
+
+#[test]
+fn ffmpeg_summary_limits_unicode_and_keeps_the_cause_and_last_line() {
+    let message = format!(
+        "progress\ncodec error: {}\n\n  mux failed\t\n",
+        "가".repeat(400)
+    );
+    let summary = ffmpeg_error_summary(message.as_bytes());
+    assert!(summary.starts_with("codec error"));
+    assert!(summary.ends_with("mux failed"));
+    assert!(summary.chars().count() <= 200);
+    assert!(!summary.contains(char::is_control));
+    assert!(ffmpeg_error_summary(b"  \n").is_empty());
+}
 
 #[test]
 fn private_subtitle_names_do_not_identify_the_source() {
@@ -85,6 +215,328 @@ fn make_test_scheduler(root: &Path) -> Scheduler {
         Arc::new(NoCompletionHook),
     )
     .unwrap()
+}
+
+fn checkpoint_request(root: &Path) -> JobRequest {
+    use crate::pipeline::{build_video_pipeline_job, VideoPipelineJobSpec};
+    use hinomo_core::domain::{PrivateMode, StageOrder};
+
+    let source = sample_video(root, "source.mp4", "yuv420p");
+    let stages = [
+        (Stage::WatermarkRemoval, "watermark-lama"),
+        (Stage::Upscaling, "upscale-tspan"),
+    ];
+    build_video_pipeline_job(VideoPipelineJobSpec {
+        job_id: "checkpoint".into(),
+        source_media: SourceMedia::new(source.path()).unwrap(),
+        clip_range: None,
+        stage_order: StageOrder::new(stages.iter().map(|(stage, _)| *stage).collect()).unwrap(),
+        stages: stages
+            .into_iter()
+            .map(|(stage, id)| {
+                VideoStageSpec::custom(
+                    stage,
+                    id,
+                    EngineCommand {
+                        program: "unused".into(),
+                        args: vec![],
+                        env: Default::default(),
+                    },
+                    Map::new(),
+                )
+            })
+            .collect(),
+        output_directory: root.join("outputs"),
+        private_mode: PrivateMode(false),
+        hardware_tier: None,
+        priority: 0,
+    })
+    .unwrap()
+}
+
+fn sample_video(root: &Path, name: &str, pix_fmt: &str) -> ValidatedArtifact {
+    let path = root.join(name);
+    assert!(hinomo_core::background_command("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:rate=24:duration=0.5",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            pix_fmt
+        ])
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    ValidatedArtifact::from_existing(root, &path).unwrap()
+}
+
+#[test]
+fn direct_checkpoint_output_includes_last_stage_and_keeps_kukkiri_mp4() {
+    use crate::pipeline::{MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, MOSAIC_KUKKIRI_LTX_ENGINE_ID};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut request = checkpoint_request(tmp.path());
+    for (mode, ext, codec) in [
+        (CheckpointMode::NearLosslessNvenc, "mp4", "h264"),
+        (CheckpointMode::LosslessFfv1, "mkv", "ffv1"),
+    ] {
+        request.set_checkpoint_mode(mode);
+        for stage in &request.stages {
+            let (path, validation) = checkpoint_output(stage).unwrap();
+            assert_eq!(path, PathBuf::from(format!("{}.{ext}", stage.engine_id)));
+            assert_eq!(
+                validation,
+                ArtifactValidation::Media(ArtifactExpectation {
+                    video_codec: Some(codec.into()),
+                    ..Default::default()
+                })
+            );
+        }
+        for id in [
+            MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID,
+            MOSAIC_KUKKIRI_LTX_ENGINE_ID,
+        ] {
+            let spec = VideoStageSpec::custom(
+                Stage::MosaicRestoration,
+                id,
+                request.stages[0].command.clone(),
+                Map::new(),
+            );
+            let (path, validation) = video_output(
+                id,
+                mode,
+                PathBuf::from(format!("{id}.mkv")),
+                ArtifactValidation::default(),
+            );
+            assert_eq!(path, PathBuf::from(format!("{id}.mp4")));
+            assert_eq!(spec.artifact_name, Some(path));
+            assert_eq!(spec.validation, Some(validation.clone()));
+            assert_eq!(
+                validation,
+                ArtifactValidation::Media(ArtifactExpectation {
+                    allowed_video_codecs: Some(vec!["h264".into(), "hevc".into(), "av1".into()]),
+                    ..Default::default()
+                })
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn resume_uses_latest_checkpoint_after_cleanup_and_falls_back_on_corruption() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scheduler = make_test_scheduler(tmp.path());
+    let inner = &scheduler.inner;
+    let mut request = checkpoint_request(tmp.path());
+    request.set_checkpoint_mode(CheckpointMode::NearLosslessNvenc);
+    let workspace = tmp.path().join("work/job");
+    fs::create_dir(&workspace).unwrap();
+    let db = &inner.sqlite;
+    db.begin(&request.job, &workspace).unwrap();
+    let first = sample_video(&workspace, "first.mp4", "yuv420p");
+    let last = sample_video(&workspace, "last.mp4", "yuv420p");
+    inner
+        .commit_video_checkpoint(&request, 0, None, &first)
+        .unwrap();
+    inner
+        .commit_video_checkpoint(&request, 1, Some(&first), &last)
+        .unwrap();
+    assert!(!first.path().exists());
+    let rows = db.checkpoints(&request.job.id).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].path, last.path());
+    assert_eq!(
+        db.list_jobs().unwrap()[0].completed_stages,
+        request.job.stage_order.stages()
+    );
+
+    inner.gpu.block_tree(&workspace);
+    for damaged in [false, true] {
+        if damaged {
+            fs::copy(last.path(), first.path()).unwrap();
+            db.commit_checkpoint(&request.job.id, &request.stages[0].stage_id, &first)
+                .unwrap();
+            fs::write(last.path(), b"corrupt").unwrap();
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut machine = JobStateMachine::new(true, false).unwrap();
+        machine.start().unwrap();
+        let result = inner
+            .run_video(
+                &request,
+                &workspace,
+                request.job.source_media.path(),
+                &Arc::new(Mutex::new(machine)),
+                &CancellationToken::new(),
+                &AtomicBool::new(false),
+                Some(&tx),
+            )
+            .await;
+        assert!(result.attempts.is_empty());
+        if damaged {
+            assert!(matches!(
+                result.failure,
+                Some(SchedulerError::GpuUnavailable)
+            ));
+            assert_eq!(result.artifact.as_ref(), Some(&first));
+        } else {
+            assert!(result.failure.is_none());
+            assert_eq!(result.artifact.as_ref(), Some(&last));
+            assert_eq!(result.engine_id.as_deref(), Some("upscale-tspan"));
+            assert!(last.path().is_file());
+        }
+        for stage in &request.stages[..if damaged { 1 } else { 2 }] {
+            let event = rx.try_recv().unwrap();
+            assert_eq!(event.phase, "checkpoint_reused");
+            assert_eq!(event.stage_id, stage.stage_id);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn checkpoint_cleanup_preserves_failed_deletes_and_handles_missing_and_private_files() {
+    for (private, missing, blocked) in [
+        (false, true, false),
+        (false, false, true),
+        (true, false, false),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let scheduler = make_test_scheduler(tmp.path());
+        let inner = &scheduler.inner;
+        let mut request = checkpoint_request(tmp.path());
+        request.job.private_mode.0 = private;
+        let id = &request.job.id;
+        let workspace = tmp.path().join("work/job");
+        fs::create_dir(&workspace).unwrap();
+        if private {
+            inner.memory.begin(id).unwrap();
+        } else {
+            inner.sqlite.begin(&request.job, &workspace).unwrap();
+        }
+        let artifact = |name: &str| {
+            let path = workspace.join(name);
+            fs::write(&path, b"video").unwrap();
+            ValidatedArtifact::from_existing(&workspace, &path).unwrap()
+        };
+        let first = artifact("first");
+        let last = artifact("last");
+        inner
+            .commit_video_checkpoint(&request, 0, None, &first)
+            .unwrap();
+        if missing || blocked {
+            fs::remove_file(first.path()).unwrap();
+        }
+        if blocked {
+            fs::create_dir(first.path()).unwrap();
+        }
+        inner
+            .commit_video_checkpoint(&request, 1, Some(&first), &last)
+            .unwrap();
+        assert_eq!(first.path().exists(), blocked);
+        assert!(last.path().is_file());
+        let rows = inner.sqlite.checkpoints(id).unwrap();
+        assert_eq!(
+            rows.len(),
+            if private {
+                0
+            } else if blocked {
+                2
+            } else {
+                1
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn stream_copy_requires_kukkiri_matching_codec_pixel_format_and_mp4() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let kukkiri = crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID;
+    let video = sample_video(root, "video.mp4", "yuv420p");
+    let other = sample_video(root, "other.mp4", "yuv444p");
+    let mkv = sample_video(root, "video.mkv", "yuv420p");
+    let disguised = root.join("disguised.mp4");
+    fs::rename(mkv.path(), &disguised).unwrap();
+    let disguised = ValidatedArtifact::from_existing(root, &disguised).unwrap();
+    let tools = MediaTools::default();
+    assert!(tools.probe(video.path()).unwrap().is_mp4_container());
+    let mov = sample_video(root, "quicktime.mov", "yuv420p");
+    let renamed = root.join("quicktime.mp4");
+    fs::rename(mov.path(), &renamed).unwrap();
+    let quicktime = ValidatedArtifact::from_existing(root, &renamed).unwrap();
+    let mov_info = tools.probe(quicktime.path()).unwrap();
+    assert_eq!(mov_info.major_brand.as_deref().map(str::trim), Some("qt"));
+    assert!(!mov_info.is_mp4_container());
+    let info = tools.probe(disguised.path()).unwrap();
+    assert!(info.format_name.unwrap().contains("matroska"));
+    for (input, id, codec, dest, encoder) in [
+        (&video, kukkiri, NvencCodec::H264, "out.mp4", "copy"),
+        (&video, kukkiri, NvencCodec::Hevc, "out.mp4", "hevc_nvenc"),
+        (&video, kukkiri, NvencCodec::Av1, "out.mp4", "av1_nvenc"),
+        (
+            &video,
+            "upscale-tspan",
+            NvencCodec::H264,
+            "out.mp4",
+            "h264_nvenc",
+        ),
+        (&other, kukkiri, NvencCodec::H264, "out.mp4", "h264_nvenc"),
+        (
+            &quicktime,
+            kukkiri,
+            NvencCodec::H264,
+            "out.mp4",
+            "h264_nvenc",
+        ),
+        (
+            &disguised,
+            kukkiri,
+            NvencCodec::H264,
+            "out.mp4",
+            "h264_nvenc",
+        ),
+        (&video, kukkiri, NvencCodec::H264, "out.mkv", "h264_nvenc"),
+    ] {
+        let config = FinalEncodeConfig {
+            codec,
+            media_tools: MediaTools::default(),
+        };
+        let destination = root.join(dest);
+        let command = final_video_command(
+            input,
+            Some(id),
+            video.path(),
+            None,
+            None,
+            None,
+            &destination,
+            &config,
+            true,
+        )
+        .await
+        .unwrap();
+        let args: Vec<_> = command
+            .args
+            .iter()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert!(args.windows(2).any(|pair| pair == ["-c:v", encoder]));
+        assert_eq!(args.contains(&"-cq"), encoder != "copy");
+        if encoder == "copy" {
+            command.output().unwrap();
+            assert_eq!(
+                config.media_tools.probe(&destination).unwrap().video_codec,
+                "h264"
+            );
+        }
+    }
 }
 
 fn dummy_preview_request(source: &Path) -> PreviewSampleRequest {

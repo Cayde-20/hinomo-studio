@@ -273,7 +273,7 @@ fn recovery_lists_only_anonymous_progress_and_discards_only_the_session() {
         json!({
             "session_id":id,"kind":"kukkiri_parts","completed_parts":1,"total_parts":2,
             "total_bytes":view.total_bytes,"updated_epoch_s":view.updated_epoch_s,
-            "can_resume":true,"model_label":"kiyo-ltx-v1.2"
+            "can_resume":true,"model_label":null
         })
     );
     assert!(app

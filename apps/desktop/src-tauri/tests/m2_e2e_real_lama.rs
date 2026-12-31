@@ -378,6 +378,7 @@ assert roi_after_mean < 210.0 and roi_diff > 40.0, f"watermark not removed: afte
             &ArtifactExpectation {
                 dimensions: Some((1280, 720)),
                 video_codec: Some("hevc".into()),
+                allowed_video_codecs: None,
                 audio_codecs: Some(vec!["aac".into()]),
                 duration_ms: Some((3000, 350)),
             },

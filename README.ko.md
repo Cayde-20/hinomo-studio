@@ -42,7 +42,7 @@
 | 워터마크 제거 | 직접 마스크를 그리거나 ProPainterX의 자동 탐지 기능과 보호 영역을 활용할 수 있습니다. |
 | 업스케일링 | 엔진을 선택한 뒤 타일 크기나 배치 설정을 조절해 주세요. |
 | 자막 생성·번역 | 음성을 자막으로 변환하고 자막 트랙을 번역할 수 있습니다. 용어 사전도 적용할 수 있으며, 원격 번역에 실패한 구간은 설정해 둔 로컬 프로필로 다시 시도할 수 있습니다. |
-| 영상 처리 | 처리 단계의 순서와 구간을 정하고 1–5초 샘플을 비교해 보세요. 무손실 FFV1 체크포인트에서 작업을 재개할 수 있습니다. 영상은 NVENC로 인코딩하고 원본 오디오는 그대로 복사합니다. |
+| 영상 처리 | 단계 순서와 구간을 정하고 1–5초 샘플을 비교하거나 체크포인트에서 재개할 수 있습니다. 마지막 단계가 kukkiri이고 MP4 영상의 코덱이 선택한 코덱과 같으며 픽셀 형식이 yuv420p이면 영상 스트림을 복사합니다. 그 외에는 NVENC로 인코딩합니다. 호환 오디오는 무손실 복사하며 비호환 트랙이 하나라도 있으면 모든 트랙을 AAC 256kbps로 변환합니다. |
 | 엔진 설정 | 원클릭 설치 시 기본 경로를 추천합니다. 설치 위치를 바꾸거나 기존 폴더를 연결하고 업스트림 업데이트 알림을 확인할 수 있습니다. |
 | 프라이빗 모드 | 작업 이력에 원본 경로를 저장하지 않으며, 원격 번역은 작업마다 승인을 받습니다. 비정상 종료 후에도 유효한 세션을 익명으로 복구할 수 있습니다. |
 | 완료 후 전원 제어 | 대기열의 모든 작업이 끝나면 절전 모드로 전환하거나 시스템을 종료하도록 예약할 수 있습니다. 카운트다운은 기본 60초이며 그동안 예약을 취소할 수 있습니다. |
@@ -50,7 +50,7 @@
 
 ## 무설치 ZIP 실행
 
-Windows 11 x64, NVIDIA CUDA GPU와 드라이버, Microsoft Edge WebView2 Runtime을 준비해 주세요. 영상을 출력하려면 GPU와 FFmpeg 모두 NVENC를 지원해야 하며, 앱은 `nvidia-smi`로 GPU를 감지합니다. PATH에 `ffmpeg`와 `ffprobe`가 없어도 앱 실행 후 상단 안내 배너나 엔진 설정에서 **FFmpeg 자동 설치** 버튼으로 내려받아 체크섬을 검증한 뒤 바로 사용할 수 있습니다. 자동 설치 시 두 파일은 앱 데이터 폴더의 `<data_dir>/tools/ffmpeg/bin`에 저장됩니다. 수동으로 준비할 때는 `ffmpeg.exe`와 `ffprobe.exe`를 모두 해당 위치에 넣거나 두 파일이 있는 폴더를 `PATH`에 추가해 주세요.
+Windows 11 x64, NVIDIA CUDA GPU와 드라이버, Microsoft Edge WebView2 Runtime을 준비해 주세요. 영상을 재인코딩하려면 GPU와 FFmpeg 모두 NVENC를 지원해야 하며, 앱은 `nvidia-smi`로 GPU를 감지합니다. PATH에 `ffmpeg`와 `ffprobe`가 없어도 앱 실행 후 상단 안내 배너나 엔진 설정에서 **FFmpeg 자동 설치** 버튼으로 내려받아 체크섬을 검증한 뒤 바로 사용할 수 있습니다. 자동 설치 시 두 파일은 앱 데이터 폴더의 `<data_dir>/tools/ffmpeg/bin`에 저장됩니다. 수동으로 준비할 때는 `ffmpeg.exe`와 `ffprobe.exe`를 모두 해당 위치에 넣거나 두 파일이 있는 폴더를 `PATH`에 추가해 주세요.
 
 **v1.2.3 이하에서 업그레이드하는 경우** 앱을 종료하고 처음 한 번은 v1.3.0을 수동으로 설치하세요. 새 폴더에 압축을 풀고 기존 데이터는 보존하세요. v1.3.0부터는 이후 서명된 버전을 업데이트 배너에서 설치할 수 있습니다.
 
@@ -212,7 +212,7 @@ Hinomo Studio/
 | `apps/desktop/` | React·Astryx 화면, 번역, 환경설정과 프리셋 선택을 담당합니다. TypeScript 브리지가 명령을 보내고 이벤트를 구독합니다. |
 | `apps/desktop/src-tauri/` | Tauri 진입점과 비동기 명령을 제공합니다. AppRuntime이 경로를 결정하고 공유 상태를 초기화해 프론트엔드와 Rust 크레이트를 연결합니다. |
 | `crates/core/` | 작업, 시간 구간, 단계 순서, 하드웨어 등급, IPC 메시지와 번역 대체 규칙을 정의합니다. Tauri, DB, GPU 드라이버에 의존하지 않습니다. |
-| `crates/media/` | FFprobe 메타데이터, 프레임 시간, FFV1 중간 파일, NVENC 인코딩과 오디오 스트림 복사를 담당합니다. |
+| `crates/media/` | FFprobe 메타데이터, 프레임 시간, 체크포인트 검증, 영상 스트림 복사 또는 NVENC 인코딩, 오디오 복사 또는 AAC 변환을 담당합니다. |
 | `crates/runtime/` | 대기열과 GPU 사용 제어, 자식 프로세스 감독, 격리 설치, SQLite 저장, 키링, 프라이빗 세션과 전원 제어를 담당합니다. |
 | `engines/` | 어댑터 11개에는 각각 entrypoint.py와 pyproject.toml이 있습니다. LaMa에는 uv.lock도 있습니다. 설치 프로그램은 엔진별로 독립된 환경을 만듭니다. |
 | `engines/sdk/` | Python 공용 메시지 처리, 워터마크 탐지, SeedVR2 실행기와 가중치 체크섬 목록을 제공합니다. |
@@ -305,11 +305,11 @@ cargo build -p hinomo-desktop --release --locked --features custom-protocol
 powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 ```
 
-스크립트는 빌드 경로를 치환하고 실행 파일과 압축 해제본에서 로컬 계정명과 절대 경로를 검사합니다. 허용 목록에 있는 34개 파일과 SHA-256도 확인합니다. 배포 담당자가 `-SigningKeyPath`를 지정하면 ZIP과 체크섬 옆에 `update-manifest.json`과 `update-manifest.json.sig`를 생성하고 서명을 검증합니다. 개인키는 저장소와 배포 폴더 밖에 보관하세요.
+스크립트는 빌드 경로를 치환하고 실행 파일과 압축 해제본에서 로컬 계정명과 절대 경로를 검사합니다. 허용 목록에 있는 35개 파일과 SHA-256도 확인합니다. 배포 담당자가 `-SigningKeyPath`를 지정하면 ZIP과 체크섬 옆에 `update-manifest.json`과 `update-manifest.json.sig`를 생성하고 서명을 검증합니다. 개인키는 저장소와 배포 폴더 밖에 보관하세요.
 
 ## 검증 범위 및 플랫폼 지원
 
-자동화 검사는 Node 49건(`npm test`), Python SDK 32건(`test_*.py`), Windows Rust 318건을 대상으로 합니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 GPU 없이 Rust 295건을 실행합니다. 선택 작업인 `verify-portable-zip`은 배포 ZIP을 검사하고 `verify-real-gpu`는 NVENC 22건과 LaMa CUDA 종단 간 테스트 1건을 실행합니다.
+자동화 검사는 Node 54건(`npm test`), Python SDK 32건(`test_*.py`), Windows Rust 347건을 대상으로 합니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 GPU 없이 Rust 323건을 실행합니다. 선택 작업인 `verify-portable-zip`은 배포 ZIP을 검사하고 `verify-real-gpu`는 NVENC 23건과 LaMa CUDA 종단 간 테스트 1건을 실행합니다.
 
 런타임 라이선스 고지 검사는 Windows용 Rust 외부 크레이트 215개를 고지 목록과 대조합니다. 실제 검증 결과와 미확인 범위는 릴리스 노트에서 확인할 수 있습니다.
 

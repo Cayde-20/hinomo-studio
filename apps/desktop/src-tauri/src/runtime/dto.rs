@@ -4,7 +4,8 @@ use hinomo_media::{MediaInfo, NvencCodec};
 use hinomo_runtime::catalog::ResourceKind;
 use hinomo_runtime::installer::WeightsState;
 use hinomo_runtime::pipeline::{
-    MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, UPSCALE_TSPAN_ENGINE_ID, WATERMARK_LAMA_ENGINE_ID,
+    MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, MOSAIC_KUKKIRI_LTX_ENGINE_ID, UPSCALE_TSPAN_ENGINE_ID,
+    WATERMARK_LAMA_ENGINE_ID,
 };
 use hinomo_runtime::privacy::{RecoveryInfo, RecoveryStage};
 use serde::{Deserialize, Serialize};
@@ -330,7 +331,18 @@ impl From<RecoveryInfo> for RecoverablePrivateSession {
             total_bytes: info.total_bytes,
             updated_epoch_s: info.updated_epoch_s,
             can_resume: cp.as_ref().is_some_and(|c| c.blocked.is_none()),
-            model_label: cp.map(|_| "kiyo-ltx-v1.2".into()),
+            model_label: cp.and_then(|c| {
+                match c
+                    .contract
+                    .mosaic_engine_id
+                    .or(c.contract.final_video_engine_id)
+                    .as_deref()
+                {
+                    Some(MOSAIC_KUKKIRI_LTX_ENGINE_ID) => Some("kiyo-ltx-v1.2".into()),
+                    Some(MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID) => Some("kiyo-v4".into()),
+                    _ => None,
+                }
+            }),
         }
     }
 }

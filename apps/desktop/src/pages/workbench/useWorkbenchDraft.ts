@@ -896,7 +896,7 @@ export function useWorkbenchDraft({
       setSeedModelPath, dryRunUpscale, setDryRunUpscale, scaleOptions, applySeedVr2Preset,
     },
     pipeline: {
-      t, hardwareTierInfo, stageOrder, enabledStages,
+      t, hardwareTierInfo, stageOrder, activeStageOrder, enabledStages,
       codec, showDeveloperOptions, showAdvancedPanel,
       setShowAdvancedPanel, markManualEdit, manualChange,
       toggleDeveloperOptions, selectedEngineIdForStage, enginesById, handleApplyTierPresets,

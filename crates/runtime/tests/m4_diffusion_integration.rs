@@ -170,7 +170,8 @@ fn count_subdirs(root: &Path) -> usize {
 }
 
 fn mock_stage(stage: Stage, engine_id: &str, stage_id: &str, params: Value) -> VideoStage {
-    let map: Map<String, Value> = params.as_object().unwrap().clone();
+    let mut map: Map<String, Value> = params.as_object().unwrap().clone();
+    map.insert("copy_source".into(), Value::Bool(true));
     VideoStage {
         stage,
         stage_id: stage_id.into(),
@@ -187,8 +188,7 @@ fn mock_stage(stage: Stage, engine_id: &str, stage_id: &str, params: Value) -> V
 #[tokio::test]
 async fn oom_backoff_relaxes_all_three_diffusion_engines_and_blocks_floor_retry() {
     let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("source.bin");
-    fs::write(&source, b"synthetic").unwrap();
+    let source = make_watermarked_av_source(root.path(), "source.mp4");
     let (scheduler, _, _) = make_scheduler_with_vram(root.path(), 24576, 24576);
 
     // 1) SeedVR2 3B (16GB default): 5->1, tile 512->256, blocks_to_swap 0->8.
@@ -383,8 +383,7 @@ async fn oom_backoff_relaxes_all_three_diffusion_engines_and_blocks_floor_retry(
 #[tokio::test]
 async fn vram_recovery_guards_enforce_catalog_minimums_for_diffusion_engines() {
     let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("source.bin");
-    fs::write(&source, b"synthetic").unwrap();
+    let source = make_watermarked_av_source(root.path(), "source.mp4");
 
     for (idx, (stage_kind, engine_id, min_vram)) in [
         (
@@ -586,6 +585,7 @@ runpy.run_path(r"{}", run_name="__main__")
             &ArtifactExpectation {
                 dimensions: Some((640, 480)),
                 video_codec: Some("hevc".into()),
+                allowed_video_codecs: None,
                 audio_codecs: Some(vec!["aac".into()]),
                 duration_ms: Some((1500, 300)),
             },

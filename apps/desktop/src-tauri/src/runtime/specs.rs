@@ -322,13 +322,12 @@ impl AppRuntime {
                         }
                         params.insert("skip_check".into(), serde_json::json!(skip_check));
                         params.insert("dry_run_restore".into(), serde_json::json!(dry_run_restore));
-                        let mut spec = VideoStageSpec::custom(
+                        let spec = VideoStageSpec::custom(
                             Stage::MosaicRestoration,
                             engine_id,
                             command,
                             params,
                         );
-                        spec.artifact_name = Some(PathBuf::from("mosaic-kukkiri-kiyo-v4.mkv"));
                         order.push(Stage::MosaicRestoration);
                         specs.push(spec);
                     }
@@ -395,13 +394,12 @@ impl AppRuntime {
                         }
                         params.insert("skip_check".into(), serde_json::json!(skip_check));
                         params.insert("dry_run_restore".into(), serde_json::json!(dry_run_restore));
-                        let mut spec = VideoStageSpec::custom(
+                        let spec = VideoStageSpec::custom(
                             Stage::MosaicRestoration,
                             engine_id,
                             command,
                             params,
                         );
-                        spec.artifact_name = Some(PathBuf::from("mosaic-kukkiri-kiyo-ltx-v12.mkv"));
                         order.push(Stage::MosaicRestoration);
                         specs.push(spec);
                     }

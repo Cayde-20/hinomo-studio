@@ -224,28 +224,81 @@ impl ValidatedArtifact {
         tools: &MediaTools,
         validation: &ArtifactValidation,
         timeout: Duration,
+        cancel: &CancellationToken,
     ) -> io::Result<()> {
         if let ArtifactValidation::Media(expectation) = validation {
-            let probe = tools.probe_command(&self.path);
-            let output = time::timeout(
-                timeout,
-                crate::background_command(probe.program)
-                    .args(probe.args)
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "artifact probe timed out"))??;
-            if !output.status.success() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "artifact probe failed",
-                ));
-            }
-            let info = hinomo_media::parse_ffprobe(&output.stdout).map_err(io::Error::other)?;
-            expectation.validate(&info).map_err(io::Error::other)?;
+            self.verify_video(tools, expectation, timeout, cancel)
+                .await?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn verify_video(
+        &self,
+        tools: &MediaTools,
+        expectation: &hinomo_media::ArtifactExpectation,
+        probe_timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> io::Result<hinomo_media::MediaInfo> {
+        let info = self.probe_media(tools, probe_timeout).await?;
+        if !info.needs_video_duration_scan() {
+            expectation.validate(&info).map_err(io::Error::other)?;
+        }
+        let run = |command| Self::run_video_check(command, info.duration_seconds, cancel);
+        let output = run(tools.decode_scan_command(&self.path)).await?;
+        info.validate_decode(&output).map_err(io::Error::other)?;
+        let decoded = run(tools.strict_decode_command(&self.path)).await?;
+        expectation
+            .validate_presentation(&info, &decoded)
+            .map_err(io::Error::other)?;
+        Ok(info)
+    }
+
+    pub(crate) async fn run_video_check(
+        command: hinomo_media::MediaCommand,
+        duration_seconds: f64,
+        cancel: &CancellationToken,
+    ) -> io::Result<std::process::Output> {
+        let budget = Duration::from_secs_f64((duration_seconds * 2.0).clamp(30.0, 86400.0));
+        let mut child = crate::background_command(command.program);
+        child.args(command.args).kill_on_drop(true);
+        tokio::select! {
+            _ = cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
+            output = time::timeout(budget, child.output()) => output
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "video decode timed out"))?,
+        }
+    }
+
+    pub(crate) async fn probe_media(
+        &self,
+        tools: &MediaTools,
+        timeout: Duration,
+    ) -> io::Result<hinomo_media::MediaInfo> {
+        Self::probe_path(&self.path, tools, timeout).await
+    }
+
+    pub(crate) async fn probe_path(
+        path: &Path,
+        tools: &MediaTools,
+        timeout: Duration,
+    ) -> io::Result<hinomo_media::MediaInfo> {
+        let probe = tools.probe_command(path);
+        let output = time::timeout(
+            timeout,
+            crate::background_command(probe.program)
+                .args(probe.args)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "artifact probe timed out"))??;
+        if !output.status.success() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "artifact probe failed",
+            ));
+        }
+        hinomo_media::parse_ffprobe(&output.stdout).map_err(io::Error::other)
     }
 }
 
@@ -515,6 +568,7 @@ impl Supervisor {
                         &self.media_tools.get(),
                         &request.validation,
                         self.config.io_timeout,
+                        &cancel,
                     )
                     .await
                     .is_ok() =>
@@ -738,7 +792,10 @@ async fn read_events(
     summary
 }
 
-async fn drain_stderr(mut stderr: impl AsyncRead + Unpin, capacity: usize) -> (Vec<u8>, u64) {
+pub(crate) async fn drain_stderr(
+    mut stderr: impl AsyncRead + Unpin,
+    capacity: usize,
+) -> (Vec<u8>, u64) {
     let mut tail = VecDeque::with_capacity(capacity);
     let mut total = 0u64;
     let mut buffer = [0u8; 8192];

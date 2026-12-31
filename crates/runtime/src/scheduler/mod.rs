@@ -20,8 +20,8 @@ use crate::{
     catalog::EngineCatalog,
     persistence::{MemoryStore, RecoveryReport, SqliteStore, StoreError, StoredStagePlan},
     pipeline::{
-        PipelineError, PreviewSampleRequest, PreviewSampleResult, PreviewStagesRequest,
-        VideoStageSpec, CHECKPOINT_PARAM,
+        video_output, PipelineError, PreviewSampleRequest, PreviewSampleResult,
+        PreviewStagesRequest, VideoStageSpec, CHECKPOINT_PARAM,
     },
     privacy::{OutputContract, PrivateWorkspaces, RecoveryMeta, RecoverySession, RecoveryStage},
     supervisor::{
@@ -40,7 +40,7 @@ use hinomo_core::{
     job::{JobBranch, JobState, JobStateMachine},
     translation::{parse_stt_track_json, ResponseClassification, TranslationDecision},
 };
-use hinomo_media::{ArtifactExpectation, MediaTools, NvencCodec};
+use hinomo_media::{ArtifactExpectation, MediaTools};
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -249,15 +249,36 @@ impl Scheduler {
                     .gpu
                     .acquire_encoder(&inner.supervisor, 0, &token)
                     .await?;
+                let streams =
+                    source_streams(&encode.media_tools, &source, checkpoint.clip_range, &token)
+                        .await?;
+                let verified = video
+                    .verify_video(
+                        &encode.media_tools,
+                        &ArtifactExpectation {
+                            duration_ms: Some(streams.duration_ms),
+                            ..Default::default()
+                        },
+                        std::time::Duration::from_secs(5),
+                        &token,
+                    )
+                    .await;
+                if token.is_cancelled() {
+                    return Err(SchedulerError::Cancelled);
+                }
+                verified?;
                 publish_encoded_outputs(
                     &lease,
                     &directory,
                     session.path(),
                     &video,
+                    contract.final_video_engine_id.as_deref(),
                     &source,
                     &subtitle_output_stem(&source, true),
                     checkpoint.clip_range,
+                    Some(streams),
                     checkpoint.has_audio,
+                    true,
                     &encode,
                     subtitles.original_track.as_ref(),
                     subtitles.track.as_ref(),
@@ -299,6 +320,7 @@ impl Scheduler {
         session: RecoverySession,
     ) -> Result<JobHandle, SchedulerError> {
         if !request.job.private_mode.0
+            || options.final_encode.is_none()
             || request.stages.len() != 1
             || request.stages[0].engine_id != crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID
         {
@@ -494,6 +516,15 @@ impl Scheduler {
                 request.hardware_tier,
                 &stage.params,
             )?;
+            let (output_path, validation) = video_output(
+                &stage.engine_id,
+                CheckpointMode::default(),
+                PathBuf::from(format!("preview-{index}.mkv")),
+                ArtifactValidation::Media(ArtifactExpectation {
+                    video_codec: Some("ffv1".into()),
+                    ..Default::default()
+                }),
+            );
             let attempt = AttemptRequest {
                 command: stage.engine_command,
                 job_id: preview_id.clone(),
@@ -502,7 +533,7 @@ impl Scheduler {
                     engine_id: stage.engine_id.clone(),
                     attempt: NonZeroU32::MIN,
                     source_media: SourceMedia::new(&after_path)?,
-                    output_path: PathBuf::from(format!("preview-{index}.mkv")),
+                    output_path,
                     clip_range: (index == 0).then_some(range),
                     private_mode: request.private_mode,
                     params,
@@ -513,10 +544,7 @@ impl Scheduler {
                 } else {
                     required_vram_mb
                 },
-                validation: ArtifactValidation::Media(ArtifactExpectation {
-                    video_codec: Some("ffv1".into()),
-                    ..Default::default()
-                }),
+                validation,
             };
 
             let raw_report = if let Some(emit) = &mut on_progress {
@@ -656,9 +684,85 @@ pub(crate) fn normalize_job_path(path: &Path) -> io::Result<PathBuf> {
 
 struct VideoResult {
     artifact: Option<ValidatedArtifact>,
+    streams: Option<SourceStreams>,
+    engine_id: Option<String>,
     attempts: Vec<AttemptReport>,
     failure: Option<SchedulerError>,
 }
+
+struct SourceStreams {
+    duration_ms: (u64, u64),
+    audio_copy: bool,
+    output_audio_codecs: Vec<String>,
+}
+
+async fn source_streams(
+    tools: &MediaTools,
+    path: &Path,
+    clip: Option<hinomo_core::domain::ClipRange>,
+    cancel: &CancellationToken,
+) -> Result<SourceStreams, SchedulerError> {
+    let mut info =
+        ValidatedArtifact::probe_path(path, tools, std::time::Duration::from_secs(10)).await?;
+    if info.needs_video_duration_scan() {
+        let decoded = ValidatedArtifact::run_video_check(
+            tools.strict_decode_command(path),
+            info.duration_seconds,
+            cancel,
+        )
+        .await;
+        if cancel.is_cancelled() {
+            return Err(SchedulerError::Cancelled);
+        }
+        info.video_duration_ms = Some(
+            ArtifactExpectation::decoded_duration_ms(&decoded?)
+                .map_err(|_| SchedulerError::InvalidJob)?,
+        );
+    }
+    let audio_copy = info.audio_mp4_copy_compatible();
+    Ok(SourceStreams {
+        duration_ms: info
+            .expected_duration_bounds(clip)
+            .map_err(|_| SchedulerError::InvalidJob)?,
+        audio_copy,
+        output_audio_codecs: if audio_copy {
+            info.audio_codecs
+        } else {
+            vec!["aac".into(); info.audio_codecs.len()]
+        },
+    })
+}
+
+fn resume_validation(mut validation: ArtifactValidation) -> ArtifactValidation {
+    if let ArtifactValidation::Media(expected) = &mut validation {
+        expected.video_codec = None;
+        expected.allowed_video_codecs = Some(vec![
+            "ffv1".into(),
+            "hevc".into(),
+            "h264".into(),
+            "av1".into(),
+        ]);
+    }
+    validation
+}
+
+fn checkpoint_output(stage: &VideoStage) -> Result<(PathBuf, ArtifactValidation), SchedulerError> {
+    let mode = stage
+        .params
+        .get(CHECKPOINT_PARAM)
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| SchedulerError::InvalidJob)?
+        .unwrap_or_default();
+    Ok(video_output(
+        &stage.engine_id,
+        mode,
+        stage.artifact_name.clone(),
+        stage.validation.clone(),
+    ))
+}
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct SubtitleResult {
     original_track: Option<SubtitleTrack>,
@@ -828,18 +932,17 @@ impl SchedulerInner {
         } else {
             None
         };
-        let mut recovery_meta = if let Some(private) = private_workspace.as_ref().filter(|_| {
-            request
-                .stages
-                .iter()
-                .any(|stage| stage.engine_id == crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID)
-        }) {
+        let mosaic = request
+            .stages
+            .iter()
+            .find(|stage| crate::pipeline::is_kukkiri(&stage.engine_id));
+        let mut recovery_meta = if let (Some(private), Some(encode), Some(mosaic)) =
+            (&private_workspace, &options.final_encode, mosaic)
+        {
             let contract = OutputContract {
-                final_codec: options
-                    .final_encode
-                    .as_ref()
-                    .map(|c| c.codec)
-                    .ok_or(SchedulerError::InvalidJob)?,
+                final_video_engine_id: request.stages.last().map(|stage| stage.engine_id.clone()),
+                mosaic_engine_id: Some(mosaic.engine_id.clone()),
+                final_codec: encode.codec,
                 stage_order: job.stage_order.stages().to_vec(),
                 expected_stage_count: request.stages.len()
                     + usize::from(request.stt.is_some())
@@ -971,6 +1074,8 @@ impl SchedulerInner {
             (
                 VideoResult {
                     artifact: None,
+                    streams: None,
+                    engine_id: None,
                     attempts: Vec::new(),
                     failure: None,
                 },
@@ -1095,10 +1200,7 @@ impl SchedulerInner {
                             message: if job.private_mode.0 {
                                 None
                             } else {
-                                Some(format!(
-                                    "encoding {} with audio passthrough",
-                                    final_encode.codec.encoder()
-                                ))
+                                Some(format!("finalizing {}", final_encode.codec.codec_name()))
                             },
                         });
                     }
@@ -1113,10 +1215,13 @@ impl SchedulerInner {
                             &directory,
                             &workspace,
                             video_artifact,
+                            video.engine_id.as_deref(),
                             &source_path,
                             &subtitle_stem,
                             job.clip_range,
+                            video.streams,
                             recovery_meta.as_ref().is_some_and(|meta| meta.has_audio),
+                            job.private_mode.0,
                             final_encode,
                             subtitles.original_track.as_ref(),
                             subtitles.track.as_ref(),
@@ -1307,6 +1412,37 @@ impl SchedulerInner {
         Ok(())
     }
 
+    fn commit_video_checkpoint(
+        &self,
+        request: &JobRequest,
+        index: usize,
+        previous: Option<&ValidatedArtifact>,
+        verified: &ValidatedArtifact,
+    ) -> Result<(), SchedulerError> {
+        let job = &request.job;
+        let stage_id = &request.stages[index].stage_id;
+        if job.private_mode.0 {
+            self.memory.commit_checkpoint(&job.id, stage_id, verified)?;
+        } else {
+            self.sqlite.commit_checkpoint(&job.id, stage_id, verified)?;
+        }
+        if let Some(previous) = previous.filter(|prev| prev.path() != verified.path()) {
+            if let Err(error) = fs::remove_file(previous.path()) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    eprintln!("previous checkpoint retained: {}", error.kind());
+                    return Ok(());
+                }
+            }
+            let prev_stage_id = &request.stages[index - 1].stage_id;
+            if job.private_mode.0 {
+                self.memory.delete_checkpoint(&job.id, prev_stage_id)?;
+            } else {
+                self.sqlite.delete_checkpoint(&job.id, prev_stage_id)?;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_video(
         &self,
@@ -1318,74 +1454,94 @@ impl SchedulerInner {
         video_finished: &AtomicBool,
         progress: Option<&mpsc::UnboundedSender<JobProgressUpdate>>,
     ) -> VideoResult {
-        let mut artifact = None;
+        let mut artifact: Option<ValidatedArtifact> = None;
+        let mut streams = None;
         let mut attempts = Vec::new();
         let result: Result<(), SchedulerError> = async {
             if request.stages.is_empty() {
                 return Ok(());
+            }
+            let mut outputs = request
+                .stages
+                .iter()
+                .map(checkpoint_output)
+                .collect::<Result<Vec<_>, _>>()?;
+            if outputs
+                .iter()
+                .any(|(_, v)| matches!(v, ArtifactValidation::Media(_)))
+            {
+                let source = source_streams(
+                    &self.supervisor.media_tools.get(),
+                    source_path,
+                    request.job.clip_range,
+                    cancel,
+                )
+                .await?;
+                for (_, validation) in &mut outputs {
+                    if let ArtifactValidation::Media(expected) = validation {
+                        expected
+                            .constrain_duration(source.duration_ms)
+                            .map_err(|_| SchedulerError::InvalidJob)?;
+                    }
+                }
+                streams = Some(source);
             }
             let checkpoints = if request.job.private_mode.0 {
                 Vec::new()
             } else {
                 self.sqlite.checkpoints(&request.job.id)?
             };
-            let mut resumable = true;
-            for (index, stage) in request.stages.iter().enumerate() {
+            let mut start = 0;
+            for index in (0..request.stages.len()).rev() {
                 if cancel.is_cancelled() {
                     return Err(SchedulerError::Cancelled);
                 }
+                let stage = &request.stages[index];
+                let Some(previous) = checkpoints
+                    .iter()
+                    .find(|entry| entry.stage_id == stage.stage_id)
+                    .and_then(|entry| {
+                        ValidatedArtifact::from_existing(workspace, &entry.path).ok()
+                    })
+                else {
+                    continue;
+                };
+                let validation = resume_validation(outputs[index].1.clone());
+                if previous
+                    .verify_media(
+                        &self.supervisor.media_tools.get(),
+                        &validation,
+                        std::time::Duration::from_secs(5),
+                        cancel,
+                    )
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                start = index + 1;
+                artifact = Some(previous);
+                if let Some(tx) = progress {
+                    for reused in &request.stages[..start] {
+                        let _ = tx.send(JobProgressUpdate {
+                            job_id: request.job.id.clone(),
+                            stage_id: reused.stage_id.clone(),
+                            phase: "checkpoint_reused".into(),
+                            completed: 1,
+                            total: 1,
+                            message: Some("skipped stage using saved checkpoint".into()),
+                        });
+                    }
+                }
+                break;
+            }
+            for (index, stage) in request.stages.iter().enumerate().skip(start) {
+                if cancel.is_cancelled() {
+                    return Err(SchedulerError::Cancelled);
+                }
+                let (output_path, validation) = &outputs[index];
                 let mut params = stage.params.clone();
-                let mode: CheckpointMode = params
-                    .remove(CHECKPOINT_PARAM)
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(|_| SchedulerError::InvalidJob)?
-                    .unwrap_or_default();
-                let nvenc =
-                    mode == CheckpointMode::NearLosslessNvenc && index + 1 < request.stages.len();
-                let mut checkpoint_validation = stage.validation.clone();
-                if nvenc {
-                    if let ArtifactValidation::Media(expected) = &mut checkpoint_validation {
-                        expected.video_codec = Some("hevc".into());
-                    }
-                }
-                if resumable {
-                    if let Some(previous) = checkpoints
-                        .iter()
-                        .find(|entry| entry.stage_id == stage.stage_id)
-                        .and_then(|entry| {
-                            ValidatedArtifact::from_existing(workspace, &entry.path).ok()
-                        })
-                    {
-                        if previous
-                            .verify_media(
-                                &self.supervisor.media_tools.get(),
-                                &checkpoint_validation,
-                                std::time::Duration::from_secs(5),
-                            )
-                            .await
-                            .is_ok()
-                        {
-                            if let Some(tx) = progress {
-                                let _ = tx.send(JobProgressUpdate {
-                                    job_id: request.job.id.clone(),
-                                    stage_id: stage.stage_id.clone(),
-                                    phase: "checkpoint_reused".into(),
-                                    completed: 1,
-                                    total: 1,
-                                    message: if request.job.private_mode.0 {
-                                        None
-                                    } else {
-                                        Some("skipped stage using saved checkpoint".into())
-                                    },
-                                });
-                            }
-                            artifact = Some(previous);
-                            continue;
-                        }
-                    }
-                    resumable = false;
-                }
+                params.remove(CHECKPOINT_PARAM);
                 let source = match &artifact {
                     Some(artifact) => {
                         SourceMedia::new(artifact.path()).map_err(|_| SchedulerError::InvalidJob)?
@@ -1407,7 +1563,7 @@ impl SchedulerInner {
                         engine_id: stage.engine_id.clone(),
                         attempt: NonZeroU32::new(attempt).unwrap(),
                         source_media: source.clone(),
-                        output_path: stage.artifact_name.clone(),
+                        output_path: output_path.clone(),
                         clip_range,
                         private_mode: request.job.private_mode,
                         params: params.clone(),
@@ -1438,7 +1594,7 @@ impl SchedulerInner {
                                 } else {
                                     stage.required_vram_mb
                                 },
-                                validation: stage.validation.clone(),
+                                validation: validation.clone(),
                             },
                             cancel.clone(),
                             observer,
@@ -1459,38 +1615,12 @@ impl SchedulerInner {
                             if artifact.is_none() && !request.job.private_mode.0 {
                                 self.verify_job_source(&request.job).await?;
                             }
-                            let verified = if nvenc {
-                                let encoded = encode_checkpoint(
-                                    &lease,
-                                    &self.supervisor.media_tools.get(),
-                                    workspace,
-                                    &verified,
-                                    &checkpoint_validation,
-                                    cancel,
-                                )
-                                .await?;
-                                fs::remove_file(verified.path())?;
-                                if let Some(last) = attempts.last_mut() {
-                                    last.disposition =
-                                        AttemptDisposition::Completed(encoded.clone());
-                                }
-                                encoded
-                            } else {
-                                verified
-                            };
-                            if request.job.private_mode.0 {
-                                self.memory.commit_checkpoint(
-                                    &request.job.id,
-                                    &stage.stage_id,
-                                    &verified,
-                                )?;
-                            } else {
-                                self.sqlite.commit_checkpoint(
-                                    &request.job.id,
-                                    &stage.stage_id,
-                                    &verified,
-                                )?;
-                            }
+                            self.commit_video_checkpoint(
+                                request,
+                                index,
+                                artifact.as_ref(),
+                                &verified,
+                            )?;
                             artifact = Some(verified);
                             break;
                         }
@@ -1570,16 +1700,18 @@ impl SchedulerInner {
                         _ => return Err(SchedulerError::StageFailed),
                     }
                 }
-                if index + 1 == request.stages.len() {
-                    self.finish_video(machine, video_finished)?;
-                    return Ok(());
-                }
             }
             self.finish_video(machine, video_finished)?;
             Ok(())
         }
         .await;
         VideoResult {
+            streams,
+            engine_id: result
+                .as_ref()
+                .ok()
+                .and_then(|_| request.stages.last())
+                .map(|stage| stage.engine_id.clone()),
             artifact,
             attempts,
             failure: result.err(),
@@ -1829,46 +1961,69 @@ fn spawn_progress_forwarder(
     })
 }
 
-async fn encode_checkpoint(
-    lease: &gpu::GpuLease,
-    tools: &MediaTools,
-    workspace: &Path,
-    source: &ValidatedArtifact,
-    validation: &ArtifactValidation,
-    cancel: &CancellationToken,
-) -> Result<ValidatedArtifact, SchedulerError> {
-    let path = workspace.join(format!("checkpoint-{}.mkv", Uuid::new_v4()));
-    let mut command = tools
-        .final_encode_command(source.path(), &path, NvencCodec::Hevc)
-        .map_err(|_| SchedulerError::InvalidJob)?;
-    let end = command.args.len() - 1;
-    command.args.splice(
-        end..end,
-        ["-rc", "constqp", "-qp", "12"].map(OsString::from),
-    );
-    let result = async {
-        let mut child = crate::background_command(command.program)
-            .args(command.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
-        let status = lease.wait_encoder(&mut child, workspace, cancel).await?;
-        if !status.success() {
-            return Err(SchedulerError::StageFailed);
-        }
-        let artifact = ValidatedArtifact::from_existing(workspace, &path)?;
-        artifact
-            .verify_media(tools, validation, std::time::Duration::from_secs(5))
-            .await?;
-        Ok(artifact)
+#[allow(clippy::too_many_arguments)]
+async fn final_video_command(
+    video: &ValidatedArtifact,
+    engine_id: Option<&str>,
+    source_media: &Path,
+    clip_range: Option<hinomo_core::domain::ClipRange>,
+    subtitle_path: Option<&Path>,
+    subtitle_lang: Option<&str>,
+    destination: &Path,
+    config: &FinalEncodeConfig,
+    audio_copy: bool,
+) -> Result<hinomo_media::MediaCommand, hinomo_media::MediaError> {
+    let tools = &config.media_tools;
+    let copy_video = engine_id.is_some_and(|id| id.starts_with("mosaic-kukkiri-"))
+        && destination
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+        && video
+            .probe_media(tools, std::time::Duration::from_secs(5))
+            .await
+            .is_ok_and(|info| {
+                info.is_mp4_container()
+                    && info.video_codec == config.codec.codec_name()
+                    && info.pix_fmt.as_deref() == Some("yuv420p")
+            });
+    tools.final_mux_with_audio_mode(
+        video.path(),
+        source_media,
+        clip_range,
+        subtitle_path,
+        subtitle_lang,
+        destination,
+        (!copy_video).then_some(config.codec),
+        audio_copy,
+    )
+}
+
+fn ffmpeg_error_summary(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let last = lines.next_back().unwrap_or_default();
+    let cause = lines
+        .clone()
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            ["could not", "failed", "error", "invalid", "unsupported"]
+                .iter()
+                .any(|key| lower.contains(key))
+        })
+        .or_else(|| lines.next_back())
+        .unwrap_or_default();
+    let clean = |line: &str, limit| {
+        line.chars()
+            .filter(|c| !c.is_control())
+            .take(limit)
+            .collect::<String>()
+    };
+    if cause.is_empty() || cause == last {
+        return clean(last, 200);
     }
-    .await;
-    if result.is_err() && !matches!(result, Err(SchedulerError::GpuUnavailable)) {
-        let _ = fs::remove_file(path);
-    }
-    result
+    let cause = clean(cause, 125);
+    let last = clean(last, 197 - cause.chars().count());
+    format!("{cause} | {last}")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1877,10 +2032,13 @@ async fn publish_encoded_outputs(
     directory: &Path,
     workspace: &Path,
     video: &ValidatedArtifact,
+    engine_id: Option<&str>,
     source_media: &Path,
     subtitle_stem: &str,
     clip_range: Option<hinomo_core::domain::ClipRange>,
+    streams: Option<SourceStreams>,
     require_audio: bool,
+    private_mode: bool,
     final_encode: &FinalEncodeConfig,
     original_subtitles: Option<&SubtitleTrack>,
     subtitles: Option<&SubtitleTrack>,
@@ -1890,6 +2048,10 @@ async fn publish_encoded_outputs(
     if cancel.is_cancelled() {
         return Err(SchedulerError::Cancelled);
     }
+    let streams = match streams {
+        Some(streams) => streams,
+        None => source_streams(&final_encode.media_tools, source_media, clip_range, cancel).await?,
+    };
     let mut subtitle_artifacts = Vec::new();
     let mut temp_mux_srt: Option<PathBuf> = None;
     let mut mux_subtitle_path: Option<PathBuf> = None;
@@ -1949,17 +2111,19 @@ async fn publish_encoded_outputs(
         Uuid::new_v4(),
         final_encode.codec.file_extension()
     ));
-    let command = match final_encode
-        .media_tools
-        .final_encode_with_audio_and_subtitles_command(
-            video.path(),
-            source_media,
-            clip_range,
-            mux_subtitle_path.as_deref(),
-            mux_subtitle_lang.as_deref(),
-            &destination,
-            final_encode.codec,
-        ) {
+    let command = match final_video_command(
+        video,
+        engine_id,
+        source_media,
+        clip_range,
+        mux_subtitle_path.as_deref(),
+        mux_subtitle_lang.as_deref(),
+        &destination,
+        final_encode,
+        streams.audio_copy,
+    )
+    .await
+    {
         Ok(command) => command,
         Err(_) => {
             if let Some(temp) = &temp_mux_srt {
@@ -1975,7 +2139,7 @@ async fn publish_encoded_outputs(
         .args(&command.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
     {
@@ -1990,7 +2154,19 @@ async fn publish_encoded_outputs(
             return Err(error.into());
         }
     };
+    let stderr = child.stderr.take().expect("piped FFmpeg stderr");
+    let mut reader = tokio::spawn(crate::supervisor::drain_stderr(
+        stderr,
+        if private_mode { 0 } else { 16 * 1024 },
+    ));
     let status = lease.wait_encoder(&mut child, workspace, cancel).await;
+    let stderr = match tokio::time::timeout(std::time::Duration::from_secs(2), &mut reader).await {
+        Ok(Ok((tail, _))) => tail,
+        _ => {
+            reader.abort();
+            Vec::new()
+        }
+    };
     if matches!(status, Err(SchedulerError::GpuUnavailable)) {
         return Err(SchedulerError::GpuUnavailable);
     }
@@ -2008,31 +2184,50 @@ async fn publish_encoded_outputs(
         for artifact in &subtitle_artifacts {
             let _ = fs::remove_file(&artifact.path);
         }
-        return Err(SchedulerError::StageFailed);
+        let mut detail = status.to_string();
+        if !private_mode {
+            let summary = ffmpeg_error_summary(&stderr);
+            if !summary.is_empty() {
+                detail.push_str(" - ");
+                detail.push_str(&summary);
+            }
+        }
+        let error = SchedulerError::FinalOutputFailed(detail);
+        if !private_mode {
+            eprintln!("{error}");
+        }
+        return Err(error);
     }
     let expectation = ArtifactExpectation {
         video_codec: Some(final_encode.codec.codec_name().into()),
+        duration_ms: Some(streams.duration_ms),
+        audio_codecs: Some(streams.output_audio_codecs),
         ..Default::default()
     };
-    let verify_tools = final_encode.media_tools.clone();
-    let verify_path = destination.clone();
-    let expect_subtitle = mux_subtitle_path.is_some();
-    let verified = tokio::task::spawn_blocking(move || {
-        let info = verify_tools.verify_artifact(&verify_path, &expectation)?;
-        info.require_audio(require_audio)?;
-        if expect_subtitle && info.subtitle_codecs.is_empty() {
-            return Err(hinomo_media::MediaError::InvalidArtifact(
-                "expected soft-muxed subtitle stream",
-            ));
-        }
-        Ok::<_, hinomo_media::MediaError>(info)
-    })
-    .await
-    .map_err(|_| SchedulerError::Worker)?;
-    if verified.is_err() {
+    let verified = async {
+        let output = ValidatedArtifact::from_existing(directory, &destination)?;
+        output
+            .verify_video(
+                &final_encode.media_tools,
+                &expectation,
+                std::time::Duration::from_secs(5),
+                cancel,
+            )
+            .await
+    }
+    .await;
+    if cancel.is_cancelled()
+        || !verified.is_ok_and(|info| {
+            info.require_audio(require_audio).is_ok()
+                && (mux_subtitle_path.is_none() || !info.subtitle_codecs.is_empty())
+        })
+    {
         let _ = fs::remove_file(&destination);
         for artifact in &subtitle_artifacts {
             let _ = fs::remove_file(&artifact.path);
+        }
+        if cancel.is_cancelled() {
+            return Err(SchedulerError::Cancelled);
         }
         return Err(SchedulerError::StageFailed);
     }

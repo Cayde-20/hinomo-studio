@@ -419,6 +419,14 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub fn delete_checkpoint(&self, job_id: &str, stage_id: &str) -> Result<(), StoreError> {
+        self.db.lock().map_err(|_| StoreError::Invalid)?.execute(
+            "DELETE FROM checkpoints WHERE job_id=?1 AND stage_id=?2",
+            params![job_id, stage_id],
+        )?;
+        Ok(())
+    }
+
     pub fn checkpoints(&self, job_id: &str) -> Result<Vec<StoredCheckpoint>, StoreError> {
         let db = self.db.lock().map_err(|_| StoreError::Invalid)?;
         let mut query =
@@ -619,8 +627,7 @@ impl SqliteStore {
                         })
                     })?
                     .collect::<Result<_, _>>()?;
-                let mut completed = Vec::new();
-                for &stage in &stage_order {
+                let last = stage_order.iter().rposition(|&stage| {
                     let expected_stage_id = parsed_plan
                         .as_ref()
                         .and_then(|stages| {
@@ -630,19 +637,14 @@ impl SqliteStore {
                                 .map(|entry| entry.stage_id.as_str())
                         })
                         .unwrap_or_else(|| canonical_stage_id(stage));
-                    let valid = checkpoints
+                    checkpoints
                         .iter()
                         .find(|entry| entry.stage_id == expected_stage_id)
                         .is_some_and(|entry| {
                             ValidatedArtifact::from_existing(workspace_path, &entry.path).is_ok()
-                        });
-                    if valid {
-                        completed.push(stage);
-                    } else {
-                        break;
-                    }
-                }
-                completed
+                        })
+                });
+                stage_order[..last.map_or(0, |index| index + 1)].to_vec()
             };
 
             let resumable = !has_subtitle_pipeline
@@ -983,6 +985,12 @@ impl MemoryStore {
             stage_id: stage_id.into(),
             path: artifact.path().into(),
         });
+        Ok(())
+    }
+    pub fn delete_checkpoint(&self, job_id: &str, stage_id: &str) -> Result<(), StoreError> {
+        let mut jobs = self.jobs.lock().map_err(|_| StoreError::Invalid)?;
+        let (_, checkpoints) = jobs.get_mut(job_id).ok_or(StoreError::Invalid)?;
+        checkpoints.retain(|entry| entry.stage_id != stage_id);
         Ok(())
     }
     pub fn finish(&self, job_id: &str) -> Result<(), StoreError> {

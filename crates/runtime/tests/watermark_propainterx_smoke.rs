@@ -69,7 +69,7 @@ fn run_tool(arguments: &[&str]) -> std::process::Output {
 }
 
 fn video_dependencies_available() -> bool {
-    video_dependencies::available(false)
+    video_dependencies::available(true)
 }
 
 fn make_source(directory: &Path, frames: u32) -> PathBuf {
@@ -142,6 +142,11 @@ with av.open(src_path) as s:
 with av.open(out_path) as o:
     ov = o.streams.video[0]
     assert ov.codec_context.name == codec, ov.codec_context.name
+    if codec == "h264":
+        assert ov.codec_context.pix_fmt == "yuv420p"
+        with open(out_path, "rb") as file:
+            header = file.read(65536)
+        assert b"x264" in header and b"crf=14.0" in header
     assert (ov.codec_context.width, ov.codec_context.height) == src_dims
     out_frames = [f.to_ndarray(format="rgb24") for f in o.decode(ov)]
 assert len(out_frames) == frames, (len(out_frames), frames)
@@ -151,11 +156,12 @@ diff = numpy.abs(
     - out_frames[0][int(h*0.2):int(h*0.45), int(w*0.2):int(w*0.5)].astype(int)
 ).mean()
 assert diff > 0.1, f"expected ROI to be modified (mean delta {diff})"
-for a, b in zip(src_frames, out_frames):
-    assert numpy.array_equal(a[24:34,40:56], b[24:34,40:56])
-assert numpy.any(src_frames[2][48:57,105:116] != out_frames[2][48:57,105:116])
-assert numpy.array_equal(src_frames[2][48:57,88:96], out_frames[2][48:57,88:96])
-assert numpy.array_equal(src_frames[5][48:57,105:116], out_frames[5][48:57,105:116])
+delta = numpy.abs(numpy.asarray(src_frames, dtype=int) - numpy.asarray(out_frames, dtype=int))
+tolerance = 0 if codec == "ffv1" else 6
+assert delta[:,24:34,40:56].mean(axis=(1,2,3)).max() <= tolerance
+assert delta[2,48:57,105:116].mean() > tolerance
+assert delta[2,48:57,88:96].mean() <= tolerance
+assert delta[5,48:57,105:116].mean() <= tolerance
 "#;
     let check = Command::new(python())
         .args([
@@ -258,11 +264,14 @@ async fn dry_run_inpaint_writes_ffv1_and_mp4_with_chunk_progress() {
     let root = tempfile::tempdir().unwrap();
     let source = make_source(root.path(), 20);
     for (name, codec) in [("out.mkv", "ffv1"), ("out.mp4", "h264")] {
+        let mut attempt = request(root.path(), &source, name, None, dry_run_params(6));
+        attempt.validation = ArtifactValidation::Media(hinomo_media::ArtifactExpectation {
+            video_codec: Some(codec.into()),
+            dimensions: Some((160, 96)),
+            ..Default::default()
+        });
         let report = supervisor()
-            .execute(
-                request(root.path(), &source, name, None, dry_run_params(6)),
-                CancellationToken::new(),
-            )
+            .execute(attempt, CancellationToken::new())
             .await
             .unwrap();
         let AttemptDisposition::Completed(artifact) = &report.disposition else {

@@ -174,11 +174,11 @@ export function ExportSettings({
       <VStack gap={2}>
         <Selector label={t("checkpoint")} labelTooltip={t("checkpointHint")} value={checkpointMode}
           options={[
-            { value: "lossless_ffv1", label: t("lossless") },
             { value: "near_lossless_nvenc", label: t("near") },
+            { value: "lossless_ffv1", label: t("lossless") },
           ]}
           onChange={value => persist({
-            checkpointMode: value === "near_lossless_nvenc" ? value : "lossless_ffv1",
+            checkpointMode: value === "lossless_ffv1" ? value : "near_lossless_nvenc",
           })}
         />
         <Selector label={t("power")} labelTooltip={t("powerHint")} value={powerEventsReady ? powerAction : "none"}

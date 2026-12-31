@@ -219,8 +219,8 @@ impl MediaTools {
         if let Some(path) = &options.subtitle_path {
             let tolerance = options
                 .expectation
-                .duration_ms
-                .map_or(250, |(_, tolerance)| tolerance);
+                .duration_bounds()
+                .map_or(250, |(min, max)| (max - min) / 2);
             check_subtitles(
                 &mut report,
                 path,

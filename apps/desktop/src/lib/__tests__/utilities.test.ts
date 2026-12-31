@@ -36,6 +36,59 @@ test("All languages cover every message", () => {
   assert.equal(translate("zh-CN", "loadVideo"), "\u52a0\u8f7d\u89c6\u9891");
 });
 
+test("pipeline summary distinguishes conditional video copy from audio conversion", () => {
+  for (const [lang, copy] of [["en", "Copy"], ["ko", "복사"], ["zh-CN", "复制"]] as const) {
+    const { copyIfCompatible, finalEncodeDesc } = translations[lang];
+    assert.ok(copyIfCompatible.includes(copy) && copyIfCompatible.includes("NVENC"));
+    assert.ok(finalEncodeDesc.includes("AAC") && !finalEncodeDesc.includes("NVENC"));
+  }
+});
+
+test("both READMEs describe conditional export and the registered NVENC suite", () => {
+  const root = new URL("../../../../../", import.meta.url);
+  const script = readFileSync(new URL("scripts/run-gpu-verification.ps1", root), "utf8");
+  const names = script.split("$nvencTests = @(")[1].split(")")[0].match(/'[^']+'/g) ?? [];
+  assert.ok(names.length > 0);
+  assert.equal(new Set(names).size, names.length);
+  for (const [file, section, copy, count] of [
+    ["README.md", "Media pipeline", "copies", `${names.length} NVENC`],
+    ["README.ko.md", "영상 처리", "복사", `NVENC ${names.length}건`],
+  ]) {
+    const readme = readFileSync(new URL(file, root), "utf8");
+    const row = readme.split("\n").find(line => line.startsWith(`| ${section} |`));
+    for (const term of ["kukkiri", "MP4", "yuv420p", copy, "NVENC", "AAC", "256"]) assert.ok(row?.includes(term));
+    assert.ok(readme.includes(count));
+  }
+});
+
+test("MP4 audio hints cover compatible copy and automatic AAC conversion", () => {
+  for (const [lang, copy] of [["en", "cop"], ["ko", "복사"], ["zh-CN", "复制"]] as const) {
+    const { passthrough, audioPassthrough, finalEncodeDesc } = translations[lang];
+    for (const text of [passthrough, audioPassthrough, finalEncodeDesc]) {
+      assert.ok(text.includes(copy) && text.includes("AAC"));
+    }
+    assert.ok(passthrough.includes("256"));
+  }
+});
+
+test("final codec labels and hints cover both stream copy and NVENC", () => {
+  for (const [lang, label, copy] of [["en", "Final video codec", "copied"], ["ko", "최종 영상 코덱", "복사"], ["zh-CN", "最终视频编码", "复制"]] as const) {
+    const messages = translations[lang];
+    assert.equal(messages.codec, label);
+    for (const option of [messages.codecH264, messages.codecHevc, messages.codecAv1]) assert.ok(!option.includes("NVENC"));
+    for (const term of ["kukkiri", "MP4", "yuv420p", copy, "NVENC"]) assert.ok(messages.codecHint.includes(term));
+  }
+});
+
+test("checkpoint hints and ADR distinguish kukkiri from mode-dependent outputs", () => {
+  for (const [lang, both] of [["en", "both modes"], ["ko", "두 모드 모두"], ["zh-CN", "两种模式"]] as const) {
+    const hint = translate(lang, "checkpointHint");
+    for (const term of ["kukkiri", both, "H.264 MP4", "FFV1 MKV"]) assert.ok(hint.includes(term));
+  }
+  const adr = readFileSync(new URL("../../../../../docs/adr/0007-lossless-checkpoints-and-vram-tier-oom-backoff.md", import.meta.url), "utf8");
+  for (const term of ["UI", "near_lossless_nvenc", "Rust", "lossless_ffv1", "두 모드 모두", "format_name", "yuv420p", "-c:v copy"]) assert.ok(adr.includes(term));
+});
+
 test("Timecode round trip, bounds and invalid input", () => {
   for (const ms of [0, 1, 993, 60000, 3599999, 3600000, 360000123]) {
     assert.equal(parseTimecode(formatTimecode(ms)), ms);
@@ -59,6 +112,7 @@ test("Preferences survive reload and reject corrupt storage", () => {
   Object.defineProperty(globalThis, "localStorage", { value: localStorage, configurable: true });
   const defaults = readPreferences();
   assert.equal(defaults.language, "en");
+  assert.equal(defaults.checkpointMode, "near_lossless_nvenc");
   assert.equal(defaults.powerAction, "none");
   assert.equal(defaults.onlyIfAllSucceeded, true);
   const changes: Partial<Preferences> = {
@@ -84,6 +138,10 @@ test("Preferences survive reload and reject corrupt storage", () => {
   assert.deepEqual(deleteMaskPreset("mask"), []);
   assert.equal(loadMaskPreset("mask"), undefined);
   assert.deepEqual(readPreferences(), { ...defaults, ...changes });
+  updatePreferences({ checkpointMode: "lossless_ffv1" });
+  assert.equal(readPreferences().checkpointMode, "lossless_ffv1");
+  storage.set("hinomo.preferences", '{"checkpointMode":"unknown"}');
+  assert.equal(readPreferences().checkpointMode, "near_lossless_nvenc");
   storage.set("hinomo.preferences", "bad");
   assert.deepEqual(readPreferences(), defaults);
   storage.set("hinomo.preferences", '{"powerAction":"invalid","maskPresets":[null]}');

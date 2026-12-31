@@ -65,6 +65,9 @@ export function PipelineSettings({
     setSeedModelPath, dryRunUpscale, setDryRunUpscale, scaleOptions, applySeedVr2Preset,
   } = upscale;
 
+  const lastStage = pipeline.activeStageOrder.at(-1);
+  const canCopy = lastStage && selectedEngineIdForStage(lastStage).startsWith("mosaic-kukkiri-");
+
   return (
     <VStack gap={3}>
       <HStack hAlign="between" vAlign="center">
@@ -682,7 +685,16 @@ export function PipelineSettings({
       <List density="compact">
         <ListItem
           label={t("encode")}
-          description={`NVENC ${codec.toUpperCase()} + ${t("finalEncodeDesc")}`}
+          description={
+            <VStack gap={0}>
+              <Text type="supporting" color="secondary" textWrap="wrap">
+                {codec.toUpperCase()} · {canCopy ? t("copyIfCompatible") : "NVENC"}
+              </Text>
+              <Text type="supporting" color="secondary" textWrap="wrap">
+                {t("finalEncodeDesc")}
+              </Text>
+            </VStack>
+          }
           startContent={
             <Icon icon={FilmIcon} size="sm" />
           }

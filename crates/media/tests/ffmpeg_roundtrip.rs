@@ -117,6 +117,7 @@ fn ffv1_checkpoint_and_nvenc_output_preserve_the_audio_packets() {
     let expected = |codec: &str| ArtifactExpectation {
         dimensions: Some((320, 240)),
         video_codec: Some(codec.into()),
+        allowed_video_codecs: None,
         audio_codecs: Some(vec!["aac".into()]),
         duration_ms: Some((1000, 100)),
     };
@@ -218,6 +219,7 @@ fn probe_frame_extraction_and_clip_range_audio_mux_work_end_to_end() {
             &ArtifactExpectation {
                 dimensions: Some((320, 240)),
                 video_codec: Some("hevc".into()),
+                allowed_video_codecs: None,
                 audio_codecs: Some(vec!["aac".into()]),
                 duration_ms: Some((1500, 250)),
             },

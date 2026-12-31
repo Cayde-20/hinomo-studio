@@ -22,7 +22,7 @@ const defaults: Preferences = {
   language: "en",
   outputDirectory: "",
   sameAsSource: false,
-  checkpointMode: "lossless_ffv1",
+  checkpointMode: "near_lossless_nvenc",
   powerAction: "none",
   onlyIfAllSucceeded: true,
   maskPresets: [],
@@ -48,7 +48,7 @@ export function readPreferences(): Preferences {
       outputDirectory: typeof saved.outputDirectory === "string" ? saved.outputDirectory : "",
       sameAsSource: saved.sameAsSource === true,
       checkpointMode:
-        saved.checkpointMode === "near_lossless_nvenc" ? saved.checkpointMode : "lossless_ffv1",
+        saved.checkpointMode === "lossless_ffv1" ? saved.checkpointMode : defaults.checkpointMode,
       powerAction: ["sleep", "shutdown"].includes(saved.powerAction) ? saved.powerAction : "none",
       onlyIfAllSucceeded: saved.onlyIfAllSucceeded !== false,
       maskPresets: Array.isArray(saved.maskPresets)

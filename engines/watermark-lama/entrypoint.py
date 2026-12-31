@@ -211,7 +211,7 @@ def encode_frames(session, request, modules, inpaint_factory):
                 context.options = {"level": "3", "slicecrc": "1"}
             else:
                 context.pix_fmt = "yuv420p"
-                context.options = {"crf": "18", "preset": "medium"}
+                context.options = {"crf": "14", "preset": "fast"}
             time_base = Fraction(rate.denominator, rate.numerator)
             context.time_base = time_base
 
