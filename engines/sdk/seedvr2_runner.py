@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import urllib.request
+from contextlib import ExitStack
 from fractions import Fraction
 from pathlib import Path
 
@@ -357,6 +358,14 @@ def estimate_total(container, stream, rate, clip_range):
     return 1
 
 
+def _remove_partial(output, created):
+    try:
+        if os.path.samestat(created, output.stat(follow_symlinks=False)):
+            output.unlink()
+    except FileNotFoundError:
+        pass
+
+
 def encode_frames(session, engine_id, request, prepare, build):
     modules = load_modules()
     av, cv2, numpy = modules
@@ -372,10 +381,11 @@ def encode_frames(session, engine_id, request, prepare, build):
     except (av.error.FFmpegError, OSError) as error:
         raise EngineFailure("INVALID_INPUT", "source media cannot be opened") from error
 
-    with source:
-        if not source.streams.video:
+    with ExitStack() as cleanup, source:
+        stream = next((s for s in source.streams.video
+                       if not s.disposition & av.stream.Disposition.attached_pic), None)
+        if stream is None:
             _invalid("source media has no video stream")
-        stream = source.streams.video[0]
         stream.codec_context.thread_type = "AUTO"
         in_width, in_height = stream.codec_context.width, stream.codec_context.height
         if not in_width or not in_height:
@@ -384,6 +394,29 @@ def encode_frames(session, engine_id, request, prepare, build):
         rate = stream.average_rate or stream.guessed_rate
         if not rate:
             _invalid("source frame rate is unknown")
+
+        def frames():
+            for decoded in source.decode(stream):
+                moment = decoded.time if decoded.time is not None else start_seconds
+                if moment < start_seconds:
+                    continue
+                if moment >= end_seconds:
+                    break
+                if decoded.is_corrupt:
+                    _invalid("source video frame is corrupt")
+                yield decoded
+
+        offset = clip["start_ms"] * 1000 if clip else 0
+        try:
+            if clip:
+                source.seek(offset, backward=True)
+            if not request["dry_run"]:
+                if next(frames(), None) is None:
+                    _invalid("no frames fall inside the requested range")
+                source.seek(offset, backward=True)
+        except (av.error.FFmpegError, OSError) as error:
+            raise EngineFailure("INVALID_INPUT", "cannot decode the first video frame") from error
+
         total = estimate_total(source, stream, rate, clip)
         session.progress(
             0,
@@ -401,11 +434,13 @@ def encode_frames(session, engine_id, request, prepare, build):
             if session.cancelled.is_set():
                 return False
             upscale_batch = build(request, modules, model)
-        if clip:
-            source.seek(clip["start_ms"] * 1000, backward=True)
-
         output.parent.mkdir(parents=True, exist_ok=True)
-        with av.open(str(output), "w") as sink:
+        try:
+            destination = output.open("xb")
+        except FileExistsError:
+            _invalid("output path already exists")
+        cleanup.callback(_remove_partial, output, os.fstat(destination.fileno()))
+        with destination, av.open(destination, "w") as sink:
             video = sink.add_stream(codec, rate=rate)
             context = video.codec_context
             context.width, context.height = output_size
@@ -449,12 +484,7 @@ def encode_frames(session, engine_id, request, prepare, build):
                 )
                 return True
 
-            for decoded in source.decode(stream):
-                moment = decoded.time if decoded.time is not None else start_seconds
-                if moment < start_seconds:
-                    continue
-                if moment >= end_seconds:
-                    break
+            for decoded in frames():
                 if session.cancelled.is_set():
                     return False
                 buffer.append(decoded.to_ndarray(format="rgb24")[:in_height, :in_width].copy())
@@ -470,17 +500,12 @@ def encode_frames(session, engine_id, request, prepare, build):
             for packet in video.encode(None):
                 sink.mux(packet)
         session.progress(done, done, f"upscale complete ({engine_id})")
+        cleanup.pop_all()
     return True
 
 
 def run(session, engine_id, request, prepare, build):
-    finished = False
-    try:
-        finished = encode_frames(session, engine_id, request, prepare, build)
-    finally:
-        if not finished:
-            request["output"].unlink(missing_ok=True)
-    if not finished:
+    if not encode_frames(session, engine_id, request, prepare, build):
         session.emit("cancelled")
         return 0
     session.result(request["output"])
