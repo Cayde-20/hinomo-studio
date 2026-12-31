@@ -357,8 +357,9 @@ def estimate_total(container, stream, rate, clip_range):
     return 1
 
 
-def encode_frames(session, engine_id, request, modules, upscaler_factory):
-    av, cv2, _ = modules
+def encode_frames(session, engine_id, request, prepare, build):
+    modules = load_modules()
+    av, cv2, numpy = modules
     output = request["output"]
     codec = CODECS[output.suffix.lower()]
     clip = request["clip_range"]
@@ -376,6 +377,10 @@ def encode_frames(session, engine_id, request, modules, upscaler_factory):
             _invalid("source media has no video stream")
         stream = source.streams.video[0]
         stream.codec_context.thread_type = "AUTO"
+        in_width, in_height = stream.codec_context.width, stream.codec_context.height
+        if not in_width or not in_height:
+            _invalid("source video dimensions are unknown")
+        scale, output_size = resolve_target(request["target"], in_width, in_height)
         rate = stream.average_rate or stream.guessed_rate
         if not rate:
             _invalid("source frame rate is unknown")
@@ -386,9 +391,16 @@ def encode_frames(session, engine_id, request, modules, upscaler_factory):
             f"loading {engine_id} (batch={batch_size})",
         )
 
-        in_width, in_height = stream.codec_context.width, stream.codec_context.height
-        scale, output_size = resolve_target(request["target"], in_width, in_height)
-        upscale_batch = upscaler_factory(scale)
+        request = {**request, "scale": scale}
+        if request["dry_run"]:
+            upscale_batch = build_dry_run_batch_upscaler(request, cv2, numpy)
+        else:
+            if session.cancelled.is_set():
+                return False
+            model = prepare(session, request)
+            if session.cancelled.is_set():
+                return False
+            upscale_batch = build(request, modules, model)
         if clip:
             source.seek(clip["start_ms"] * 1000, backward=True)
 
@@ -462,21 +474,9 @@ def encode_frames(session, engine_id, request, modules, upscaler_factory):
 
 
 def run(session, engine_id, request, prepare, build):
-    model = None
-    if not request["dry_run"]:
-        model = prepare(session, request)
-        if session.cancelled.is_set():
-            session.emit("cancelled")
-            return 0
-    modules = load_modules()
-    _, cv2, numpy = modules
-    if request["dry_run"]:
-        factory = lambda scale: build_dry_run_batch_upscaler({**request, "scale": scale}, cv2, numpy)
-    else:
-        factory = lambda scale: build({**request, "scale": scale}, modules, model)
     finished = False
     try:
-        finished = encode_frames(session, engine_id, request, modules, factory)
+        finished = encode_frames(session, engine_id, request, prepare, build)
     finally:
         if not finished:
             request["output"].unlink(missing_ok=True)

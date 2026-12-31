@@ -14,7 +14,8 @@ $exeName = 'hinomo-desktop.exe'
 $managed = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'portable-files.txt')
 $documents = @($managed -cnotmatch '^engines/')
 $engineFiles = @($managed -cmatch '^engines/')
-$excluded = '(?i)(^|/)(__pycache__|\.venv)(/|$)|\.(pyc|pdb|ckpt|safetensors|gguf|pth|pt|onnx|engine)$|^engines/sdk/test_(watermark_detect|cli_progress)\.py$'
+$sdkTests = '^engines/sdk/test_(watermark_detect|cli_progress|seedvr2_runner)\.py$'
+$excluded = '(?i)(^|/)(__pycache__|\.venv)(/|$)|\.(pyc|pdb|ckpt|safetensors|gguf|pth|pt|onnx|engine)$|' + $sdkTests
 
 function Assert-ExitCode([string]$command) {
     if ($LASTEXITCODE -ne 0) {
@@ -108,7 +109,7 @@ try {
     $repository = [IO.Directory]::GetParent($common).FullName
     $tracked = git ls-files engines
     Assert-ExitCode 'git ls-files'
-    $trackedEngines = @($tracked | Where-Object { $_ -cnotmatch '^engines/sdk/test_(watermark_detect|cli_progress)\.py$' })
+    $trackedEngines = @($tracked | Where-Object { $_ -cnotmatch $sdkTests })
     Assert-FileList $trackedEngines $engineFiles
     Push-Location -LiteralPath $desktop
     try {

@@ -8,7 +8,7 @@ import { Text } from "@astryxdesign/core/Text";
 import { useTranslation } from "../lib/language";
 import type { MessageKey } from "../lib/i18n";
 import type { OutputSize } from "../lib/types";
-import { editSize, resolveUpscaleOutput, type UpscaleOutput } from "../lib/upscaleOutput";
+import { createCustomSize, editSize, resolveUpscaleOutput, type UpscaleOutput } from "../lib/upscaleOutput";
 import type { detectionDefaults } from "../lib/watermarkDetection";
 
 export const painterDefaults = {
@@ -83,11 +83,7 @@ export function UpscaleOutputOptions({
         ]}
         onChange={(option) => {
           if (option === "custom") {
-            onChange({
-              width: size ? String(size.width) : "",
-              height: size ? String(size.height) : "",
-              lockAspect: !!source,
-            });
+            onChange(createCustomSize(size));
           } else {
             const factor = Number(option);
             if (factor === 1.5 || factor === 2 || factor === 3 || factor === 4) onChange(factor);

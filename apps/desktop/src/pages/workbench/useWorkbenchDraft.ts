@@ -4,7 +4,7 @@ import { painterPreset, recommendPreset, type PresetGoal } from "../../lib/hardw
 import { readPreferences, outputDirectoryBinding, updatePreferences, saveMaskPreset, deleteMaskPreset } from "../../lib/preferences";
 import { approvedFor, httpsOrigin, type RemoteApproval } from "../../lib/remoteApproval";
 import { detectionDefaults, detectionInput } from "../../lib/watermarkDetection";
-import { editSize, resolveUpscaleOutput, type UpscaleOutput } from "../../lib/upscaleOutput";
+import { applySourceSize, resolveUpscaleOutput, type UpscaleOutput } from "../../lib/upscaleOutput";
 import { flashDefaults, painterDefaults } from "../../components/StageOptions";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useToast } from "@astryxdesign/core/Toast";
@@ -608,8 +608,7 @@ export function useWorkbenchDraft({
       const probed = await probeMedia(path);
       if (generation !== probeGeneration.current) return;
       setMediaInfo(probed.media_info);
-      setUpscaleOutput(current => typeof current === "number" || !current.lockAspect
-        ? current : editSize(current, probed.media_info, "width", current.width));
+      setUpscaleOutput(current => applySourceSize(current, probed.media_info));
       setFrameDataUrl(probed.preview_frame_data_url);
       currentFrame.current = probed.preview_timestamp_ms;
       setFrameTimestampMs(probed.preview_timestamp_ms);

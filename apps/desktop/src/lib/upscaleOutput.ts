@@ -3,6 +3,19 @@ import type { OutputSize, UpscaleFactor } from "./types";
 type CustomSize = { width: string; height: string; lockAspect: boolean };
 export type UpscaleOutput = UpscaleFactor | CustomSize;
 
+export function createCustomSize(size: OutputSize | null): CustomSize {
+  return {
+    width: size ? String(size.width) : "",
+    height: size ? String(size.height) : "",
+    lockAspect: true,
+  };
+}
+
+export function applySourceSize(draft: UpscaleOutput, source: OutputSize): UpscaleOutput {
+  if (typeof draft === "number" || !draft.lockAspect) return draft;
+  return editSize(draft, source, "width", draft.width);
+}
+
 // Match the engine's 4:2:0 rounding, including half-way cases such as 854 × 1.5.
 const even = (value: number) => Math.max(2, 2 * Math.round(value / 2));
 

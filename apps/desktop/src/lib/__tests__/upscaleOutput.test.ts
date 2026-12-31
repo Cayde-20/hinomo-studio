@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { editSize, resolveUpscaleOutput } from "../upscaleOutput.ts";
+import { applySourceSize, createCustomSize, editSize, resolveUpscaleOutput } from "../upscaleOutput.ts";
 
 const hd = { width: 1280, height: 720 };
 const custom = { width: "1920", height: "1080", lockAspect: true };
@@ -35,6 +35,24 @@ test("custom dimensions select the smallest model covering both axes", () => {
     const exact = editSize(custom, hd, "width", String(hd.width * factor));
     assert.equal(resolveUpscaleOutput(exact, hd).usesLanczos, false);
   }
+});
+
+test("choosing custom before loading media links dimensions on the first edit", () => {
+  const source = { width: 854, height: 480 };
+  const draft = createCustomSize(null);
+  const loaded = applySourceSize(draft, source);
+  if (typeof loaded === "number") throw new Error("Loading media reset custom sizing");
+  assert.deepEqual(editSize(loaded, source, "width", "1280"), {
+    width: "1280", height: "720", lockAspect: true,
+  });
+  const beforeLoad = editSize(draft, null, "width", "1280");
+  assert.deepEqual(applySourceSize(beforeLoad, source), createCustomSize(hd));
+});
+
+test("loading another source preserves an explicit aspect unlock and scale factors", () => {
+  const unlocked = { ...custom, height: "900", lockAspect: false };
+  assert.deepEqual(applySourceSize(unlocked, hd), unlocked);
+  assert.equal(applySourceSize(1.5, hd), 1.5);
 });
 
 test("editing either dimension preserves the source aspect ratio until unlocked", () => {

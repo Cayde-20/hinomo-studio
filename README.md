@@ -175,6 +175,7 @@ Hinomo Studio/
 |   |   |-- kukkiri_output.py
 |   |   |-- seedvr2_runner.py
 |   |   |-- test_cli_progress.py
+|   |   |-- test_seedvr2_runner.py
 |   |   |-- test_watermark_detect.py
 |   |   |-- upscale_output.py
 |   |   |-- upscale_weights.json

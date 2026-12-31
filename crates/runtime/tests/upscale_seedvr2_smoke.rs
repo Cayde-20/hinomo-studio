@@ -423,10 +423,12 @@ async fn cancel_stops_batch_loop_and_removes_partial_output() {
 }
 
 #[tokio::test]
-async fn missing_or_corrupt_weights_are_rejected_before_imports() {
+async fn missing_or_corrupt_weights_are_rejected_for_valid_video() {
+    if !video_dependencies_available() {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("source.mkv");
-    fs::write(&source, b"placeholder").unwrap();
+    let source = make_source(root.path(), 1);
     for engine_id in ["upscale-seedvr2-3b", "upscale-seedvr2-7b"] {
         let models = root.path().join("models").join(engine_id);
         fs::create_dir_all(&models).unwrap();
@@ -440,14 +442,10 @@ async fn missing_or_corrupt_weights_are_rejected_before_imports() {
                 json!({"allow_download": allow}),
             );
             attempt.spec.private_mode = PrivateMode(private);
-            let entrypoint = attempt.command.args.pop().unwrap();
-            attempt.command.args = vec![
-                "-S".into(),
-                "-c".into(),
-                "import os, runpy, sys; os.environ['HINOMO_DATA_DIR'] = sys.argv[1]; runpy.run_path(sys.argv[2], run_name='__main__')".into(),
-                root.path().as_os_str().to_owned(),
-                entrypoint,
-            ];
+            attempt
+                .command
+                .env
+                .insert("HINOMO_DATA_DIR".into(), root.path().into());
             let report = supervisor()
                 .execute(attempt, CancellationToken::new())
                 .await

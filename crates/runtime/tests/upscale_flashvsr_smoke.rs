@@ -9,7 +9,6 @@ use hinomo_runtime::supervisor::{
 };
 use serde_json::{json, Value};
 use std::{
-    fs,
     num::NonZeroU32,
     path::{Path, PathBuf},
     process::Command,
@@ -82,10 +81,8 @@ fn request(root: &Path, source: &Path, params: Value) -> AttemptRequest {
     }
 }
 
-#[tokio::test]
-async fn dry_run_emits_progress_and_result_with_decodable_video() {
-    let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("source.mkv");
+fn make_source(root: &Path) -> PathBuf {
+    let source = root.join("source.mkv");
     let make = Command::new(python())
         .arg(repository_path("tests/fixtures/lama_video_tool.py"))
         .arg("make")
@@ -94,6 +91,13 @@ async fn dry_run_emits_progress_and_result_with_decodable_video() {
         .output()
         .unwrap();
     assert!(make.status.success(), "{make:?}");
+    source
+}
+
+#[tokio::test]
+async fn dry_run_emits_progress_and_result_with_decodable_video() {
+    let root = tempfile::tempdir().unwrap();
+    let source = make_source(root.path());
     for (params, width, height) in [
         (json!({"dry_run_upscale": true}), "320", "192"),
         (json!({"dry_run_upscale": true, "scale": 1.5}), "240", "144"),
@@ -155,10 +159,9 @@ with av.open(sys.argv[1]) as container:
 }
 
 #[tokio::test]
-async fn invalid_options_and_offline_missing_models_fail_before_native_imports() {
+async fn invalid_options_and_offline_missing_models_return_distinct_errors() {
     let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("source.mkv");
-    fs::write(&source, b"placeholder").unwrap();
+    let source = make_source(root.path());
     for (params, private, expected) in [
         (json!({}), true, EngineErrorCode::ModelMissing),
         (
@@ -200,14 +203,10 @@ async fn invalid_options_and_offline_missing_models_fail_before_native_imports()
     ] {
         let mut attempt = request(root.path(), &source, params);
         attempt.spec.private_mode = PrivateMode(private);
-        let entrypoint = attempt.command.args.pop().unwrap();
-        attempt.command.args = vec![
-            "-S".into(),
-            "-c".into(),
-            "import os, runpy, sys; os.environ['HINOMO_DATA_DIR'] = sys.argv[1]; runpy.run_path(sys.argv[2], run_name='__main__')".into(),
-            root.path().as_os_str().to_owned(),
-            entrypoint,
-        ];
+        attempt
+            .command
+            .env
+            .insert("HINOMO_DATA_DIR".into(), root.path().into());
         let report = supervisor()
             .execute(attempt, CancellationToken::new())
             .await
