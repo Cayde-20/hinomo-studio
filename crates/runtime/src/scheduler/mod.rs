@@ -134,6 +134,7 @@ impl Scheduler {
         fs2::FileExt::try_lock_exclusive(&lock)?;
         private.cleanup_orphans()?;
         let recovery = sqlite.reconcile_workspaces(&work_root)?;
+        sqlite.expire_checkpoints(&work_root)?;
         let catalog = EngineCatalog::builtin().map_err(|_| SchedulerError::InvalidJob)?;
         Ok(Self {
             inner: Arc::new(SchedulerInner {
@@ -744,14 +745,8 @@ fn resume_validation(mut validation: ArtifactValidation) -> ArtifactValidation {
 }
 
 fn checkpoint_output(stage: &VideoStage) -> Result<(PathBuf, ArtifactValidation), SchedulerError> {
-    let mode = stage
-        .params
-        .get(CHECKPOINT_PARAM)
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|_| SchedulerError::InvalidJob)?
-        .unwrap_or_default();
+    let mode =
+        crate::pipeline::checkpoint_mode(&stage.params).map_err(|_| SchedulerError::InvalidJob)?;
     Ok(video_output(
         &stage.engine_id,
         mode,

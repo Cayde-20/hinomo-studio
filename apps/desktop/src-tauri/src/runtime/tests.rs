@@ -221,6 +221,147 @@ async fn probe_and_frame_extraction_return_png_data_url_without_disk_cache() {
     assert_eq!(runtime.sqlite_job_count().unwrap(), 0);
 }
 
+#[tokio::test]
+async fn checkpoint_probe_and_still_require_the_same_current_snapshot_as_playback() {
+    use hinomo_core::{
+        domain::{Job, StageOrder},
+        ipc::RunSpec,
+        job::JobState,
+    };
+    use hinomo_runtime::supervisor::{
+        ArtifactValidation, AttemptDisposition, AttemptRequest, Supervisor, SupervisorConfig,
+    };
+    use std::num::NonZeroU32;
+
+    if !test_dependency(
+        std::process::Command::new(python_for_tests()).arg("--version"),
+        "Python for the checkpoint mock engine",
+    ) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(test_runtime(tmp.path()));
+    let source = tmp.path().join("source.mp4");
+    let has_tools = ffmpeg_available();
+    if has_tools {
+        make_test_video(&source, 1);
+    } else {
+        fs::write(&source, b"checkpoint").unwrap();
+    }
+    let workspace = runtime
+        .data_dir
+        .join("work")
+        .join(Uuid::new_v4().to_string());
+    fs::create_dir_all(&workspace).unwrap();
+    let stage = Stage::MosaicRestoration;
+    let job = Job {
+        id: "preview-fixture".into(),
+        source_media: SourceMedia::new(source).unwrap(),
+        clip_range: None,
+        stage_order: StageOrder::new(vec![stage]).unwrap(),
+        output_directory: tmp.path().join("output"),
+        private_mode: PrivateMode(false),
+    };
+    let plan = serde_json::json!([{"stage":stage,"stage_id":"step","artifact_name":"result.mkv","engine_id":MOSAIC_KUKKIRI_LTX_ENGINE_ID}]);
+    runtime
+        .sqlite
+        .begin_with_plan(&job, &workspace, &plan.to_string())
+        .unwrap();
+    // Use the same validated artifact/commit path as the scheduler. A direct
+    // SQL insert of an ordinary Windows path omits the canonical verbatim
+    // prefix and does not represent a checkpoint produced by the app.
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../tests/fixtures/mock_engine.py")
+        .canonicalize()
+        .unwrap();
+    let report = Supervisor::new(Arc::new(ReadyGpu), SupervisorConfig::default())
+        .execute(
+            AttemptRequest {
+                command: EngineCommand {
+                    program: python_for_tests(),
+                    args: vec![script.into_os_string(), "--serve".into()],
+                    env: Default::default(),
+                },
+                job_id: job.id.clone(),
+                stage_id: "step".into(),
+                spec: RunSpec {
+                    engine_id: MOSAIC_KUKKIRI_LTX_ENGINE_ID.into(),
+                    attempt: NonZeroU32::MIN,
+                    source_media: job.source_media.clone(),
+                    output_path: "result.mp4".into(),
+                    clip_range: None,
+                    private_mode: PrivateMode(false),
+                    params: serde_json::json!({"copy_source": true})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                },
+                work_root: workspace,
+                required_vram_mb: 1024,
+                validation: ArtifactValidation::NonEmptyFile,
+            },
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let AttemptDisposition::Completed(artifact) = report.disposition else {
+        panic!("checkpoint fixture failed: {:?}", report.disposition);
+    };
+    let video = artifact.path().to_path_buf();
+    runtime
+        .sqlite
+        .commit_checkpoint(&job.id, "step", &artifact)
+        .unwrap();
+    runtime
+        .sqlite
+        .finish(&job.id, JobState::Failed, &[], 0)
+        .unwrap();
+    let files = runtime.job_storage().unwrap().files;
+    assert_eq!(files.len(), 1, "expected one retained checkpoint");
+    let snap = files.into_iter().next().unwrap();
+    assert_eq!(snap.path, video);
+    if has_tools {
+        let probe = runtime.probe_checkpoint(snap.clone()).await.unwrap();
+        assert_eq!(probe.preview_timestamp_ms, 0);
+        assert!(probe
+            .preview_frame_data_url
+            .starts_with("data:image/png;base64,"));
+        let frame = runtime
+            .extract_checkpoint_frame(snap.clone(), 200)
+            .await
+            .unwrap();
+        assert_eq!(frame.timestamp_ms, 200);
+        assert!(frame.data_url.starts_with("data:image/png;base64,"));
+    }
+    let forged = hinomo_runtime::persistence::CheckpointFile {
+        path: job.source_media.path().canonicalize().unwrap(),
+        ..snap.clone()
+    };
+    assert_eq!(
+        runtime.probe_checkpoint(forged.clone()).await.unwrap_err(),
+        "Checkpoint changed or unavailable"
+    );
+    assert_eq!(
+        runtime
+            .extract_checkpoint_frame(forged, 200)
+            .await
+            .unwrap_err(),
+        "Checkpoint changed or unavailable"
+    );
+    fs::write(&video, b"changed").unwrap();
+    assert_eq!(
+        runtime.probe_checkpoint(snap.clone()).await.unwrap_err(),
+        "Checkpoint changed or unavailable"
+    );
+    assert_eq!(
+        runtime
+            .extract_checkpoint_frame(snap, 200)
+            .await
+            .unwrap_err(),
+        "Checkpoint changed or unavailable"
+    );
+}
+
 fn python_for_tests() -> PathBuf {
     env::var_os("HINOMO_PYTHON")
         .map(PathBuf::from)
@@ -1122,6 +1263,14 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
         .outputs
         .iter()
         .all(|a| a.path.components().count() == 1));
+    for folder in [false, true] {
+        assert_eq!(
+            runtime
+                .open_job_output(&event.job_id, 0, folder)
+                .unwrap_err(),
+            "Private output location is hidden"
+        );
+    }
     let output = |ext: &str| {
         root.path().join("media").join(
             &event

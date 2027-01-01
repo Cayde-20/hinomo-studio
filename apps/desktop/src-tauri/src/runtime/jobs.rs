@@ -29,7 +29,7 @@ struct PrivateResume {
 
 #[derive(Clone)]
 pub(super) struct ActiveJob {
-    summary: JobSummary,
+    pub(super) summary: JobSummary,
     cancel: Option<CancellationToken>,
     submit_order: u64,
 }

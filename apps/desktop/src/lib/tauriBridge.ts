@@ -25,6 +25,8 @@ import type {
   HardwareTierInfo,
   JobProgressEvent,
   JobSummary,
+  JobStorage,
+  CheckpointFile,
   RecoverablePrivateSession,
   PreviewSampleInput,
   PreviewSampleResponse,
@@ -298,6 +300,43 @@ export async function pickDirectory(title?: string): Promise<string | null> {
   });
   return typeof selected === "string" ? selected : null;
 }
+
+export const getJobStorage = (): Promise<JobStorage> => isTauriRuntime()
+  ? invoke<JobStorage>("job_storage")
+  : Promise.resolve({ files: [], retention_days: 0 });
+
+export const openCheckpointFolder = (file: CheckpointFile) =>
+  invoke<void>("open_checkpoint_folder", { file });
+
+export const deleteCheckpoint = (file: CheckpointFile) =>
+  invoke<void>("delete_checkpoint", { file });
+
+export const removeJobHistory = (jobs: JobSummary[], files: CheckpointFile[]) =>
+  invoke<number>("remove_job_history", {
+    entries: jobs.map(({ id, run_generation }) => ({ id, run_generation })),
+    files,
+  });
+
+export const openJobOutput = (jobId: string, index: number, folder: boolean) =>
+  invoke<void>("open_job_output", { jobId, index, folder });
+
+export const setCheckpointRetention = (days: number) =>
+  invoke<void>("set_checkpoint_retention", { days });
+
+export const startCheckpointPlayback = (file: CheckpointFile, startMs: number) =>
+  invoke<string>("start_checkpoint_playback", { file, startMs });
+
+export const readCheckpointPlayback = (session: string) =>
+  invoke<ArrayBuffer>("read_checkpoint_playback", { session });
+
+export const stopCheckpointPlayback = (session: string) =>
+  invoke<void>("stop_checkpoint_playback", { session });
+
+export const probeCheckpoint = (file: CheckpointFile) =>
+  invoke<ProbeMediaResponse>("probe_checkpoint", { file });
+
+export const extractCheckpointFrame = (file: CheckpointFile, timestampMs: number) =>
+  invoke<FrameResponse>("extract_checkpoint_frame", { file, timestampMs });
 
 export async function probeMedia(path: string): Promise<ProbeMediaResponse> {
   if (!isTauriRuntime()) {

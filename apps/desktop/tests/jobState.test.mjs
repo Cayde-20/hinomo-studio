@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   applyJobProgressEvent,
+  canOpenJobOutput,
   mergeJobSummary,
 } from "../src/lib/jobState.ts";
 
@@ -208,4 +209,11 @@ test("untranslated_count is preserved when terminal event arrives before late in
   );
   assert.equal(afterLateRunning[0].state, "completed");
   assert.equal(afterLateRunning[0].untranslated_count, 3);
+});
+
+test("completed output actions never reveal a redacted private folder", () => {
+  assert.equal(canOpenJobOutput(makeSummary({state: "completed", private_mode: true, output_directory: ""})), false);
+  assert.equal(canOpenJobOutput(makeSummary({state: "completed", private_mode: true})), true);
+  assert.equal(canOpenJobOutput(makeSummary({state: "completed"})), true);
+  assert.equal(canOpenJobOutput(makeSummary({state: "running"})), false);
 });
