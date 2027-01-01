@@ -32,6 +32,7 @@ $nvencTests = @(
     'soft_mux_srt_into_mp4_and_mkv_preserves_audio_and_subtitle_streams'
     'lama_ffv1_to_nvenc_with_clip_range_audio_and_private_mode'
     'custom_stage_order_executes_in_specified_order'
+    'custom_upscale_checkpoint_survives_resume_and_hevc_nvenc'
     'wmv_audio_becomes_aac_with_hevc_nvenc'
     'default_three_stage_pipeline_with_clip_range_audio_and_cleanup'
     'hardware_tier_detection_presets_and_tspan_oom_tile_backoff'
