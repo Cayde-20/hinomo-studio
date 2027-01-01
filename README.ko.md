@@ -345,7 +345,7 @@ powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 
 ## 검증 범위 및 플랫폼 지원
 
-자동화 검사에는 Node 60건(`npm test`), Python SDK 43건(`test_*.py`)과 Windows Rust 워크스페이스 테스트가 포함됩니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 GPU 없이 실행합니다. 선택 작업인 `verify-portable-zip`은 배포 ZIP을 검사하고 `verify-real-gpu`는 NVENC 23건과 LaMa CUDA 종단 간 테스트 1건을 실행합니다.
+자동화 검사에는 Node 60건(`npm test`), Python SDK 43건(`test_*.py`)과 Windows Rust 워크스페이스 테스트가 포함됩니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 GPU 없이 실행합니다. 선택 작업인 `verify-portable-zip`은 배포 ZIP을 검사하고 `verify-real-gpu`는 NVENC 24건과 LaMa CUDA 종단 간 테스트 1건을 실행합니다.
 
 런타임 라이선스 고지 검사는 Windows용 Rust 외부 크레이트 215개를 고지 목록과 대조합니다. 실제 검증 결과와 미확인 범위는 릴리스 노트에서 확인할 수 있습니다.
 

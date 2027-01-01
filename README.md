@@ -345,7 +345,7 @@ The script remaps build paths, scans for local paths and account names, checks t
 
 ## Verification Scope & Platform Support
 
-The automated suite includes 60 Node tests (`npm test`), 43 Python SDK tests (`test_*.py`) and the Windows Rust workspace tests. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` runs without a GPU. The optional `verify-portable-zip` job checks the archive and `verify-real-gpu` runs 23 NVENC tests and one end-to-end LaMa CUDA test.
+The automated suite includes 60 Node tests (`npm test`), 43 Python SDK tests (`test_*.py`) and the Windows Rust workspace tests. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` runs without a GPU. The optional `verify-portable-zip` job checks the archive and `verify-real-gpu` runs 24 NVENC tests and one end-to-end LaMa CUDA test.
 
 The runtime notice check compares all 215 external Windows Rust crates with the license inventory. See the release notes for measured results and the limits of the verification.
 
