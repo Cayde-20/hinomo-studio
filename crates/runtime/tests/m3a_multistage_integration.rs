@@ -14,7 +14,8 @@ use hinomo_runtime::{
         UPSCALE_TSPAN_ENGINE_ID,
     },
     scheduler::{
-        FinalEncodeConfig, JobRequest, NoCompletionHook, Scheduler, SchedulerError, SubmitOptions,
+        FinalEncodeConfig, JobProgressUpdate, JobRequest, NoCompletionHook, Scheduler,
+        SchedulerError, SubmitOptions,
     },
     supervisor::{
         detect_hardware_tier, detect_hardware_tier_or_default, AttemptDisposition, EngineCommand,
@@ -522,16 +523,74 @@ async fn queued_jobs_finish_in_submission_order() {
         let result = job.wait().await.unwrap();
         assert_eq!(result.state, JobState::Completed, "{:?}", result.failure);
     }
-    let mut order: Vec<(String, String)> = Vec::new();
+    let expected = ["first", "second", "third"].map(|id| [id; 3]).concat();
+    assert_eq!(executed_jobs(&mut updates).await, expected);
+}
+
+/// Returns the job of every executed stage, in the order of execution.
+async fn executed_jobs(updates: &mut mpsc::UnboundedReceiver<JobProgressUpdate>) -> Vec<String> {
+    let mut stages: Vec<(String, String)> = Vec::new();
     while let Some(update) = updates.recv().await {
-        let step = (update.job_id, update.stage_id);
-        if order.last() != Some(&step) {
-            order.push(step);
+        let stage = (update.job_id, update.stage_id);
+        if update.phase != "checkpoint_reused" && stages.last() != Some(&stage) {
+            stages.push(stage);
         }
     }
-    let jobs: Vec<_> = order.iter().map(|(job, _)| job.as_str()).collect();
-    let expected = ["first", "second", "third"].map(|id| [id; 3]).concat();
-    assert_eq!(jobs, expected, "{order:?}");
+    stages.into_iter().map(|(job, _)| job).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn several_jobs_resume_while_another_job_runs() {
+    if !dependencies_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (scheduler, sqlite, ..) = make_scheduler(tmp.path());
+    let broken = tmp.path().join("broken");
+    fs::write(&broken, b"").unwrap();
+    let restore = tmp.path().join("restore.py");
+    fs::write(
+        &restore,
+        format!(
+            "import pathlib, runpy\nassert not pathlib.Path({broken:?}).exists()\n\
+             runpy.run_path({:?}, run_name='__main__')\n",
+            repository_path("engines/mosaic-kukkiri-kiyo-v4/entrypoint.py")
+        ),
+    )
+    .unwrap();
+    let request = |id: &str| {
+        let root = tmp.path().join(id);
+        fs::create_dir(&root).unwrap();
+        let mut request = three_stage_request(&root);
+        request.job.id = id.into();
+        request.stages[1].command.args = vec![restore.clone().into_os_string()];
+        request
+    };
+    let failed = ["first", "second", "third"].map(|id| scheduler.submit(request(id)));
+    for job in failed {
+        assert_eq!(job.wait().await.unwrap().state, JobState::Failed);
+    }
+    assert!(sqlite.list_jobs().unwrap().iter().all(|job| job.resumable));
+
+    fs::remove_file(&broken).unwrap();
+    let (tx, mut updates) = mpsc::unbounded_channel();
+    let options = || SubmitOptions {
+        final_encode: None,
+        progress: Some(tx.clone()),
+    };
+    let mut jobs = vec![scheduler.submit_with_options(request("running"), options())];
+    for id in ["second", "third", "first"] {
+        jobs.push(scheduler.resume_job(id, options()).unwrap());
+    }
+    drop(tx);
+    for job in jobs {
+        let result = job.wait().await.unwrap();
+        assert_eq!(result.state, JobState::Completed, "{:?}", result.failure);
+    }
+    let expected = [
+        "running", "running", "running", "second", "second", "third", "third", "first", "first",
+    ];
+    assert_eq!(executed_jobs(&mut updates).await, expected);
 }
 
 #[tokio::test]
