@@ -67,6 +67,20 @@ $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant
 2. 쓰기 가능한 폴더에 ZIP 전체를 풀고 `engines/` 폴더를 `hinomo-desktop.exe` 옆에 두세요. 휴대용 모드를 사용하려면 앱을 실행하기 전에 같은 폴더에 `portable.txt`라는 빈 일반 파일을 만들어 주세요.
 3. `hinomo-desktop.exe`를 실행한 뒤 FFmpeg가 없으면 상단 배너에서 **FFmpeg 자동 설치**를 눌러 주세요. 이어서 엔진 설정에서 필요한 엔진의 이용 조건을 확인하고 설치에 동의해 주세요. 설치 프로그램은 PATH에 있는 `uv`를 사용하며, 없으면 자동으로 내려받고 체크섬을 확인합니다. 설치에는 인터넷 연결과 충분한 여유 공간이 필요합니다.
 
+### Linux (미리보기)
+
+Linux 빌드는 NVIDIA GPU와 독점 드라이버를 사용하는 x86_64 환경을 대상으로 합니다. glibc 2.35 이상(Ubuntu 22.04 이상), GTK 3, WebKitGTK 4.1과 NVENC를 지원하는 FFmpeg 5.1 이상이 필요합니다. 앱의 **FFmpeg 자동 설치**와 **지금 업데이트**는 Windows에서만 동작하므로 배포판의 패키지로 준비해 주세요. 지금까지 확인한 엔진과 알려진 제한은 [Linux 가이드](docs/LINUX-CUDA-COMPAT.md)를 참고해 주세요.
+
+```sh
+sha256sum --check HinomoStudio-v1.3.1-linux-x64.tar.gz.sha256
+tar -xzf HinomoStudio-v1.3.1-linux-x64.tar.gz
+cd HinomoStudio-v1.3.1-linux-x64
+./install-desktop-entry.sh  # 선택 사항: 앱 메뉴에 등록
+./hinomo-desktop
+```
+
+`engines/` 폴더는 `hinomo-desktop` 옆에 두세요. 폴더를 옮겼다면 `install-desktop-entry.sh`를 다시 실행해 주세요. `install-desktop-entry.sh --remove`는 메뉴 항목을 삭제합니다.
+
 ### 데이터 저장 위치
 
 앱을 실행하면 아래 표에서 위쪽부터 첫 번째로 일치하는 조건에 따라 저장 위치가 정해집니다. 저장 위치를 바꿔도 기존 데이터는 자동으로 옮겨지지 않습니다.
@@ -76,6 +90,7 @@ $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant
 | 1 | 비어 있지 않은 `HINOMO_DATA_DIR` | 지정 경로 |
 | 2 | 실행 파일 옆에 `portable.txt` 일반 파일 존재 | 실행 파일 옆 `data/` |
 | 3 | Windows 기본값 | `%LOCALAPPDATA%\HinomoStudio` |
+| 3 | Linux 기본값 | `$XDG_DATA_HOME/hinomo-studio` 또는 `~/.local/share/hinomo-studio` |
 
 선택한 폴더에는 SQLite 데이터, 엔진 환경, 작업 파일과 프라이빗 세션이 저장됩니다. 일반 작업에서는 출력 폴더나 원본 파일이 있는 위치를 지정할 수 있습니다. 프라이빗 세션을 복구할 때 출력 위치가 없으면 `<data_dir>/outputs`를 기본 대체 경로로 사용합니다.
 
@@ -327,11 +342,19 @@ powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 
 스크립트는 빌드 경로를 치환하고 실행 파일과 압축 해제본에서 로컬 계정명과 절대 경로를 검사합니다. 허용 목록에 있는 38개 파일과 SHA-256도 확인합니다. 배포 담당자가 `-SigningKeyPath`를 지정하면 ZIP과 체크섬 옆에 `update-manifest.json`과 `update-manifest.json.sig`를 생성하고 서명을 검증합니다. 개인키는 저장소와 배포 폴더 밖에 보관하세요.
 
+Linux에서는 GTK 3, WebKitGTK 4.1, D-Bus 개발 패키지(Ubuntu의 `libgtk-3-dev libwebkit2gtk-4.1-dev libdbus-1-dev`)와 FFmpeg를 설치해 주세요. 위 명령에서 `npm.cmd`와 `npx.cmd`를 `npm`과 `npx`로 바꾸면 같은 검사를 실행할 수 있습니다. 배포 파일은 다음 명령으로 만들고 검사합니다.
+
+```sh
+scripts/package-linux.sh
+```
+
+배포 파일은 빌드한 시스템의 glibc 버전 이상에서만 실행되므로 릴리스는 Ubuntu 22.04에서 빌드해 주세요.
+
 ## 검증 범위 및 플랫폼 지원
 
-자동화 검사에는 Node 60건(`npm test`), Python SDK 43건(`test_*.py`)과 Windows Rust 워크스페이스 테스트가 포함됩니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 GPU 없이 실행합니다. 선택 작업인 `verify-portable-zip`은 배포 ZIP을 검사하고 `verify-real-gpu`는 NVENC 23건과 LaMa CUDA 종단 간 테스트 1건을 실행합니다.
+자동화 검사에는 Node 60건(`npm test`), Python SDK 45건(`test_*.py`)과 Rust 워크스페이스 테스트가 포함됩니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 Windows에서, `verify-linux`는 Ubuntu에서 같은 단계를 GPU 없이 실행합니다. 선택 작업인 `verify-portable-zip`과 `verify-linux-archive`는 배포 파일을 검사하고 `verify-real-gpu`는 NVENC 24건과 LaMa CUDA 종단 간 테스트 1건을 실행합니다.
 
-런타임 라이선스 고지 검사는 Windows용 Rust 외부 크레이트 215개를 고지 목록과 대조합니다. 실제 검증 결과와 미확인 범위는 릴리스 노트에서 확인할 수 있습니다.
+런타임 라이선스 고지 검사는 Windows용 Rust 외부 크레이트 215개와 [Linux용 234개](THIRD-PARTY-NOTICES-Linux.md)를 고지 목록과 대조합니다. 실제 검증 결과와 미확인 범위는 릴리스 노트에서 확인할 수 있습니다.
 
 [릴리스 노트](docs/RELEASE-NOTES-v1.3.1.md) · [검증 체크리스트](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA 가이드](docs/LINUX-CUDA-COMPAT.md)
 

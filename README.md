@@ -67,6 +67,20 @@ $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant
 2. Extract the entire ZIP to a writable directory. Keep `engines/` beside `hinomo-desktop.exe`. For portable storage, create an empty file named `portable.txt` beside the executable before starting it.
 3. Run `hinomo-desktop.exe`. If FFmpeg is missing, click **Install FFmpeg** in the banner. Then open Engine Settings, select an engine, review its terms and consent to installation. The installer uses `uv` from PATH or downloads and checks it automatically. Engine setup requires internet access and disk space.
 
+### Linux (preview)
+
+The Linux build targets x86_64 with an NVIDIA GPU and its proprietary driver. It needs glibc 2.35 or later (Ubuntu 22.04 or newer), GTK 3, WebKitGTK 4.1, and FFmpeg 5.1 or later with NVENC on `PATH`. Install these from your distribution: **Install FFmpeg** and **Update now** work on Windows only. See the [Linux guide](docs/LINUX-CUDA-COMPAT.md) for the engines tested so far and the known limits.
+
+```sh
+sha256sum --check HinomoStudio-v1.3.1-linux-x64.tar.gz.sha256
+tar -xzf HinomoStudio-v1.3.1-linux-x64.tar.gz
+cd HinomoStudio-v1.3.1-linux-x64
+./install-desktop-entry.sh  # optional: adds the app to your application menu
+./hinomo-desktop
+```
+
+Keep `engines/` beside `hinomo-desktop`. If you move the folder, run `install-desktop-entry.sh` again. `install-desktop-entry.sh --remove` deletes the menu entry.
+
 ### Data location
 
 The application uses the first matching rule at startup. Changing the location does not move existing data.
@@ -76,6 +90,7 @@ The application uses the first matching rule at startup. Changing the location d
 | 1 | Non-empty `HINOMO_DATA_DIR` | Specified path |
 | 2 | Regular file `portable.txt` next to the executable | `data/` next to the executable |
 | 3 | Windows default | `%LOCALAPPDATA%\HinomoStudio` |
+| 3 | Linux default | `$XDG_DATA_HOME/hinomo-studio`, or `~/.local/share/hinomo-studio` |
 
 This directory holds SQLite data, engine environments, working files and private sessions. For regular jobs, choose an output folder or the source directory. The app uses `<data_dir>/outputs` as a fallback when recovering a private session without a destination.
 
@@ -226,7 +241,7 @@ Hinomo Studio/
 | `contracts/` | Versioned JSON schema for communication between Rust and engine subprocesses. |
 | `docs/` | Architecture, IPC, platform notes, release checks and screenshots. |
 | `docs/adr/` | Architecture decision records explain design choices and their trade-offs. |
-| `scripts/` | Windows packaging, path and account checks, file allowlist and archive verification. |
+| `scripts/` | Windows and Linux packaging, path and account checks, file allowlist and archive verification. |
 | `tests/` | Shared synthetic fixtures and a mock engine. Crate-specific integration tests live beside their crates. |
 
 ## Supported Engines & Hardware Presets
@@ -327,11 +342,19 @@ powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 
 The script remaps build paths, scans for local paths and account names, checks the 38-file allowlist, extracts the archive and verifies SHA-256. Release maintainers can pass `-SigningKeyPath` to generate and verify `update-manifest.json` and `update-manifest.json.sig` alongside the ZIP and checksum. Keep the private key outside the repository and release directory.
 
+On Linux, install the GTK 3, WebKitGTK 4.1 and D-Bus development packages (`libgtk-3-dev libwebkit2gtk-4.1-dev libdbus-1-dev` on Ubuntu) plus FFmpeg. The commands above also work there with `npm` and `npx` in place of `npm.cmd` and `npx.cmd`. Build and verify the archive with:
+
+```sh
+scripts/package-linux.sh
+```
+
+The archive requires at least the glibc version of the system that built it, so build releases on Ubuntu 22.04.
+
 ## Verification Scope & Platform Support
 
-The automated suite includes 60 Node tests (`npm test`), 43 Python SDK tests (`test_*.py`) and the Windows Rust workspace tests. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` runs without a GPU. The optional `verify-portable-zip` job checks the archive and `verify-real-gpu` runs 23 NVENC tests and one end-to-end LaMa CUDA test.
+The automated suite includes 60 Node tests (`npm test`), 45 Python SDK tests (`test_*.py`) and the Rust workspace tests. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` runs on Windows and `verify-linux` runs the same steps on Ubuntu, both without a GPU. The optional `verify-portable-zip` and `verify-linux-archive` jobs check the archives and `verify-real-gpu` runs 24 NVENC tests and one end-to-end LaMa CUDA test.
 
-The runtime notice check compares all 215 external Windows Rust crates with the license inventory. See the release notes for measured results and the limits of the verification.
+The runtime notice check compares the 215 external Windows crates and [234 Linux crates](THIRD-PARTY-NOTICES-Linux.md) with their license inventories. See the release notes for measured results and the limits of the verification.
 
 [Release notes](docs/RELEASE-NOTES-v1.3.1.md) · [Verification checklist](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA guide](docs/LINUX-CUDA-COMPAT.md)
 
