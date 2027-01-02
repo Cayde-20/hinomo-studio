@@ -495,6 +495,45 @@ async fn default_three_stage_pipeline_with_clip_range_audio_and_cleanup() {
     assert!(!listed[0].resumable);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_jobs_finish_in_submission_order() {
+    if !dependencies_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (scheduler, ..) = make_scheduler(tmp.path());
+    let (tx, mut updates) = mpsc::unbounded_channel();
+    let mut jobs = Vec::new();
+    for id in ["first", "second", "third"] {
+        let root = tmp.path().join(id);
+        fs::create_dir(&root).unwrap();
+        let mut request = three_stage_request(&root);
+        request.job.id = id.into();
+        jobs.push(scheduler.submit_with_options(
+            request,
+            SubmitOptions {
+                final_encode: None,
+                progress: Some(tx.clone()),
+            },
+        ));
+    }
+    drop(tx);
+    for job in jobs {
+        let result = job.wait().await.unwrap();
+        assert_eq!(result.state, JobState::Completed, "{:?}", result.failure);
+    }
+    let mut order: Vec<(String, String)> = Vec::new();
+    while let Some(update) = updates.recv().await {
+        let step = (update.job_id, update.stage_id);
+        if order.last() != Some(&step) {
+            order.push(step);
+        }
+    }
+    let jobs: Vec<_> = order.iter().map(|(job, _)| job.as_str()).collect();
+    let expected = ["first", "second", "third"].map(|id| [id; 3]).concat();
+    assert_eq!(jobs, expected, "{order:?}");
+}
+
 #[tokio::test]
 async fn custom_stage_order_executes_in_specified_order() {
     if !dependencies_available() {
