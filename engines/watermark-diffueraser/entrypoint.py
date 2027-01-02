@@ -11,6 +11,8 @@ import os  # noqa: E402
 import time  # noqa: E402
 from fractions import Fraction  # noqa: E402
 
+from video_color import source_color  # noqa: E402
+
 CODECS = {".mkv": "ffv1", ".mp4": "libx264"}
 DEVICES = ("auto", "cuda", "cpu")
 DEFAULT_CROP_PADDING = 64
@@ -332,6 +334,7 @@ def encode_frames(session, request, modules, inpainter_factory):
             _invalid("source media has no video stream")
         stream = source.streams.video[0]
         stream.codec_context.thread_type = "AUTO"
+        color = source_color(stream.codec_context)
         rate = stream.average_rate or stream.guessed_rate
         if not rate:
             _invalid("source frame rate is unknown")
@@ -357,6 +360,7 @@ def encode_frames(session, request, modules, inpainter_factory):
             else:
                 context.pix_fmt = "yuv420p"
                 context.options = {"crf": "14", "preset": "fast"}
+            color.describe(context)
             time_base = Fraction(rate.denominator, rate.numerator)
             context.time_base = time_base
 
@@ -376,7 +380,7 @@ def encode_frames(session, request, modules, inpainter_factory):
                 for pixels in processed:
                     if session.cancelled.is_set():
                         return False
-                    frame = av.VideoFrame.from_ndarray(pixels, format="rgb24").reformat(format=context.pix_fmt)
+                    frame = color.from_rgb(av, pixels, context)
                     frame.pts, frame.time_base = done, time_base
                     for packet in video.encode(frame):
                         sink.mux(packet)
@@ -396,7 +400,7 @@ def encode_frames(session, request, modules, inpainter_factory):
                     break
                 if session.cancelled.is_set():
                     return False
-                buffer.append(decoded.to_ndarray(format="rgb24")[:height, :width].copy())
+                buffer.append(color.to_rgb(decoded)[:height, :width].copy())
                 if len(buffer) >= chunk_size:
                     if not flush_chunk():
                         return False

@@ -197,6 +197,7 @@ Hinomo Studio/
 |   |   |-- test_watermark_detect.py
 |   |   |-- upscale_output.py
 |   |   |-- upscale_weights.json
+|   |   |-- video_color.py
 |   |   `-- watermark_detect.py
 |   |-- stt-kotoba-whisper/
 |   |-- stt-whisperx/

@@ -209,6 +209,8 @@ async fn lama_ffv1_to_nvenc_with_clip_range_audio_and_private_mode() {
         .unwrap();
     assert_eq!(info.video_codec, "hevc");
     assert_eq!(info.audio_codecs, vec!["aac"]);
+    // The source does not declare its colors, and players read this size as SMPTE 170M.
+    assert_eq!(info.color_space.as_deref(), Some("smpte170m"));
 
     // 2) General Mode job: persisted in SQLite and lists via list_jobs().
     let normal_req = build_watermark_lama_job(WatermarkLamaJobSpec {

@@ -13,6 +13,7 @@ engines/sdk/kukkiri_output.py
 engines/sdk/seedvr2_runner.py
 engines/sdk/upscale_output.py
 engines/sdk/upscale_weights.json
+engines/sdk/video_color.py
 engines/sdk/watermark_detect.py
 engines/stt-kotoba-whisper/entrypoint.py
 engines/stt-kotoba-whisper/pyproject.toml

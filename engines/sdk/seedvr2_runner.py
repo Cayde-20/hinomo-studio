@@ -12,6 +12,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from upscale_output import EngineFailure, finish_frame, invalid as _invalid, parse_target, resolve_target
+from video_color import source_color
 
 CODECS = {".mkv": "ffv1", ".mp4": "libx264"}
 PRECISIONS = ("fp8", "bf16", "fp16")
@@ -391,6 +392,7 @@ def encode_frames(session, engine_id, request, prepare, build):
         if not in_width or not in_height:
             _invalid("source video dimensions are unknown")
         scale, output_size = resolve_target(request["target"], in_width, in_height)
+        color = source_color(stream.codec_context)
         rate = stream.average_rate or stream.guessed_rate
         if not rate:
             _invalid("source frame rate is unknown")
@@ -450,6 +452,7 @@ def encode_frames(session, engine_id, request, prepare, build):
             else:
                 context.pix_fmt = "yuv420p"
                 context.options = {"crf": "14", "preset": "fast"}
+            color.describe(context)
             time_base = Fraction(rate.denominator, rate.numerator)
             context.time_base = time_base
 
@@ -471,8 +474,7 @@ def encode_frames(session, engine_id, request, prepare, build):
                 for upscaled in results:
                     if session.cancelled.is_set():
                         return False
-                    rgb = finish_frame(upscaled, output_size, cv2)
-                    frame = av.VideoFrame.from_ndarray(rgb, format="rgb24").reformat(format=context.pix_fmt)
+                    frame = color.from_rgb(av, finish_frame(upscaled, output_size, cv2), context)
                     frame.pts, frame.time_base = done, time_base
                     for packet in video.encode(frame):
                         sink.mux(packet)
@@ -487,7 +489,7 @@ def encode_frames(session, engine_id, request, prepare, build):
             for decoded in frames():
                 if session.cancelled.is_set():
                     return False
-                buffer.append(decoded.to_ndarray(format="rgb24")[:in_height, :in_width].copy())
+                buffer.append(color.to_rgb(decoded)[:in_height, :in_width].copy())
                 if len(buffer) >= batch_size:
                     if not flush_batch():
                         return False

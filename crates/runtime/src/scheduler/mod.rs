@@ -691,6 +691,8 @@ struct SourceStreams {
     duration_ms: (u64, u64),
     audio_copy: bool,
     output_audio_codecs: Vec<String>,
+    /// Converts RGB checkpoints back to the colors of the source.
+    rgb_to_yuv: String,
 }
 
 async fn source_streams(
@@ -718,6 +720,7 @@ async fn source_streams(
     }
     let audio_copy = info.audio_mp4_copy_compatible();
     Ok(SourceStreams {
+        rgb_to_yuv: info.rgb_to_yuv_filter(),
         duration_ms: info
             .expected_duration_bounds(clip)
             .map_err(|_| SchedulerError::InvalidJob)?,
@@ -1968,21 +1971,25 @@ async fn final_video_command(
     subtitle_lang: Option<&str>,
     destination: &Path,
     config: &FinalEncodeConfig,
-    audio_copy: bool,
+    streams: &SourceStreams,
 ) -> Result<hinomo_media::MediaCommand, hinomo_media::MediaError> {
     let tools = &config.media_tools;
+    let info = video
+        .probe_media(tools, std::time::Duration::from_secs(5))
+        .await
+        .ok();
     let copy_video = engine_id.is_some_and(|id| id.starts_with("mosaic-kukkiri-"))
         && destination
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
-        && video
-            .probe_media(tools, std::time::Duration::from_secs(5))
-            .await
-            .is_ok_and(|info| {
-                info.is_mp4_container()
-                    && info.video_codec == config.codec.codec_name()
-                    && info.pix_fmt.as_deref() == Some("yuv420p")
-            });
+        && info.as_ref().is_some_and(|info| {
+            info.is_mp4_container()
+                && info.video_codec == config.codec.codec_name()
+                && info.pix_fmt.as_deref() == Some("yuv420p")
+        });
+    let video_filter = info
+        .is_some_and(|info| info.is_rgb())
+        .then_some(streams.rgb_to_yuv.as_str());
     tools.final_mux_with_audio_mode(
         video.path(),
         source_media,
@@ -1991,7 +1998,8 @@ async fn final_video_command(
         subtitle_lang,
         destination,
         (!copy_video).then_some(config.codec),
-        audio_copy,
+        video_filter,
+        streams.audio_copy,
     )
 }
 
@@ -2117,7 +2125,7 @@ async fn publish_encoded_outputs(
         mux_subtitle_lang.as_deref(),
         &destination,
         final_encode,
-        streams.audio_copy,
+        &streams,
     )
     .await
     {

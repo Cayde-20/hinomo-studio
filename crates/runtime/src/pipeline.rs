@@ -1382,11 +1382,13 @@ async fn preview_png(
     tools: &MediaTools,
     source: &Path,
     timestamp: u64,
+    matrix: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, PipelineError> {
-    let mut bytes = preview_bytes(tools.frame_png_command(source, timestamp)?, cancel).await?;
+    let command = tools.frame_png_command(source, timestamp, matrix)?;
+    let mut bytes = preview_bytes(command, cancel).await?;
     if bytes.is_empty() && timestamp > 0 {
-        bytes = preview_bytes(tools.frame_png_command(source, 0)?, cancel).await?;
+        bytes = preview_bytes(tools.frame_png_command(source, 0, matrix)?, cancel).await?;
     }
     Ok(MediaTools::validate_frame_png(bytes)?)
 }
@@ -1401,12 +1403,22 @@ pub(crate) async fn extract_preview_pairs_cancellable(
 ) -> Result<PreviewSampleResult, PipelineError> {
     let probe = preview_bytes(tools.probe_command(after_path), cancel).await?;
     let info = hinomo_media::parse_ffprobe(&probe)?;
+    let source_probe = preview_bytes(tools.probe_command(source_path), cancel).await?;
+    let source_matrix = hinomo_media::parse_ffprobe(&source_probe)?.undeclared_matrix();
     let offsets = frame_offsets(info.duration_seconds, range, frame_count);
     let mut frames = Vec::with_capacity(offsets.len());
     for offset_ms in offsets {
         let timestamp_ms = range.start_ms() + offset_ms;
-        let before_png = preview_png(tools, source_path, timestamp_ms, cancel).await?;
-        let after_png = preview_png(tools, after_path, offset_ms, cancel).await?;
+        let before_png =
+            preview_png(tools, source_path, timestamp_ms, source_matrix, cancel).await?;
+        let after_png = preview_png(
+            tools,
+            after_path,
+            offset_ms,
+            info.undeclared_matrix(),
+            cancel,
+        )
+        .await?;
         frames.push(PreviewFramePair {
             timestamp_ms,
             before_png,

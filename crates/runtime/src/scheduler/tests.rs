@@ -265,7 +265,7 @@ fn sample_video(root: &Path, name: &str, pix_fmt: &str) -> ValidatedArtifact {
             "-i",
             "testsrc2=size=160x120:rate=24:duration=0.5",
             "-c:v",
-            "libx264",
+            if pix_fmt == "bgr0" { "ffv1" } else { "libx264" },
             "-pix_fmt",
             pix_fmt
         ])
@@ -476,7 +476,21 @@ async fn stream_copy_requires_kukkiri_matching_codec_pixel_format_and_mp4() {
     assert!(!mov_info.is_mp4_container());
     let info = tools.probe(disguised.path()).unwrap();
     assert!(info.format_name.unwrap().contains("matroska"));
+    let rgb = sample_video(root, "rgb.mkv", "bgr0");
+    let streams = SourceStreams {
+        duration_ms: (0, 0),
+        audio_copy: true,
+        output_audio_codecs: Vec::new(),
+        rgb_to_yuv: "scale=out_color_matrix=bt709".into(),
+    };
     for (input, id, codec, dest, encoder) in [
+        (
+            &rgb,
+            "upscale-tspan",
+            NvencCodec::H264,
+            "out.mp4",
+            "h264_nvenc",
+        ),
         (&video, kukkiri, NvencCodec::H264, "out.mp4", "copy"),
         (&video, kukkiri, NvencCodec::Hevc, "out.mp4", "hevc_nvenc"),
         (&video, kukkiri, NvencCodec::Av1, "out.mp4", "av1_nvenc"),
@@ -518,7 +532,7 @@ async fn stream_copy_requires_kukkiri_matching_codec_pixel_format_and_mp4() {
             None,
             &destination,
             &config,
-            true,
+            &streams,
         )
         .await
         .unwrap();
@@ -529,6 +543,12 @@ async fn stream_copy_requires_kukkiri_matching_codec_pixel_format_and_mp4() {
             .collect();
         assert!(args.windows(2).any(|pair| pair == ["-c:v", encoder]));
         assert_eq!(args.contains(&"-cq"), encoder != "copy");
+        // Only RGB checkpoints have lost the matrix of the source.
+        assert_eq!(
+            args.windows(2)
+                .any(|pair| pair == ["-vf", streams.rgb_to_yuv.as_str()]),
+            input.path() == rgb.path()
+        );
         if encoder == "copy" {
             command.output().unwrap();
             assert_eq!(
