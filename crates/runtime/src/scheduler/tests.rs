@@ -161,7 +161,8 @@ async fn final_major_02_forced_wait_io_error_blocks_gpu() {
     ));
     gate.resume();
     assert!(matches!(
-        gate.acquire(false, 0, &CancellationToken::new()).await,
+        gate.acquire(false, Turn::PREVIEW, &CancellationToken::new())
+            .await,
         Err(SchedulerError::GpuUnavailable)
     ));
 }
@@ -172,7 +173,8 @@ async fn major_m3_resume_does_not_release_unconfirmed_engine_tree() {
     gate.block_tree(Path::new("test"));
     gate.resume();
     assert!(matches!(
-        gate.acquire(false, 0, &CancellationToken::new()).await,
+        gate.acquire(false, Turn::PREVIEW, &CancellationToken::new())
+            .await,
         Err(SchedulerError::GpuUnavailable)
     ));
 }
@@ -369,6 +371,8 @@ async fn resume_uses_latest_checkpoint_after_cleanup_and_falls_back_on_corruptio
         let result = inner
             .run_video(
                 &request,
+                inner.gpu.job_turn(0),
+                false,
                 &workspace,
                 request.job.source_media.path(),
                 &Arc::new(Mutex::new(machine)),
@@ -603,7 +607,7 @@ async fn major_2_preview_tree_termination_blocks_scheduler_gpu_gate() {
         scheduler
             .inner
             .gpu
-            .acquire(false, 0, &CancellationToken::new())
+            .acquire(false, Turn::PREVIEW, &CancellationToken::new())
             .await,
         Err(SchedulerError::GpuUnavailable)
     ));
@@ -669,16 +673,84 @@ async fn progress_forwarder_continues_after_broadcast_lag() {
 async fn confirmed_lease_drop_allows_next_gpu_job() {
     let gate = Arc::new(GpuGate::default());
     let cancel = CancellationToken::new();
-    let lease = gate.acquire(false, 0, &cancel).await.unwrap();
+    let lease = gate.acquire(false, Turn::PREVIEW, &cancel).await.unwrap();
     drop(lease);
     let next = tokio::time::timeout(
         std::time::Duration::from_secs(1),
-        gate.acquire(true, 0, &cancel),
+        gate.acquire(true, Turn::PREVIEW, &cancel),
     )
     .await
     .unwrap()
     .unwrap();
     assert!(!next.recovering);
+}
+
+#[tokio::test]
+async fn an_earlier_job_keeps_its_place_between_stages() {
+    let gate = Arc::new(GpuGate::default());
+    let cancel = CancellationToken::new();
+    let (first, second) = (gate.job_turn(0), gate.job_turn(0));
+    let (tx, mut served) = mpsc::unbounded_channel();
+    let queue = |name: &'static str, turn: Turn| {
+        let (reserved, cancel, tx) = (gate.reserve(turn), cancel.clone(), tx.clone());
+        tokio::spawn(async move {
+            let lease = reserved.wait(&cancel).await.unwrap();
+            tx.send(name).unwrap();
+            drop(lease);
+        });
+    };
+
+    let stage = gate.acquire(false, first, &cancel).await.unwrap();
+    queue("later job", second);
+    queue("urgent job", gate.job_turn(1));
+    queue("preview", Turn::PREVIEW);
+    let next_stage = gate.reserve(first);
+    drop(stage);
+
+    assert_eq!(served.recv().await, Some("urgent job"));
+    assert_eq!(served.recv().await, Some("preview"));
+    let blocked = tokio::time::timeout(std::time::Duration::from_millis(100), served.recv()).await;
+    assert!(blocked.is_err(), "a later job started between two stages");
+
+    drop(next_stage.wait(&cancel).await.unwrap());
+    assert_eq!(served.recv().await, Some("later job"));
+}
+
+#[tokio::test]
+async fn a_dropped_place_lets_the_next_job_start() {
+    let gate = Arc::new(GpuGate::default());
+    let cancel = CancellationToken::new();
+    let (first, second) = (gate.job_turn(0), gate.job_turn(0));
+    let abandoned = gate.reserve(first);
+    let waiting = gate.reserve(second);
+    let waiting = tokio::spawn(async move { waiting.wait(&cancel).await.is_ok() });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!waiting.is_finished());
+    drop(abandoned);
+    let started = tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await;
+    assert!(started.unwrap().unwrap());
+}
+
+#[tokio::test]
+async fn encoding_progress_rises_and_leaves_room_for_the_final_check() {
+    let output = b"frame=0\nout_time_us=N/A\nprogress=continue\n\
+        out_time_us=-21000\nout_time_us=2500000\nout_time_us=2400000\n\
+        out_time_us=5000000\nout_time_us=10500000\nprogress=end\n";
+    for private_mode in [false, true] {
+        let (tx, mut updates) = mpsc::unbounded_channel();
+        let report = EncodeProgress::new(Some(tx), "job", NvencCodec::Hevc, private_mode);
+        report.clone().follow(&output[..], 10_000).await;
+        report.checking(10_000);
+        drop(report);
+        let mut seen = Vec::new();
+        while let Some(update) = updates.recv().await {
+            assert_eq!(update.stage_id, "final-encode");
+            assert_eq!(update.total, 10_000);
+            assert_eq!(update.message.is_none(), private_mode);
+            seen.push(update.completed);
+        }
+        assert_eq!(seen, [2500, 5000, 9900, 9900]);
+    }
 }
 
 #[tokio::test]
@@ -688,7 +760,7 @@ async fn uncertain_lease_blocks_gpu_but_completes_cpu_subtitles() {
     let scheduler = make_test_scheduler(root.path());
     let gate = &scheduler.inner.gpu;
     let cancel = CancellationToken::new();
-    let lease = gate.acquire(false, 0, &cancel).await.unwrap();
+    let lease = gate.acquire(false, Turn::PREVIEW, &cancel).await.unwrap();
     let uncertain = root.path().join("uncertain");
     assert!(matches!(
         gate.accept_attempt(
@@ -702,7 +774,7 @@ async fn uncertain_lease_blocks_gpu_but_completes_cpu_subtitles() {
     scheduler.resume();
     for local in [true, false] {
         assert!(matches!(
-            gate.acquire(local, 0, &cancel).await,
+            gate.acquire(local, Turn::PREVIEW, &cancel).await,
             Err(SchedulerError::GpuUnavailable)
         ));
     }
@@ -845,7 +917,7 @@ async fn restored_gpu_wait_cancellation_discards_private_video_and_preserves_sou
         .unwrap();
     let gpu = &scheduler.inner.gpu;
     let held = gpu
-        .acquire(false, 0, &CancellationToken::new())
+        .acquire(false, Turn::PREVIEW, &CancellationToken::new())
         .await
         .unwrap();
     let queued = gpu.notify.notified();
@@ -902,7 +974,7 @@ async fn encoder_checks_vram_only_on_resume_and_confirms_recovery() {
     let supervisor = Supervisor::new(monitor.clone(), SupervisorConfig::default());
     let gate = Arc::new(GpuGate::default());
     let cancel = CancellationToken::new();
-    let acquire = || gate.acquire_encoder(&supervisor, 0, &cancel);
+    let acquire = || gate.acquire_encoder(&supervisor, gate.reserve(Turn::PREVIEW), &cancel);
     drop(acquire().await.unwrap());
     assert_eq!(monitor.0.load(Ordering::SeqCst), 0);
     gate.block_local_timeout();
@@ -920,4 +992,91 @@ async fn encoder_checks_vram_only_on_resume_and_confirms_recovery() {
     assert!(!acquire().await.unwrap().recovering);
     drop(acquire().await.unwrap());
     assert_eq!(monitor.0.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn engine_end_is_reported_before_the_output_is_checked() {
+    use hinomo_core::domain::PrivateMode;
+    let tmp = tempfile::tempdir().unwrap();
+    let scheduler = make_test_scheduler(tmp.path());
+    let source = sample_video(tmp.path(), "source.mp4", "yuv420p");
+    let work = tmp.path().join("attempts");
+    fs::create_dir(&work).unwrap();
+    let attempt = |engine: &str| AttemptRequest {
+        command: EngineCommand {
+            env: Default::default(),
+            program: std::env::var_os("HINOMO_PYTHON")
+                .unwrap_or_else(|| "python".into())
+                .into(),
+            args: vec![Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../engines")
+                .join(engine)
+                .into_os_string()],
+        },
+        job_id: "job".into(),
+        stage_id: "stage".into(),
+        spec: RunSpec {
+            engine_id: "mock".into(),
+            attempt: NonZeroU32::MIN,
+            source_media: SourceMedia::new(source.path()).unwrap(),
+            output_path: "result.mkv".into(),
+            clip_range: None,
+            private_mode: PrivateMode(false),
+            params: serde_json::from_str(r#"{"dry_run_upscale":true,"scale":2}"#).unwrap(),
+        },
+        work_root: work.clone(),
+        required_vram_mb: 1024,
+        validation: ArtifactValidation::Media(ArtifactExpectation::default()),
+    };
+    let result = || {
+        let attempt = fs::read_dir(&work).unwrap().next().unwrap().unwrap();
+        attempt.path().join("result.mkv")
+    };
+    // Damaging the output in the callback only matters if the check comes later.
+    for (engine, damage, called, completed) in [
+        ("upscale-tspan/entrypoint.py", false, true, true),
+        ("upscale-tspan/entrypoint.py", true, true, false),
+        ("no-such-engine.py", false, false, false),
+    ] {
+        let mut memory_confirmed = None;
+        let report = scheduler
+            .inner
+            .supervisor
+            .execute_attempt(
+                attempt(engine),
+                CancellationToken::new(),
+                None,
+                Some(Box::new(|confirmed| {
+                    memory_confirmed = Some(confirmed);
+                    if damage {
+                        fs::write(result(), b"damaged").unwrap();
+                    }
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            matches!(report.disposition, AttemptDisposition::Completed(_)),
+            completed,
+            "{engine} {damage}"
+        );
+        assert_eq!(memory_confirmed, called.then_some(true));
+        fs::remove_dir_all(&work).unwrap();
+        fs::create_dir(&work).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_two_long_checks_run_at_once() {
+    let cancel = CancellationToken::new();
+    let first = check_slot(&cancel).await.unwrap();
+    let _second = check_slot(&cancel).await.unwrap();
+    let wait = std::time::Duration::from_millis(50);
+    assert!(tokio::time::timeout(wait, check_slot(&cancel))
+        .await
+        .is_err());
+    drop(first);
+    drop(check_slot(&cancel).await.unwrap());
+    cancel.cancel();
+    assert!(check_slot(&cancel).await.is_err());
 }

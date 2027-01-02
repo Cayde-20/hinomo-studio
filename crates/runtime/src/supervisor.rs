@@ -22,7 +22,7 @@ use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::ChildStdin,
-    sync::{broadcast, watch},
+    sync::{broadcast, watch, Semaphore, SemaphorePermit},
     time::{self, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -193,6 +193,37 @@ impl Default for SupervisorConfig {
     }
 }
 
+/// Long checks run beside the GPU work of other jobs. More of them at once would take
+/// the processor from each other and from the engine, and could exceed their time limit.
+static LONG_CHECKS: Semaphore = Semaphore::const_new(2);
+
+/// Waits until a long check may start. Release the GPU only after this returns, so
+/// finished but unchecked videos cannot fill the disk.
+pub(crate) async fn check_slot(cancel: &CancellationToken) -> io::Result<SemaphorePermit<'static>> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
+        slot = LONG_CHECKS.acquire() => slot.map_err(io::Error::other),
+    }
+}
+
+/// Called once the engine has ended and only its output is left to check, with whether
+/// the supervisor confirmed the free GPU memory before the engine started.
+pub(crate) type EngineEnded<'a> = Box<dyn FnOnce(bool) + Send + 'a>;
+
+/// Longest time a full decode may take. Decoding time follows the number of pixels,
+/// so the duration alone is too short for 4K video with a high frame rate.
+fn video_check_budget(info: &hinomo_media::MediaInfo) -> Duration {
+    // One processor core decodes lossless FFV1 at about this rate.
+    const PIXELS_PER_SECOND: f64 = 10_000_000.0;
+    let frame_rate =
+        f64::from(info.frame_rate.numerator) / f64::from(info.frame_rate.denominator.max(1));
+    let pixels =
+        info.duration_seconds * frame_rate * f64::from(info.width) * f64::from(info.height);
+    let seconds = (info.duration_seconds * 2.0).max(pixels / PIXELS_PER_SECOND);
+    Duration::from_secs_f64(seconds.clamp(30.0, 86400.0))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedArtifact {
     path: PathBuf,
@@ -244,10 +275,12 @@ impl ValidatedArtifact {
         if !info.needs_video_duration_scan() {
             expectation.validate(&info).map_err(io::Error::other)?;
         }
-        let run = |command| Self::run_video_check(command, info.duration_seconds, cancel);
-        let output = run(tools.decode_scan_command(&self.path)).await?;
-        info.validate_decode(&output).map_err(io::Error::other)?;
+        let run = |command| Self::run_video_check(command, &info, cancel);
         let decoded = run(tools.strict_decode_command(&self.path)).await?;
+        if !info.has_all_frames(&decoded).map_err(io::Error::other)? {
+            let packets = run(tools.packet_count_command(&self.path)).await?;
+            info.validate_packets(&packets).map_err(io::Error::other)?;
+        }
         expectation
             .validate_presentation(&info, &decoded)
             .map_err(io::Error::other)?;
@@ -256,10 +289,10 @@ impl ValidatedArtifact {
 
     pub(crate) async fn run_video_check(
         command: hinomo_media::MediaCommand,
-        duration_seconds: f64,
+        info: &hinomo_media::MediaInfo,
         cancel: &CancellationToken,
     ) -> io::Result<std::process::Output> {
-        let budget = Duration::from_secs_f64((duration_seconds * 2.0).clamp(30.0, 86400.0));
+        let budget = video_check_budget(info);
         let mut child = crate::background_command(command.program);
         child.args(command.args).kill_on_drop(true);
         tokio::select! {
@@ -407,9 +440,20 @@ impl Supervisor {
 
     pub async fn execute_with_events(
         &self,
+        request: AttemptRequest,
+        cancel: CancellationToken,
+        observer: Option<broadcast::Sender<IpcEvent>>,
+    ) -> Result<AttemptReport, SupervisorError> {
+        self.execute_attempt(request, cancel, observer, None).await
+    }
+
+    /// `engine_ended` runs only if a successful engine left a video that needs a long check.
+    pub(crate) async fn execute_attempt(
+        &self,
         mut request: AttemptRequest,
         cancel: CancellationToken,
         observer: Option<broadcast::Sender<IpcEvent>>,
+        engine_ended: Option<EngineEnded<'_>>,
     ) -> Result<AttemptReport, SupervisorError> {
         if request.job_id.is_empty()
             || request.stage_id.is_empty()
@@ -557,10 +601,28 @@ impl Supervisor {
                     (Vec::new(), 0)
                 }
             };
+        let succeeded = !cancelled
+            && !cancel.is_cancelled()
+            && !forced
+            && !events.malformed
+            && events.error.is_none()
+            && status.success();
         let candidate = events
             .result
             .as_deref()
+            .filter(|_| succeeded)
             .and_then(|path| validate_result(work.path(), &expected_path, path).ok());
+        let _slot = match engine_ended {
+            Some(ended)
+                if candidate.is_some()
+                    && matches!(request.validation, ArtifactValidation::Media(_)) =>
+            {
+                let slot = check_slot(&cancel).await;
+                ended(available_before_mb.is_some());
+                slot.ok()
+            }
+            _ => None,
+        };
         let result = match candidate {
             Some(artifact)
                 if artifact
@@ -1195,7 +1257,37 @@ impl Drop for ProcessTree {
 
 #[cfg(test)]
 mod tests {
-    use super::private_progress_label;
+    use super::{private_progress_label, video_check_budget};
+
+    #[test]
+    fn video_check_budget_follows_the_number_of_pixels() {
+        let budget = |width, height, frames_per_second, duration_seconds| {
+            video_check_budget(&hinomo_media::MediaInfo {
+                width,
+                height,
+                frame_rate: hinomo_media::FrameRate {
+                    numerator: frames_per_second,
+                    denominator: 1,
+                },
+                duration_seconds,
+                video_duration_ms: None,
+                video_frames: None,
+                video_codec: "ffv1".into(),
+                pix_fmt: None,
+                format_name: None,
+                major_brand: None,
+                audio_codecs: Vec::new(),
+                subtitle_codecs: Vec::new(),
+            })
+            .as_secs()
+        };
+        assert_eq!(budget(320, 240, 24, 3.0), 30);
+        assert_eq!(budget(640, 360, 30, 600.0), 1200);
+        // A 20-core processor needs about 412 seconds for this one.
+        assert!(budget(3840, 2160, 60, 182.0) > 4000);
+        assert_eq!(budget(u32::MAX, u32::MAX, u32::MAX, 1e9), 86400);
+    }
+
     #[test]
     fn private_progress_only_exposes_known_stage_labels() {
         for (input, label) in [

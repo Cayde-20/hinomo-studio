@@ -14,7 +14,8 @@ use hinomo_runtime::{
         UPSCALE_TSPAN_ENGINE_ID,
     },
     scheduler::{
-        FinalEncodeConfig, JobRequest, NoCompletionHook, Scheduler, SchedulerError, SubmitOptions,
+        FinalEncodeConfig, JobProgressUpdate, JobRequest, NoCompletionHook, Scheduler,
+        SchedulerError, SubmitOptions,
     },
     supervisor::{
         detect_hardware_tier, detect_hardware_tier_or_default, AttemptDisposition, EngineCommand,
@@ -132,6 +133,13 @@ fn make_watermarked_av_source(dir: &Path) -> PathBuf {
 }
 
 fn make_scheduler(root: &Path) -> (Scheduler, Arc<SqliteStore>, PathBuf, PathBuf) {
+    make_scheduler_with_tools(root, MediaTools::default())
+}
+
+fn make_scheduler_with_tools(
+    root: &Path,
+    tools: MediaTools,
+) -> (Scheduler, Arc<SqliteStore>, PathBuf, PathBuf) {
     let work_root = root.join("work");
     let private_root = root.join("private");
     let sqlite = Arc::new(SqliteStore::open(&root.join("state.sqlite")).unwrap());
@@ -148,7 +156,8 @@ fn make_scheduler(root: &Path) -> (Scheduler, Arc<SqliteStore>, PathBuf, PathBuf
             attempt_timeout: Some(Duration::from_secs(120)),
             stderr_capacity: 16 * 1024,
         },
-    );
+    )
+    .with_media_tools(tools);
     let translation = TranslationService::new(Arc::new(UnusedTransport), Duration::from_secs(30));
     let scheduler = Scheduler::new(
         supervisor,
@@ -493,6 +502,172 @@ async fn default_three_stage_pipeline_with_clip_range_audio_and_cleanup() {
     );
     assert_eq!(listed[0].completed_stages, listed[0].stage_order);
     assert!(!listed[0].resumable);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_jobs_finish_in_submission_order() {
+    if !dependencies_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (scheduler, ..) = make_scheduler(tmp.path());
+    let (tx, mut updates) = mpsc::unbounded_channel();
+    let mut jobs = Vec::new();
+    for id in ["first", "second", "third"] {
+        let root = tmp.path().join(id);
+        fs::create_dir(&root).unwrap();
+        let mut request = three_stage_request(&root);
+        request.job.id = id.into();
+        jobs.push(scheduler.submit_with_options(
+            request,
+            SubmitOptions {
+                final_encode: None,
+                progress: Some(tx.clone()),
+            },
+        ));
+    }
+    drop(tx);
+    for job in jobs {
+        let result = job.wait().await.unwrap();
+        assert_eq!(result.state, JobState::Completed, "{:?}", result.failure);
+    }
+    let order = executed_jobs(&mut updates).await;
+    assert_eq!(order.len(), 9, "{order:?}");
+    assert_eq!(finishing_order(&order), ["first", "second", "third"]);
+    // A later job may only fill the gaps in which an earlier job is being checked.
+    let nth = |id, n| {
+        let mut stages = order.iter().enumerate().filter(|(_, job)| *job == id);
+        stages.nth(n).unwrap().0
+    };
+    assert!(nth("first", 2) < nth("third", 1), "{order:?}");
+}
+
+/// Returns the jobs in the order in which their last stages ran.
+fn finishing_order(executed: &[String]) -> Vec<&str> {
+    let mut jobs: Vec<&str> = Vec::new();
+    for job in executed.iter().rev() {
+        if !jobs.contains(&job.as_str()) {
+            jobs.insert(0, job);
+        }
+    }
+    jobs
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_next_job_uses_the_gpu_while_a_finished_stage_is_checked() {
+    use std::os::unix::fs::PermissionsExt;
+    if !dependencies_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let started = tmp.path().join("second-started");
+    // This FFmpeg cannot check a stage until the engine of the second job runs.
+    let ffmpeg = tmp.path().join("ffmpeg");
+    fs::write(
+        &ffmpeg,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *.mkv*null*)\n  n=0\n  while [ ! -e {started:?} ]; do\n    \
+             n=$((n+1)); [ $n -gt 200 ] && exit 1; sleep 0.1\n  done;;\nesac\n\
+             exec ffmpeg \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ffmpeg, fs::Permissions::from_mode(0o755)).unwrap();
+    let (scheduler, ..) = make_scheduler_with_tools(tmp.path(), MediaTools::new(ffmpeg, "ffprobe"));
+    let second = tmp.path().join("second.py");
+    fs::write(
+        &second,
+        format!(
+            "import pathlib, runpy\npathlib.Path({started:?}).touch()\n\
+             runpy.run_path({:?}, run_name='__main__')\n",
+            repository_path("engines/watermark-lama/entrypoint.py")
+        ),
+    )
+    .unwrap();
+    let jobs = ["first", "second"].map(|id| {
+        let root = tmp.path().join(id);
+        fs::create_dir(&root).unwrap();
+        let mut request = three_stage_request(&root);
+        request.job.id = id.into();
+        if id == "second" {
+            request.stages[0].command.args = vec![second.clone().into_os_string()];
+        }
+        scheduler.submit(request)
+    });
+    for job in jobs {
+        let result = job.wait().await.unwrap();
+        assert_eq!(result.state, JobState::Completed, "{:?}", result.failure);
+    }
+}
+
+/// Returns the job of every executed stage, in the order of execution.
+async fn executed_jobs(updates: &mut mpsc::UnboundedReceiver<JobProgressUpdate>) -> Vec<String> {
+    let mut stages: Vec<(String, String)> = Vec::new();
+    while let Some(update) = updates.recv().await {
+        let stage = (update.job_id, update.stage_id);
+        if update.phase != "checkpoint_reused" && stages.last() != Some(&stage) {
+            stages.push(stage);
+        }
+    }
+    stages.into_iter().map(|(job, _)| job).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn several_jobs_resume_while_another_job_runs() {
+    if !dependencies_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (scheduler, sqlite, ..) = make_scheduler(tmp.path());
+    let broken = tmp.path().join("broken");
+    fs::write(&broken, b"").unwrap();
+    let restore = tmp.path().join("restore.py");
+    fs::write(
+        &restore,
+        format!(
+            "import pathlib, runpy\nassert not pathlib.Path({broken:?}).exists()\n\
+             runpy.run_path({:?}, run_name='__main__')\n",
+            repository_path("engines/mosaic-kukkiri-kiyo-v4/entrypoint.py")
+        ),
+    )
+    .unwrap();
+    let request = |id: &str| {
+        let root = tmp.path().join(id);
+        fs::create_dir(&root).unwrap();
+        let mut request = three_stage_request(&root);
+        request.job.id = id.into();
+        request.stages[1].command.args = vec![restore.clone().into_os_string()];
+        request
+    };
+    let failed = ["first", "second", "third"].map(|id| scheduler.submit(request(id)));
+    for job in failed {
+        assert_eq!(job.wait().await.unwrap().state, JobState::Failed);
+    }
+    assert!(sqlite.list_jobs().unwrap().iter().all(|job| job.resumable));
+
+    fs::remove_file(&broken).unwrap();
+    let (tx, mut updates) = mpsc::unbounded_channel();
+    let options = || SubmitOptions {
+        final_encode: None,
+        progress: Some(tx.clone()),
+    };
+    let mut jobs = vec![scheduler.submit_with_options(request("running"), options())];
+    for id in ["second", "third", "first"] {
+        jobs.push(scheduler.resume_job(id, options()).unwrap());
+    }
+    drop(tx);
+    for job in jobs {
+        let result = job.wait().await.unwrap();
+        assert_eq!(result.state, JobState::Completed, "{:?}", result.failure);
+    }
+    let order = executed_jobs(&mut updates).await;
+    assert_eq!(order.len(), 9, "{order:?}");
+    assert_eq!(order[0], "running");
+    let mut finished = finishing_order(&order);
+    // It has one more stage, so a resumed job can use its gaps and finish first.
+    finished.retain(|job| *job != "running");
+    assert_eq!(finished, ["second", "third", "first"], "{order:?}");
 }
 
 #[tokio::test]
@@ -1030,13 +1205,18 @@ fn edit_list_discard_packets_are_valid_but_missing_fragments_are_not() {
         .unwrap()
         .success());
     let tools = MediaTools::default();
-    let counts: serde_json::Value =
-        serde_json::from_slice(&tools.decode_scan_command(&edited).output().unwrap().stdout)
-            .unwrap();
-    let video = &counts["streams"][0];
-    assert_eq!(video["nb_frames"], "240");
-    assert_eq!(video["nb_read_packets"], "240");
-    assert_eq!(video["nb_read_frames"], "228");
+    let probed = tools.probe(&edited).unwrap();
+    assert_eq!(probed.video_frames, Some(240));
+    let decoded = tools.strict_decode_command(&edited).output().unwrap();
+    assert!(String::from_utf8_lossy(&decoded.stdout).contains("frame=228\n"));
+    assert!(!probed.has_all_frames(&decoded).unwrap());
+    let packets = tools.packet_count_command(&edited).output().unwrap();
+    probed.validate_packets(&packets).unwrap();
+    let longer = hinomo_media::MediaInfo {
+        video_frames: Some(241),
+        ..probed
+    };
+    assert!(longer.validate_packets(&packets).is_err());
     let info = tools
         .verify_artifact(
             &edited,

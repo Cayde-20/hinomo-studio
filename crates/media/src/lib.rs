@@ -58,6 +58,9 @@ pub struct MediaInfo {
     pub frame_rate: FrameRate,
     pub duration_seconds: f64,
     pub video_duration_ms: Option<u64>,
+    /// Number of frames in the file header. Matroska files do not have it.
+    #[serde(default)]
+    pub video_frames: Option<u64>,
     pub video_codec: String,
     pub pix_fmt: Option<String>,
     pub format_name: Option<String>,
@@ -143,31 +146,34 @@ impl MediaInfo {
         ))
     }
 
-    pub fn validate_decode(&self, output: &Output) -> Result<(), MediaError> {
-        // FFprobe can return success after a demux or decode error.
-        if !output.status.success() || !output.stderr.is_empty() {
-            return Err(MediaError::InvalidArtifact("video decode failed"));
+    /// Compares the frames of a strict decode with the number in the file header.
+    /// `false` means that only the number of packets can tell whether the video is complete.
+    pub fn has_all_frames(&self, decoded: &Output) -> Result<bool, MediaError> {
+        let progress = strict_progress(decoded)?;
+        let frames = last_progress_value(&progress, "frame=").unwrap_or(0);
+        if frames == 0 {
+            return Err(MediaError::InvalidArtifact("incomplete video frames"));
         }
+        Ok(self.video_frames.is_none_or(|expected| expected == frames))
+    }
+
+    /// An MP4 edit list can discard leading packets after decoding.
+    pub fn validate_packets(&self, output: &Output) -> Result<(), MediaError> {
         #[derive(Deserialize)]
         struct Counts {
-            nb_frames: Option<String>,
-            nb_read_frames: Option<String>,
             nb_read_packets: Option<String>,
         }
         #[derive(Deserialize)]
         struct Scan {
             streams: Vec<Counts>,
         }
+        // FFprobe can return success after a demux error.
+        if !output.status.success() || !output.stderr.is_empty() {
+            return Err(MediaError::InvalidArtifact("video packets are unreadable"));
+        }
         let scan: Scan = serde_json::from_slice(&output.stdout)?;
         let counts = scan.streams.first().ok_or(MediaError::MissingVideo)?;
-        let number = |value: &Option<String>| value.as_deref().and_then(|s| s.parse::<u64>().ok());
-        let frames = number(&counts.nb_read_frames).unwrap_or(0);
-        let packets = number(&counts.nb_read_packets).unwrap_or(0);
-        // An MP4 edit list can discard leading packets after decoding.
-        if frames == 0
-            || packets == 0
-            || number(&counts.nb_frames).is_some_and(|n| n != frames && n != packets)
-        {
+        if frame_count(counts.nb_read_packets.as_deref()) != self.video_frames {
             return Err(MediaError::InvalidArtifact("incomplete video frames"));
         }
         Ok(())
@@ -213,6 +219,26 @@ struct ProbeStream {
     duration: Option<String>,
     tags: Option<HashMap<String, String>>,
     nb_frames: Option<String>,
+}
+
+fn frame_count(value: Option<&str>) -> Option<u64> {
+    value.and_then(|value| value.parse().ok())
+}
+
+/// The progress report of a decode that ended without any error.
+fn strict_progress(output: &Output) -> Result<std::borrow::Cow<'_, str>, MediaError> {
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err(MediaError::InvalidArtifact("strict video decode failed"));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout))
+}
+
+fn last_progress_value(progress: &str, key: &str) -> Option<u64> {
+    progress
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(key))
+        .and_then(|value| value.trim().parse().ok())
 }
 
 fn valid_duration(value: Option<&str>) -> Option<f64> {
@@ -309,6 +335,7 @@ pub fn parse_ffprobe(json: &[u8]) -> Result<MediaInfo, MediaError> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     let pix_fmt = video.pix_fmt.clone();
+    let video_frames = frame_count(video.nb_frames.as_deref());
     let video_duration_ms = video_seconds.map(|s| (s * 1000.0).round() as u64);
     let subtitle_codecs = response
         .streams
@@ -322,6 +349,7 @@ pub fn parse_ffprobe(json: &[u8]) -> Result<MediaInfo, MediaError> {
         frame_rate,
         duration_seconds,
         video_duration_ms,
+        video_frames,
         video_codec,
         pix_fmt,
         major_brand: response
@@ -503,18 +531,16 @@ impl MediaTools {
         }
     }
 
-    pub fn decode_scan_command(&self, path: &Path) -> MediaCommand {
+    /// Counts the packets without decoding them.
+    pub fn packet_count_command(&self, path: &Path) -> MediaCommand {
         let mut args = strings([
             "-v",
             "error",
-            "-err_detect",
-            "explode",
             "-select_streams",
             "v:0",
-            "-count_frames",
             "-count_packets",
             "-show_entries",
-            "stream=nb_frames,nb_read_frames,nb_read_packets",
+            "stream=nb_read_packets",
             "-of",
             "json",
         ]);
@@ -959,8 +985,11 @@ impl MediaTools {
         if !info.needs_video_duration_scan() {
             expected.validate(&info)?;
         }
-        info.validate_decode(&self.decode_scan_command(path).output()?)?;
-        expected.validate_presentation(&info, &self.strict_decode_command(path).output()?)?;
+        let decoded = self.strict_decode_command(path).output()?;
+        if !info.has_all_frames(&decoded)? {
+            info.validate_packets(&self.packet_count_command(path).output()?)?;
+        }
+        expected.validate_presentation(&info, &decoded)?;
         Ok(info)
     }
 }
@@ -1011,15 +1040,7 @@ impl ArtifactExpectation {
     }
 
     pub fn decoded_duration_ms(output: &Output) -> Result<u64, MediaError> {
-        if !output.status.success() || !output.stderr.is_empty() {
-            return Err(MediaError::InvalidArtifact("strict video decode failed"));
-        }
-        let progress = String::from_utf8_lossy(&output.stdout);
-        let ms = progress
-            .lines()
-            .rev()
-            .find_map(|line| line.strip_prefix("out_time_us="))
-            .and_then(|s| s.parse::<u64>().ok())
+        let ms = last_progress_value(&strict_progress(output)?, "out_time_us=")
             .ok_or(MediaError::InvalidTiming)?
             / 1000;
         if ms == 0 {
