@@ -1,9 +1,11 @@
 use super::dto::{resolve_data_dir_with, resolve_engines_dir_with};
 use super::power::{queue_blocks_power, PowerState};
+#[cfg(windows)]
+use super::JobProgressEvent;
 use super::{
-    AppRuntime, ClipRangeInput, DisabledTranslationTransport, JobProgressEvent, JobSummary,
-    PreviewSampleInput, SaveTermDictionaryInput, SaveTranslationProfileInput,
-    SchedulePowerActionInput, SubmitJobInput, SubtitleJobInput, VideoStageInput,
+    AppRuntime, ClipRangeInput, DisabledTranslationTransport, JobSummary, PreviewSampleInput,
+    SaveTermDictionaryInput, SaveTranslationProfileInput, SchedulePowerActionInput, SubmitJobInput,
+    SubtitleJobInput, VideoStageInput,
 };
 use crate::operations::OperationState;
 use async_trait::async_trait;
