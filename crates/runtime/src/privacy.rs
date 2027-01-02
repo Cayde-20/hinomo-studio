@@ -293,6 +293,7 @@ pub struct KukkiriCheckpoint {
     pub clip_range: Option<ClipRange>,
     pub has_audio: bool,
     pub sensitivity: String,
+    pub keep_fps: bool,
     pub completed_parts: u32,
     pub total_parts: u32,
 }
@@ -496,6 +497,7 @@ fn checkpoint(dir: &Path, session: &Path, job_dir: Option<PathBuf>) -> Option<Ku
             clip_range: meta.clip_range,
             has_audio: meta.has_audio,
             sensitivity: "high".into(),
+            keep_fps: false,
             completed_parts: 1,
             total_parts: 1,
         });
@@ -599,6 +601,8 @@ fn checkpoint(dir: &Path, session: &Path, job_dir: Option<PathBuf>) -> Option<Ku
         clip_range,
         has_audio,
         sensitivity: sensitivity.into(),
+        // kukkiri drops the finished parts when its settings differ from those of the job.
+        keep_fps: config["max_fps"].as_f64() == Some(0.0),
         completed_parts,
         total_parts,
     })

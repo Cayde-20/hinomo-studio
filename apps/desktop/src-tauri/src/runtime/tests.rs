@@ -1341,6 +1341,7 @@ async fn verify_private_audio_recovery(drop_audio: bool) {
     let job = dir.join("restored.mp4.kukkiri-job/job.json");
     let mut identity: serde_json::Value = serde_json::from_slice(&fs::read(&job).unwrap()).unwrap();
     identity["identity"]["source"] = serde_json::json!(prepared);
+    identity["identity"]["config"]["max_fps"] = serde_json::json!(0.0);
     fs::write(job, identity.to_string()).unwrap();
     let stat = source.metadata().unwrap();
     let meta = dir.join("recovery-meta.json");
@@ -1355,7 +1356,7 @@ async fn verify_private_audio_recovery(drop_audio: bool) {
         r#"
 import sys, shutil
 from pathlib import Path
-assert sys.argv[1] == "restore"
+assert sys.argv[1] == "restore" and "--keep-fps" in sys.argv
 out = Path(sys.argv[sys.argv.index("-o")+1])
 assert Path(sys.argv[2]).samefile(out.parent / "nvdec_input.mp4")
 shutil.copyfile(sys.argv[2], out)
@@ -1372,7 +1373,7 @@ session = entrypoint.hinomo_ipc.EngineSession()
 spec = session.receive_run()
 session.emit('ready')
 params = spec['params']
-assert spec['private_mode'] and params['sensitivity'] == 'high'
+assert spec['private_mode'] and params['sensitivity'] == 'high' and params['keep_fps'] is True
 job = Path(params['resume_job_dir'])
 assert (job / 'part001.hevc').read_bytes() == b'data'
 assert Path(spec['source_media']).name == 'private-original.mkv'
@@ -2283,6 +2284,7 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
                         staged_passes: None,
                         min_free_vram_mb: None,
                         skip_check: false,
+                        keep_fps: false,
                         dry_run_restore: true,
                     },
                     VideoStageInput::Upscaling {
@@ -2388,6 +2390,7 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
                         staged_passes: None,
                         min_free_vram_mb: None,
                         skip_check: false,
+                        keep_fps: false,
                         dry_run_restore: true,
                     },
                 ],
@@ -2569,6 +2572,7 @@ runpy.run_path({target:?}, run_name="__main__")
                         staged_passes: None,
                         min_free_vram_mb: None,
                         skip_check: false,
+                        keep_fps: false,
                         dry_run_restore: true,
                     },
                     VideoStageInput::Upscaling {
@@ -2811,6 +2815,7 @@ runpy.run_path({target:?}, run_name="__main__")
                         staged_passes: None,
                         min_free_vram_mb: None,
                         skip_check: false,
+                        keep_fps: false,
                         dry_run_restore: true,
                     },
                 ],
@@ -3136,6 +3141,7 @@ runpy.run_path({target:?}, run_name="__main__")
                             staged_passes: None,
                             min_free_vram_mb: None,
                             skip_check: false,
+                            keep_fps: false,
                             dry_run_restore: true,
                         },
                     ],
@@ -3254,6 +3260,7 @@ async fn minor_4_list_jobs_preserves_deterministic_newest_first_order() {
                             staged_passes: None,
                             min_free_vram_mb: None,
                             skip_check: false,
+                            keep_fps: false,
                             dry_run_restore: true,
                         }],
                         hardware_tier: Some(HardwareTier::Gb16),
@@ -4189,6 +4196,7 @@ async fn m3b_major1_app_runtime_resume_rejects_video_plus_subtitle_job_and_prese
                         staged_passes: None,
                         min_free_vram_mb: None,
                         skip_check: false,
+                        keep_fps: false,
                         dry_run_restore: false,
                     },
                 ],
@@ -4380,6 +4388,7 @@ fn m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size() {
                 staged_passes: Some(3),
                 min_free_vram_mb: Some(7680),
                 skip_check: true,
+                keep_fps: true,
                 dry_run_restore: true,
             },
             VideoStageInput::Upscaling {
@@ -4415,6 +4424,7 @@ fn m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size() {
     );
     assert_eq!(specs_3b[1].params["model"], "kiyo-ltx-v1.2");
     assert_eq!(specs_3b[1].params["skip_check"], true);
+    assert_eq!(specs_3b[1].params["keep_fps"], true);
     assert_eq!(
         specs_3b[2].artifact_name,
         Some(PathBuf::from("upscale-seedvr2-3b.mkv"))
@@ -4490,6 +4500,7 @@ fn m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size() {
         legacy_mosaic,
         VideoStageInput::MosaicRestoration {
             skip_check: false,
+            keep_fps: false,
             ..
         }
     ));
@@ -4574,6 +4585,7 @@ async fn m4_submit_job_dry_run_e2e_diffueraser_ltx_seedvr2() {
                         staged_passes: Some(3),
                         min_free_vram_mb: Some(7680),
                         skip_check: true,
+                        keep_fps: true,
                         dry_run_restore: true,
                     },
                     VideoStageInput::Upscaling {

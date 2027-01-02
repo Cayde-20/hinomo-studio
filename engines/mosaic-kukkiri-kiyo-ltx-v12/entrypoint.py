@@ -114,6 +114,10 @@ def parse_request(spec):
     if type(skip_check) is not bool:
         _invalid("params.skip_check must be a boolean")
 
+    keep_fps = params.get("keep_fps", False)
+    if type(keep_fps) is not bool:
+        _invalid("params.keep_fps must be a boolean")
+
     return {
         "source": source,
         "private": spec.get("private_mode", False),
@@ -126,6 +130,7 @@ def parse_request(spec):
         "device": device,
         "dry_run": dry_run,
         "skip_check": skip_check,
+        "keep_fps": keep_fps,
         "resume_job_dir": resume_job_dir,
         "clip_range": spec.get("clip_range"),
     }
@@ -516,6 +521,9 @@ def run_kukkiri_ltx_cli(session, request, modules):
         ]
         if request["skip_check"]:
             command.append("--skip-check")
+        if request["keep_fps"]:
+            # Without this option kukkiri restores sources above 30 fps at 30 fps or less.
+            command.append("--keep-fps")
 
         with av.open(str(cli_input)) as container:
             stream = container.streams.video[0]

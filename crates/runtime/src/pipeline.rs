@@ -321,6 +321,7 @@ pub struct MosaicKukkiriLtxParams {
     pub staged_passes: u32,
     pub min_free_vram_mb: u64,
     pub skip_check: bool,
+    pub keep_fps: bool,
     pub dry_run_restore: bool,
 }
 
@@ -333,6 +334,7 @@ impl Default for MosaicKukkiriLtxParams {
             staged_passes: 3,
             min_free_vram_mb: 7680,
             skip_check: false,
+            keep_fps: false,
             dry_run_restore: false,
         }
     }
@@ -363,6 +365,7 @@ impl MosaicKukkiriLtxParams {
                 .unwrap_or(3) as u32,
             min_free_vram_mb: 7680,
             skip_check: false,
+            keep_fps: false,
             dry_run_restore: false,
         }
     }
@@ -400,6 +403,7 @@ impl MosaicKukkiriLtxParams {
         params.insert("staged_passes".into(), json!(self.staged_passes));
         params.insert("min_free_vram_mb".into(), json!(self.min_free_vram_mb));
         params.insert("skip_check".into(), json!(self.skip_check));
+        params.insert("keep_fps".into(), json!(self.keep_fps));
         params.insert("dry_run_restore".into(), json!(self.dry_run_restore));
         Ok(params)
     }

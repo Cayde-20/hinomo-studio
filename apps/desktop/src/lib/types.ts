@@ -94,6 +94,7 @@ export type VideoStageInput =
       staged_passes?: number;
       min_free_vram_mb?: number;
       skip_check?: boolean;
+      keep_fps?: boolean;
       dry_run_restore: boolean;
     }
   | {

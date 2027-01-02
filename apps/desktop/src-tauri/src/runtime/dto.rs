@@ -162,6 +162,8 @@ pub enum VideoStageInput {
         #[serde(default)]
         skip_check: bool,
         #[serde(default)]
+        keep_fps: bool,
+        #[serde(default)]
         dry_run_restore: bool,
     },
     Upscaling {
