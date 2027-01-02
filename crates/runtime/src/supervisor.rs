@@ -193,6 +193,19 @@ impl Default for SupervisorConfig {
     }
 }
 
+/// Longest time a full decode may take. Decoding time follows the number of pixels,
+/// so the duration alone is too short for 4K video with a high frame rate.
+fn video_check_budget(info: &hinomo_media::MediaInfo) -> Duration {
+    // One slow processor core decodes lossless FFV1 at about this rate.
+    const PIXELS_PER_SECOND: f64 = 20_000_000.0;
+    let frame_rate =
+        f64::from(info.frame_rate.numerator) / f64::from(info.frame_rate.denominator.max(1));
+    let pixels =
+        info.duration_seconds * frame_rate * f64::from(info.width) * f64::from(info.height);
+    let seconds = (info.duration_seconds * 2.0).max(pixels / PIXELS_PER_SECOND);
+    Duration::from_secs_f64(seconds.clamp(30.0, 86400.0))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedArtifact {
     path: PathBuf,
@@ -244,7 +257,7 @@ impl ValidatedArtifact {
         if !info.needs_video_duration_scan() {
             expectation.validate(&info).map_err(io::Error::other)?;
         }
-        let run = |command| Self::run_video_check(command, info.duration_seconds, cancel);
+        let run = |command| Self::run_video_check(command, &info, cancel);
         let output = run(tools.decode_scan_command(&self.path)).await?;
         info.validate_decode(&output).map_err(io::Error::other)?;
         let decoded = run(tools.strict_decode_command(&self.path)).await?;
@@ -256,10 +269,10 @@ impl ValidatedArtifact {
 
     pub(crate) async fn run_video_check(
         command: hinomo_media::MediaCommand,
-        duration_seconds: f64,
+        info: &hinomo_media::MediaInfo,
         cancel: &CancellationToken,
     ) -> io::Result<std::process::Output> {
-        let budget = Duration::from_secs_f64((duration_seconds * 2.0).clamp(30.0, 86400.0));
+        let budget = video_check_budget(info);
         let mut child = crate::background_command(command.program);
         child.args(command.args).kill_on_drop(true);
         tokio::select! {
@@ -1195,7 +1208,36 @@ impl Drop for ProcessTree {
 
 #[cfg(test)]
 mod tests {
-    use super::private_progress_label;
+    use super::{private_progress_label, video_check_budget};
+
+    #[test]
+    fn video_check_budget_follows_the_number_of_pixels() {
+        let budget = |width, height, frames_per_second, duration_seconds| {
+            video_check_budget(&hinomo_media::MediaInfo {
+                width,
+                height,
+                frame_rate: hinomo_media::FrameRate {
+                    numerator: frames_per_second,
+                    denominator: 1,
+                },
+                duration_seconds,
+                video_duration_ms: None,
+                video_codec: "ffv1".into(),
+                pix_fmt: None,
+                format_name: None,
+                major_brand: None,
+                audio_codecs: Vec::new(),
+                subtitle_codecs: Vec::new(),
+            })
+            .as_secs()
+        };
+        assert_eq!(budget(320, 240, 24, 3.0), 30);
+        assert_eq!(budget(640, 360, 30, 600.0), 1200);
+        // A 20-core processor needs about 412 seconds for this one.
+        assert!(budget(3840, 2160, 60, 182.0) > 4000);
+        assert_eq!(budget(u32::MAX, u32::MAX, u32::MAX, 1e9), 86400);
+    }
+
     #[test]
     fn private_progress_only_exposes_known_stage_labels() {
         for (input, label) in [

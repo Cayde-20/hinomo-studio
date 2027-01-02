@@ -704,7 +704,7 @@ async fn source_streams(
     if info.needs_video_duration_scan() {
         let decoded = ValidatedArtifact::run_video_check(
             tools.strict_decode_command(path),
-            info.duration_seconds,
+            &info,
             cancel,
         )
         .await;
