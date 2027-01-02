@@ -22,7 +22,7 @@ use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::ChildStdin,
-    sync::{broadcast, watch},
+    sync::{broadcast, watch, Semaphore, SemaphorePermit},
     time::{self, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -193,11 +193,29 @@ impl Default for SupervisorConfig {
     }
 }
 
+/// Long checks run beside the GPU work of other jobs. More of them at once would take
+/// the processor from each other and from the engine, and could exceed their time limit.
+static LONG_CHECKS: Semaphore = Semaphore::const_new(2);
+
+/// Waits until a long check may start. Release the GPU only after this returns, so
+/// finished but unchecked videos cannot fill the disk.
+pub(crate) async fn check_slot(cancel: &CancellationToken) -> io::Result<SemaphorePermit<'static>> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
+        slot = LONG_CHECKS.acquire() => slot.map_err(io::Error::other),
+    }
+}
+
+/// Called once the engine has ended and only its output is left to check, with whether
+/// the supervisor confirmed the free GPU memory before the engine started.
+pub(crate) type EngineEnded<'a> = Box<dyn FnOnce(bool) + Send + 'a>;
+
 /// Longest time a full decode may take. Decoding time follows the number of pixels,
 /// so the duration alone is too short for 4K video with a high frame rate.
 fn video_check_budget(info: &hinomo_media::MediaInfo) -> Duration {
-    // One slow processor core decodes lossless FFV1 at about this rate.
-    const PIXELS_PER_SECOND: f64 = 20_000_000.0;
+    // One processor core decodes lossless FFV1 at about this rate.
+    const PIXELS_PER_SECOND: f64 = 10_000_000.0;
     let frame_rate =
         f64::from(info.frame_rate.numerator) / f64::from(info.frame_rate.denominator.max(1));
     let pixels =
@@ -422,9 +440,20 @@ impl Supervisor {
 
     pub async fn execute_with_events(
         &self,
+        request: AttemptRequest,
+        cancel: CancellationToken,
+        observer: Option<broadcast::Sender<IpcEvent>>,
+    ) -> Result<AttemptReport, SupervisorError> {
+        self.execute_attempt(request, cancel, observer, None).await
+    }
+
+    /// `engine_ended` runs only if a successful engine left a video that needs a long check.
+    pub(crate) async fn execute_attempt(
+        &self,
         mut request: AttemptRequest,
         cancel: CancellationToken,
         observer: Option<broadcast::Sender<IpcEvent>>,
+        engine_ended: Option<EngineEnded<'_>>,
     ) -> Result<AttemptReport, SupervisorError> {
         if request.job_id.is_empty()
             || request.stage_id.is_empty()
@@ -572,10 +601,28 @@ impl Supervisor {
                     (Vec::new(), 0)
                 }
             };
+        let succeeded = !cancelled
+            && !cancel.is_cancelled()
+            && !forced
+            && !events.malformed
+            && events.error.is_none()
+            && status.success();
         let candidate = events
             .result
             .as_deref()
+            .filter(|_| succeeded)
             .and_then(|path| validate_result(work.path(), &expected_path, path).ok());
+        let _slot = match engine_ended {
+            Some(ended)
+                if candidate.is_some()
+                    && matches!(request.validation, ArtifactValidation::Media(_)) =>
+            {
+                let slot = check_slot(&cancel).await;
+                ended(available_before_mb.is_some());
+                slot.ok()
+            }
+            _ => None,
+        };
         let result = match candidate {
             Some(artifact)
                 if artifact

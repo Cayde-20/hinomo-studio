@@ -25,8 +25,8 @@ use crate::{
     },
     privacy::{OutputContract, PrivateWorkspaces, RecoveryMeta, RecoverySession, RecoveryStage},
     supervisor::{
-        ArtifactValidation, AttemptDisposition, AttemptReport, AttemptRequest, EngineCommand,
-        Supervisor, ValidatedArtifact,
+        check_slot, ArtifactValidation, AttemptDisposition, AttemptReport, AttemptRequest,
+        EngineCommand, Supervisor, ValidatedArtifact,
     },
     translate::{OwnedChunk, TranslationPlan, TranslationService},
 };
@@ -243,18 +243,15 @@ impl Scheduler {
         let inner = self.inner.clone();
         let cancel = CancellationToken::new();
         let token = cancel.clone();
-        let reserved = inner.gpu.reserve(inner.gpu.job_turn(0));
+        let turn = inner.gpu.job_turn(0);
         let report = EncodeProgress::new(options.progress, &job_id, encode.codec, true);
         let worker = tokio::spawn(async move {
             let _guard = guard;
             let result = async {
-                let lease = inner
-                    .gpu
-                    .acquire_encoder(&inner.supervisor, reserved, &token)
-                    .await?;
                 let streams =
                     source_streams(&encode.media_tools, &source, checkpoint.clip_range, &token)
                         .await?;
+                let slot = check_slot(&token).await;
                 let verified = video
                     .verify_video(
                         &encode.media_tools,
@@ -266,12 +263,17 @@ impl Scheduler {
                         &token,
                     )
                     .await;
+                drop(slot);
                 if token.is_cancelled() {
                     return Err(SchedulerError::Cancelled);
                 }
                 verified?;
+                let lease = inner
+                    .gpu
+                    .acquire_encoder(&inner.supervisor, inner.gpu.reserve(turn), &token)
+                    .await?;
                 publish_encoded_outputs(
-                    &lease,
+                    lease,
                     &directory,
                     session.path(),
                     &video,
@@ -1212,7 +1214,7 @@ impl SchedulerInner {
                             .acquire_encoder(&self.supervisor, reserved, &user_cancel)
                             .await?;
                         publish_encoded_outputs(
-                            &lease,
+                            lease,
                             &directory,
                             &workspace,
                             video_artifact,
@@ -1505,16 +1507,17 @@ impl SchedulerInner {
                     continue;
                 };
                 let validation = resume_validation(outputs[index].1.clone());
-                if previous
+                let slot = check_slot(cancel).await;
+                let verified = previous
                     .verify_media(
                         &self.supervisor.media_tools.get(),
                         &validation,
                         std::time::Duration::from_secs(5),
                         cancel,
                     )
-                    .await
-                    .is_err()
-                {
+                    .await;
+                drop(slot);
+                if verified.is_err() {
                     continue;
                 }
                 start = index + 1;
@@ -1552,11 +1555,13 @@ impl SchedulerInner {
                 } else {
                     request.job.clip_range
                 };
-                let mut lease = next_turn
-                    .take()
-                    .unwrap_or_else(|| self.gpu.reserve(turn))
-                    .wait(cancel)
-                    .await?;
+                let mut lease = Some(
+                    next_turn
+                        .take()
+                        .unwrap_or_else(|| self.gpu.reserve(turn))
+                        .wait(cancel)
+                        .await?,
+                );
 
                 let mut attempt = 1;
                 let mut backoff_delta = None;
@@ -1582,16 +1587,25 @@ impl SchedulerInner {
                     } else {
                         (None, None)
                     };
+                    let recovering = lease.as_ref().is_some_and(|lease| lease.recovering);
+                    // The next job can use the GPU while the processor checks this output.
+                    let release = |memory_confirmed: bool| {
+                        if let Some(mut lease) = lease.take() {
+                            if memory_confirmed {
+                                lease.confirm_recovered();
+                            }
+                        }
+                    };
                     let report = self
                         .supervisor
-                        .execute_with_events(
+                        .execute_attempt(
                             AttemptRequest {
                                 command: stage.command.clone(),
                                 job_id: request.job.id.clone(),
                                 stage_id: stage.stage_id.clone(),
                                 spec,
                                 work_root: workspace.into(),
-                                required_vram_mb: if lease.recovering {
+                                required_vram_mb: if recovering {
                                     stage.required_vram_mb.max(1)
                                 } else {
                                     stage.required_vram_mb
@@ -1600,14 +1614,17 @@ impl SchedulerInner {
                             },
                             cancel.clone(),
                             observer,
+                            Some(Box::new(release)),
                         )
                         .await;
                     if let Some(handle) = forwarder {
                         let _ = handle.await;
                     }
                     let mut report = self.gpu.accept_attempt(workspace, report)?;
-                    if report.available_before_mb.is_some() {
-                        lease.confirm_recovered();
+                    if let Some(lease) = &mut lease {
+                        if report.available_before_mb.is_some() {
+                            lease.confirm_recovered();
+                        }
                     }
                     report.oom_backoff = backoff_delta;
                     let disposition = report.disposition.clone();
@@ -2111,7 +2128,7 @@ impl EncodeProgress {
 
 #[allow(clippy::too_many_arguments)]
 async fn publish_encoded_outputs(
-    lease: &gpu::GpuLease,
+    lease: gpu::GpuLease,
     directory: &Path,
     workspace: &Path,
     video: &ValidatedArtifact,
@@ -2299,6 +2316,9 @@ async fn publish_encoded_outputs(
         ..Default::default()
     };
     report.checking(streams.duration_ms.1);
+    // The encoder has ended, so the next job can use the GPU during the check.
+    let _slot = check_slot(cancel).await;
+    drop(lease);
     let verified = async {
         let output = ValidatedArtifact::from_existing(directory, &destination)?;
         output

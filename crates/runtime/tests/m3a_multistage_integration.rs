@@ -133,6 +133,13 @@ fn make_watermarked_av_source(dir: &Path) -> PathBuf {
 }
 
 fn make_scheduler(root: &Path) -> (Scheduler, Arc<SqliteStore>, PathBuf, PathBuf) {
+    make_scheduler_with_tools(root, MediaTools::default())
+}
+
+fn make_scheduler_with_tools(
+    root: &Path,
+    tools: MediaTools,
+) -> (Scheduler, Arc<SqliteStore>, PathBuf, PathBuf) {
     let work_root = root.join("work");
     let private_root = root.join("private");
     let sqlite = Arc::new(SqliteStore::open(&root.join("state.sqlite")).unwrap());
@@ -149,7 +156,8 @@ fn make_scheduler(root: &Path) -> (Scheduler, Arc<SqliteStore>, PathBuf, PathBuf
             attempt_timeout: Some(Duration::from_secs(120)),
             stderr_capacity: 16 * 1024,
         },
-    );
+    )
+    .with_media_tools(tools);
     let translation = TranslationService::new(Arc::new(UnusedTransport), Duration::from_secs(30));
     let scheduler = Scheduler::new(
         supervisor,
@@ -523,8 +531,74 @@ async fn queued_jobs_finish_in_submission_order() {
         let result = job.wait().await.unwrap();
         assert_eq!(result.state, JobState::Completed, "{:?}", result.failure);
     }
-    let expected = ["first", "second", "third"].map(|id| [id; 3]).concat();
-    assert_eq!(executed_jobs(&mut updates).await, expected);
+    let order = executed_jobs(&mut updates).await;
+    assert_eq!(order.len(), 9, "{order:?}");
+    assert_eq!(finishing_order(&order), ["first", "second", "third"]);
+    // A later job may only fill the gaps in which an earlier job is being checked.
+    let nth = |id, n| {
+        let mut stages = order.iter().enumerate().filter(|(_, job)| *job == id);
+        stages.nth(n).unwrap().0
+    };
+    assert!(nth("first", 2) < nth("third", 1), "{order:?}");
+}
+
+/// Returns the jobs in the order in which their last stages ran.
+fn finishing_order(executed: &[String]) -> Vec<&str> {
+    let mut jobs: Vec<&str> = Vec::new();
+    for job in executed.iter().rev() {
+        if !jobs.contains(&job.as_str()) {
+            jobs.insert(0, job);
+        }
+    }
+    jobs
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_next_job_uses_the_gpu_while_a_finished_stage_is_checked() {
+    use std::os::unix::fs::PermissionsExt;
+    if !dependencies_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let started = tmp.path().join("second-started");
+    // This FFmpeg cannot check a stage until the engine of the second job runs.
+    let ffmpeg = tmp.path().join("ffmpeg");
+    fs::write(
+        &ffmpeg,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *.mkv*null*)\n  n=0\n  while [ ! -e {started:?} ]; do\n    \
+             n=$((n+1)); [ $n -gt 200 ] && exit 1; sleep 0.1\n  done;;\nesac\n\
+             exec ffmpeg \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ffmpeg, fs::Permissions::from_mode(0o755)).unwrap();
+    let (scheduler, ..) = make_scheduler_with_tools(tmp.path(), MediaTools::new(ffmpeg, "ffprobe"));
+    let second = tmp.path().join("second.py");
+    fs::write(
+        &second,
+        format!(
+            "import pathlib, runpy\npathlib.Path({started:?}).touch()\n\
+             runpy.run_path({:?}, run_name='__main__')\n",
+            repository_path("engines/watermark-lama/entrypoint.py")
+        ),
+    )
+    .unwrap();
+    let jobs = ["first", "second"].map(|id| {
+        let root = tmp.path().join(id);
+        fs::create_dir(&root).unwrap();
+        let mut request = three_stage_request(&root);
+        request.job.id = id.into();
+        if id == "second" {
+            request.stages[0].command.args = vec![second.clone().into_os_string()];
+        }
+        scheduler.submit(request)
+    });
+    for job in jobs {
+        let result = job.wait().await.unwrap();
+        assert_eq!(result.state, JobState::Completed, "{:?}", result.failure);
+    }
 }
 
 /// Returns the job of every executed stage, in the order of execution.
@@ -587,10 +661,13 @@ async fn several_jobs_resume_while_another_job_runs() {
         let result = job.wait().await.unwrap();
         assert_eq!(result.state, JobState::Completed, "{:?}", result.failure);
     }
-    let expected = [
-        "running", "running", "running", "second", "second", "third", "third", "first", "first",
-    ];
-    assert_eq!(executed_jobs(&mut updates).await, expected);
+    let order = executed_jobs(&mut updates).await;
+    assert_eq!(order.len(), 9, "{order:?}");
+    assert_eq!(order[0], "running");
+    let mut finished = finishing_order(&order);
+    // It has one more stage, so a resumed job can use its gaps and finish first.
+    finished.retain(|job| *job != "running");
+    assert_eq!(finished, ["second", "third", "first"], "{order:?}");
 }
 
 #[tokio::test]

@@ -993,3 +993,90 @@ async fn encoder_checks_vram_only_on_resume_and_confirms_recovery() {
     drop(acquire().await.unwrap());
     assert_eq!(monitor.0.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn engine_end_is_reported_before_the_output_is_checked() {
+    use hinomo_core::domain::PrivateMode;
+    let tmp = tempfile::tempdir().unwrap();
+    let scheduler = make_test_scheduler(tmp.path());
+    let source = sample_video(tmp.path(), "source.mp4", "yuv420p");
+    let work = tmp.path().join("attempts");
+    fs::create_dir(&work).unwrap();
+    let attempt = |engine: &str| AttemptRequest {
+        command: EngineCommand {
+            env: Default::default(),
+            program: std::env::var_os("HINOMO_PYTHON")
+                .unwrap_or_else(|| "python".into())
+                .into(),
+            args: vec![Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../engines")
+                .join(engine)
+                .into_os_string()],
+        },
+        job_id: "job".into(),
+        stage_id: "stage".into(),
+        spec: RunSpec {
+            engine_id: "mock".into(),
+            attempt: NonZeroU32::MIN,
+            source_media: SourceMedia::new(source.path()).unwrap(),
+            output_path: "result.mkv".into(),
+            clip_range: None,
+            private_mode: PrivateMode(false),
+            params: serde_json::from_str(r#"{"dry_run_upscale":true,"scale":2}"#).unwrap(),
+        },
+        work_root: work.clone(),
+        required_vram_mb: 1024,
+        validation: ArtifactValidation::Media(ArtifactExpectation::default()),
+    };
+    let result = || {
+        let attempt = fs::read_dir(&work).unwrap().next().unwrap().unwrap();
+        attempt.path().join("result.mkv")
+    };
+    // Damaging the output in the callback only matters if the check comes later.
+    for (engine, damage, called, completed) in [
+        ("upscale-tspan/entrypoint.py", false, true, true),
+        ("upscale-tspan/entrypoint.py", true, true, false),
+        ("no-such-engine.py", false, false, false),
+    ] {
+        let mut memory_confirmed = None;
+        let report = scheduler
+            .inner
+            .supervisor
+            .execute_attempt(
+                attempt(engine),
+                CancellationToken::new(),
+                None,
+                Some(Box::new(|confirmed| {
+                    memory_confirmed = Some(confirmed);
+                    if damage {
+                        fs::write(result(), b"damaged").unwrap();
+                    }
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            matches!(report.disposition, AttemptDisposition::Completed(_)),
+            completed,
+            "{engine} {damage}"
+        );
+        assert_eq!(memory_confirmed, called.then_some(true));
+        fs::remove_dir_all(&work).unwrap();
+        fs::create_dir(&work).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_two_long_checks_run_at_once() {
+    let cancel = CancellationToken::new();
+    let first = check_slot(&cancel).await.unwrap();
+    let _second = check_slot(&cancel).await.unwrap();
+    let wait = std::time::Duration::from_millis(50);
+    assert!(tokio::time::timeout(wait, check_slot(&cancel))
+        .await
+        .is_err());
+    drop(first);
+    drop(check_slot(&cancel).await.unwrap());
+    cancel.cancel();
+    assert!(check_slot(&cancel).await.is_err());
+}
