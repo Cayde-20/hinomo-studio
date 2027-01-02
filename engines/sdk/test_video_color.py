@@ -117,6 +117,50 @@ class VideoColorTests(unittest.TestCase):
         context.format.is_rgb = True
         self.assertEqual(source_color(context).colorspace, BT709)
 
+    def test_frames_converted_on_the_gpu_are_saved_with_or_without_nvenc(self):
+        source = self.root / "source.mp4"
+        write_source(source, 320, 240, BT709, BT709)
+        nv12 = av.VideoFrame.from_ndarray(bars(640, 480), format="rgb24").reformat(
+            format="nv12", dst_colorspace=BT709).to_ndarray()
+        for encoder in (runner.NVENC, "missing_encoder"):
+            with self.subTest(encoder=encoder), patch.object(runner, "NVENC", encoder):
+                output = self.root / f"{encoder}.mp4"
+                request = runner.parse_request({
+                    "source_media": str(source), "output_path": str(output), "private_mode": False,
+                    "params": {"scale": 2},
+                }, {})
+                session = Mock()
+                session.cancelled.is_set.return_value = False
+                build = Mock(return_value=lambda frames, session: [nv12] * len(frames))
+                runner.run(session, "upscale-rtx-vsr", {**request, "gpu_frames": True}, Mock(), build)
+                session.result.assert_called_once_with(output)
+                self.assert_bars(output, BT709, BT709)
+                with av.open(str(output)) as video:
+                    context = video.streams.video[0].codec_context
+                    self.assertEqual((context.name, context.pix_fmt), ("h264", "yuv420p"))
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is not installed")
+    def test_rtx_vsr_converts_to_nv12_like_swscale(self):
+        import torch
+
+        entrypoint = Path(__file__).resolve().parents[1] / "upscale-rtx-vsr" / "entrypoint.py"
+        spec = importlib.util.spec_from_file_location("vsr", entrypoint)
+        vsr = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, hinomo_ipc=Mock()), patch.object(sys, "path", sys.path.copy()):
+            spec.loader.exec_module(vsr)
+        pixels = bars(64, 32)
+        for matrix in vsr.LUMA_WEIGHTS:
+            with self.subTest(matrix=matrix):
+                expected = av.VideoFrame.from_ndarray(pixels, format="rgb24").reformat(
+                    format="nv12", dst_colorspace=matrix).to_ndarray()
+                rgb = torch.from_numpy(pixels).permute(2, 0, 1).float().div(255)
+                result = vsr.to_nv12(rgb, matrix, torch).numpy()
+                self.assertEqual(result.shape, expected.shape)
+                # Skip the chroma next to the edges of the bars, where the filters differ.
+                columns = [column for column in range(64) if column % 16 in range(4, 12)]
+                difference = np.abs(result[:, columns].astype(int) - expected[:, columns])
+                self.assertLessEqual(difference.max(), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
