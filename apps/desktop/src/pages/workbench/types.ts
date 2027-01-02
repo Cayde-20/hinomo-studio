@@ -1,5 +1,5 @@
 import { type SettingsTarget } from "../../lib/engineSettings";
-import type { OperationSnapshot } from "../../lib/types";
+import type { OperationSnapshot, RtxVsrQuality } from "../../lib/types";
 import type { SchedulePowerActionInput } from "../../lib/types";
 import { type CSSProperties } from "react";
 import type { EngineCatalogItem, JobSummary, TermDictionary, TranslationProfileView, VideoStage } from "../../lib/types";
@@ -79,6 +79,18 @@ export const UPSCALE_ENGINE_OPTIONS = [
   { label: "TSPAN", value: "upscale-tspan" },
   { label: "SeedVR2 3B FP8", value: "upscale-seedvr2-3b" },
   { label: "SeedVR2 7B", value: "upscale-seedvr2-7b" },
+  { label: "NVIDIA RTX VSR", value: "upscale-rtx-vsr" },
+];
+
+export const RTX_VSR_QUALITY_OPTIONS: { label: string; value: RtxVsrQuality }[] = [
+  { label: "Low", value: "low" },
+  { label: "Medium", value: "medium" },
+  { label: "High (Recommended)", value: "high" },
+  { label: "Ultra", value: "ultra" },
+  { label: "High bitrate: Low", value: "highbitrate_low" },
+  { label: "High bitrate: Medium", value: "highbitrate_medium" },
+  { label: "High bitrate: High", value: "highbitrate_high" },
+  { label: "High bitrate: Ultra", value: "highbitrate_ultra" },
 ];
 
 export const LTX_STAGED_MODE_OPTIONS = [
@@ -121,6 +133,7 @@ export const ENGINE_LABELS: Record<string, string> = {
   "upscale-tspan": "TSPAN",
   "upscale-seedvr2-3b": "SeedVR2 3B FP8",
   "upscale-seedvr2-7b": "SeedVR2 7B",
+  "upscale-rtx-vsr": "NVIDIA RTX VSR",
 };
 
 export interface WorkbenchPageProps {

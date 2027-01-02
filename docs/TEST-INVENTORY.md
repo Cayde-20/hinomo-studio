@@ -74,7 +74,7 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L99) | 단위 | 1 | `finds_engines_beside_exe` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2030) | 단위 | 1 | `detect_hardware_tier_returns_presets_and_safe_fallback` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4115) | 단위 | 1 | `m4_detect_hardware_tier_returns_all_nine_video_engine_presets` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L120) | 계약 | 1 | `lists_thirteen_engines_and_registers_byob_sdk` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L120) | 계약 | 1 | `lists_fourteen_engines_and_registers_byob_sdk` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L604) | 계약 | 1 | `private_startup_removes_unverifiable_prepared_and_changed_sources` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L634) | 계약 | 1 | `private_rejects_missing_codec_and_blocks_unfinished_compound_parts` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L941) | 계약 | 1 | `private_recovery_is_anonymous_owned_exclusive_and_discardable` |
@@ -255,7 +255,7 @@ cargo test --workspace --locked -- --exact --show-output @skip
 
 | 파일 | 계층 | 건수 | 테스트 |
 | --- | --- | ---: | --- |
-| [catalog.rs](../crates/runtime/src/catalog.rs#L171) | 계약 | 1 | `builtin_catalog_contains_all_thirteen_v1_engines` |
+| [catalog.rs](../crates/runtime/src/catalog.rs#L171) | 계약 | 1 | `builtin_catalog_contains_all_fourteen_v1_engines` |
 | [catalog.rs](../crates/runtime/src/catalog.rs#L376) | 계약 | 1 | `rejects_duplicate_invalid_and_incomplete_entries` |
 | [catalog.rs](../crates/runtime/src/catalog.rs#L391) | 계약 | 1 | `rejects_blank_engine_id_before_gpu_execution` |
 | [catalog.rs](../crates/runtime/src/catalog.rs#L403) | 계약 | 1 | `gpu_requirement_validates_resource_kind_and_positive_minimum` |

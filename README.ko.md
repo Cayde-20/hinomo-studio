@@ -220,7 +220,7 @@ Hinomo Studio/
 | `crates/core/` | 작업, 시간 구간, 단계 순서, 하드웨어 등급, IPC 메시지와 번역 대체 규칙을 정의합니다. Tauri, DB, GPU 드라이버에 의존하지 않습니다. |
 | `crates/media/` | FFprobe 메타데이터, 프레임 시간, 체크포인트 검증, 영상 스트림 복사 또는 NVENC 인코딩, 오디오 복사 또는 AAC 변환을 담당합니다. |
 | `crates/runtime/` | 대기열과 GPU 사용 제어, 자식 프로세스 감독, 격리 설치, SQLite 저장, 키링, 프라이빗 세션과 전원 제어를 담당합니다. |
-| `engines/` | 어댑터 11개에는 각각 entrypoint.py와 pyproject.toml이 있습니다. LaMa에는 uv.lock도 있습니다. 설치 프로그램은 엔진별로 독립된 환경을 만듭니다. |
+| `engines/` | 어댑터 12개에는 각각 entrypoint.py와 pyproject.toml이 있습니다. LaMa에는 uv.lock도 있습니다. 설치 프로그램은 엔진별로 독립된 환경을 만듭니다. |
 | `engines/sdk/` | Python 공용 메시지 처리, 워터마크 탐지, SeedVR2 실행기와 가중치 체크섬 목록을 제공합니다. |
 | `catalog/` | 엔진 ID, 최소 VRAM, 라이선스, 진입점, 패키지 인덱스와 기본값을 정의합니다. 카탈로그는 런타임에 내장됩니다. |
 | `contracts/` | Rust와 엔진 자식 프로세스가 주고받는 메시지의 버전별 JSON 스키마를 제공합니다. |
@@ -231,7 +231,7 @@ Hinomo Studio/
 
 ## 지원 엔진 및 하드웨어 프리셋
 
-[카탈로그](catalog/engines.toml)에는 실행 어댑터 11개, 사용자가 직접 준비하는 NVIDIA RTX Video SDK(BYOB), 계획 항목 1개가 포함되어 있습니다. 엔진 설정에서는 기본적으로 계획 항목을 숨깁니다.
+[카탈로그](catalog/engines.toml)에는 실행 어댑터 12개, 사용자가 직접 준비하는 NVIDIA RTX Video SDK(BYOB), 계획 항목 1개가 포함되어 있습니다. 엔진 설정에서는 기본적으로 계획 항목을 숨깁니다.
 
 | 작업 | 엔진 | 최소 VRAM(MiB) | 제공 방식 |
 |---|---|---:|---|
@@ -245,13 +245,14 @@ Hinomo Studio/
 | 업스케일링 | FlashVSR+ | 8,192 | 어댑터 |
 | 업스케일링 | SeedVR2 3B FP8 | 8,192 | 어댑터 |
 | 업스케일링 | SeedVR2 7B | 16,384 | 어댑터 |
+| 업스케일링 | NVIDIA RTX VSR (nvidia-vfx) | 4,096 | 어댑터, NVIDIA RTX GPU 전용 |
 | 업스케일링 | NVIDIA RTX Video SDK (BYOB) | 4,096 | BYOB, Windows 전용 |
 | 음성 인식 | Kotoba-Whisper (faster-whisper) | 4,096 | 어댑터 |
 | 음성 인식 | WhisperX | 6,144 | 어댑터 |
 
 ### 업스케일링 출력 해상도
 
-TSPAN, FlashVSR+, SeedVR2 3B·7B에서 **처리 단계 → 해상도 향상 → 출력 해상도**를 열어 주세요. 1280×720 영상을 1920×1080으로 만들려면 **1.5배 확대**를 선택하세요. AI로 2배 확대한 프레임 전체를 Lanczos로 줄입니다. **3배 확대**는 같은 방식으로 4배 모델을 사용합니다. 2배와 4배는 추가 축소 없이 저장합니다. 필요한 메모리는 AI가 처리하는 배율을 기준으로 잡아 주세요.
+TSPAN, FlashVSR+, SeedVR2 3B·7B에서 **처리 단계 → 해상도 향상 → 출력 해상도**를 열어 주세요. 1280×720 영상을 1920×1080으로 만들려면 **1.5배 확대**를 선택하세요. AI로 2배 확대한 프레임 전체를 Lanczos로 줄입니다. **3배 확대**는 같은 방식으로 4배 모델을 사용합니다. 2배와 4배는 추가 축소 없이 저장합니다. 필요한 메모리는 AI가 처리하는 배율을 기준으로 잡아 주세요. NVIDIA RTX VSR은 배율과 관계없이 출력 해상도로 바로 확대합니다.
 
 **해상도 직접 지정**에서는 가로와 세로를 각각 원본의 4배 이내에서 양의 짝수로 입력하세요. 두 변을 모두 충족하는 가장 작은 AI 배율을 사용합니다. 영상을 불러오면 가로와 세로가 연동됩니다. **원본 화면 비율 유지**를 끄면 입력한 비율에 맞춰 영상이 늘어나거나 눌립니다. 일괄 처리 시 배율은 파일마다 계산해 가장 가까운 짝수 픽셀로 반올림하고, 직접 지정한 해상도는 모든 파일에 동일하게 적용합니다.
 
@@ -261,6 +262,7 @@ TSPAN, FlashVSR+, SeedVR2 3B·7B에서 **처리 단계 → 해상도 향상 → 
 - **ProPainterX** — 비상업용 조건(S-Lab License 1.0)에 동의하면 고정 커밋의 소스를 `<data_dir>/sources/propainterx/<commit>/`에 설치하고 가중치 3종의 SHA-256을 검증해 `<data_dir>/models/watermark-propainterx/`에 저장합니다.
 - **설치 위치** — 두 엔진 모두 설치 창이나 엔진 설정에서 기본 추천 경로를 변경하거나 기존 폴더를 연결할 수 있습니다. 소스 경로는 각각 `HINOMO_SEEDVR2_DIR`과 `HINOMO_PROPAINTERX_DIR` 환경변수가 UI에 저장한 경로보다 우선합니다.
 - **DiffuEraser (실험적)** — 호환 Diffusers 모델을 직접 준비해 주세요. `model_index.json`과 safetensors 가중치를 포함한 폴더를 `<data_dir>/models/watermark-diffueraser/`에 두거나 GUI에서 모델 폴더를 선택합니다.
+- **NVIDIA RTX VSR**: 설치할 때 NVIDIA 패키지 저장소에서 `nvidia-vfx`를 직접 내려받습니다. NVIDIA 독점 라이선스가 적용되며 모델은 패키지에 들어 있습니다. Linux에서는 드라이버 570.190, 580.82 또는 590.44 이상, Windows에서는 570.65 이상이 필요합니다.
 - **NVIDIA RTX Video SDK (BYOB, 고급 옵션)** — MPC-BE 등에서 실시간 업스케일링으로 재생할 때는 필요 없습니다. 파일을 재인코딩할 때만 선택적으로 등록해 주세요.
 - **Hinomo Studio 업데이트** — 엔진 설정에서 직접 새 버전을 확인하거나 자동 확인을 켜세요. 작업·미리보기·설치가 끝나고 전원 예약이 없을 때 **지금 업데이트**를 누르면 앱이 Ed25519 서명과 ZIP·개별 파일의 SHA-256을 검증합니다. 도우미가 관리 파일을 백업하고 교체한 뒤 새 앱의 정상 기동을 확인합니다. 기동에 실패하면 새 프로세스의 종료를 확인한 뒤 자동으로 이전 버전을 복원합니다. 프라이빗 모드에서는 자동 조회와 앱 내 교체를 차단하고 수동 조회 결과를 메모리에만 보관합니다. 검증에 실패한 버전은 설치하지 마세요.
 - **업스트림 업데이트 알림** — 엔진 설정에서 kukkiri, SeedVR2, ProPainterX, FlashVSR+의 새 커밋을 확인하고 변경 내역 링크를 열거나 현재 검증 버전을 유지할 수 있습니다. 프라이빗 모드에서는 자동 조회를 차단하고 수동 조회만 허용합니다.
@@ -323,7 +325,7 @@ cargo build -p hinomo-desktop --release --locked --features custom-protocol
 powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 ```
 
-스크립트는 빌드 경로를 치환하고 실행 파일과 압축 해제본에서 로컬 계정명과 절대 경로를 검사합니다. 허용 목록에 있는 36개 파일과 SHA-256도 확인합니다. 배포 담당자가 `-SigningKeyPath`를 지정하면 ZIP과 체크섬 옆에 `update-manifest.json`과 `update-manifest.json.sig`를 생성하고 서명을 검증합니다. 개인키는 저장소와 배포 폴더 밖에 보관하세요.
+스크립트는 빌드 경로를 치환하고 실행 파일과 압축 해제본에서 로컬 계정명과 절대 경로를 검사합니다. 허용 목록에 있는 38개 파일과 SHA-256도 확인합니다. 배포 담당자가 `-SigningKeyPath`를 지정하면 ZIP과 체크섬 옆에 `update-manifest.json`과 `update-manifest.json.sig`를 생성하고 서명을 검증합니다. 개인키는 저장소와 배포 폴더 밖에 보관하세요.
 
 ## 검증 범위 및 플랫폼 지원
 

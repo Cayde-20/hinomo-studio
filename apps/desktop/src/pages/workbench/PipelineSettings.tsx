@@ -16,7 +16,7 @@ import type { EngineCatalogItem } from "../../lib/types";
 import {
   WATERMARK_ENGINE_OPTIONS, MOSAIC_ENGINE_OPTIONS, UPSCALE_ENGINE_OPTIONS, LTX_STAGED_MODE_OPTIONS,
   SEEDVR2_PRECISION_OPTIONS, SEEDVR2_COLOR_CORRECTION_OPTIONS, SEEDVR2_BATCH_SIZE_OPTIONS,
-  ENGINE_LABELS, type WorkbenchPageProps,
+  ENGINE_LABELS, RTX_VSR_QUALITY_OPTIONS, type WorkbenchPageProps,
 } from "./types";
 import { isValidFourNPlusOne } from "./selectors";
 
@@ -57,7 +57,7 @@ export function PipelineSettings({
     dryRunRestore, setDryRunRestore,
   } = mosaic;
   const {
-    flash, setFlash, upscaleEngineId, setUpscaleEngineId, upscaleOutput, setUpscaleOutput, mediaInfo,
+    flash, setFlash, vsrQuality, setVsrQuality, upscaleEngineId, setUpscaleEngineId, upscaleOutput, setUpscaleOutput, mediaInfo,
     tspanTileSize, setTspanTileSize,
     tspanTileOverlap, setTspanTileOverlap, tspanModelPath, setTspanModelPath, seedPrecision,
     setSeedPrecision, seedColorCorrection, setSeedColorCorrection, seedEncodeTile,
@@ -431,6 +431,7 @@ export function PipelineSettings({
                         if (
                           val === "upscale-tspan" ||
                           val === "upscale-flashvsr-plus" ||
+                          val === "upscale-rtx-vsr" ||
                           val ===
                             "upscale-seedvr2-3b" ||
                           val ===
@@ -458,9 +459,24 @@ export function PipelineSettings({
                       value={upscaleOutput}
                       onChange={manualChange(setUpscaleOutput)}
                       source={mediaInfo}
+                      direct={upscaleEngineId === "upscale-rtx-vsr"}
                     />
                     {upscaleEngineId === "upscale-flashvsr-plus" ? (
                       <FlashOptions value={flash} onChange={manualChange(setFlash)} />
+                    ) : upscaleEngineId === "upscale-rtx-vsr" ? (
+                      <Selector
+                        label={t("vsrQuality")} labelTooltip={t("vsrQualityHint")}
+                        value={vsrQuality}
+                        onChange={(val) => {
+                          const option = RTX_VSR_QUALITY_OPTIONS.find(item => item.value === val);
+                          if (option) {
+                            markManualEdit();
+                            setVsrQuality(option.value);
+                          }
+                        }}
+                        options={RTX_VSR_QUALITY_OPTIONS}
+                        size="sm"
+                      />
                     ) : upscaleEngineId === "upscale-tspan" ? (
                       <VStack gap={2}>
                         <NumberInput

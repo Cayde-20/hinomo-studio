@@ -92,6 +92,7 @@ pub(crate) fn video_output(
 }
 
 pub const UPSCALE_TSPAN_ENGINE_ID: &str = "upscale-tspan";
+pub const UPSCALE_RTX_VSR_ENGINE_ID: &str = "upscale-rtx-vsr";
 pub const UPSCALE_SEEDVR2_3B_ENGINE_ID: &str = "upscale-seedvr2-3b";
 pub const UPSCALE_SEEDVR2_7B_ENGINE_ID: &str = "upscale-seedvr2-7b";
 pub const STT_KOTOBA_WHISPER_ENGINE_ID: &str = "stt-kotoba-whisper";
@@ -875,6 +876,7 @@ pub fn resolve_video_params(
             | UPSCALE_SEEDVR2_3B_ENGINE_ID
             | UPSCALE_SEEDVR2_7B_ENGINE_ID
             | UPSCALE_FLASHVSR_PLUS_ENGINE_ID
+            | UPSCALE_RTX_VSR_ENGINE_ID
     ) {
         let scale = params
             .get("scale")
@@ -900,6 +902,13 @@ pub fn resolve_video_params(
             || !params["color_fix"].is_boolean()
         {
             return Err(PipelineError::InvalidParams("invalid FlashVSR+ parameters"));
+        }
+    }
+    if id == UPSCALE_RTX_VSR_ENGINE_ID {
+        let quality = params.get("quality").and_then(Value::as_str);
+        let level = quality.map(|q| q.strip_prefix("highbitrate_").unwrap_or(q));
+        if !matches!(level, Some("low" | "medium" | "high" | "ultra")) {
+            return Err(PipelineError::InvalidParams("invalid RTX VSR quality"));
         }
     }
     Ok(params)
@@ -1487,6 +1496,38 @@ mod tests {
             json!({"output_size":{"width":1920}}),
             json!({"output_size":{"width":0,"height":1080}}),
             json!({"output_size":{"width":1920,"height":1079}}),
+        ] {
+            assert!(matches!(
+                resolve(invalid),
+                Err(PipelineError::InvalidParams(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn rtx_vsr_quality_defaults_to_high_and_rejects_unknown_levels() {
+        let catalog = EngineCatalog::builtin().unwrap();
+        let resolve = |value: Value| {
+            resolve_video_params(
+                &catalog,
+                UPSCALE_RTX_VSR_ENGINE_ID,
+                Some(HardwareTier::Gb16),
+                value.as_object().unwrap(),
+            )
+        };
+        assert_eq!(resolve(json!({})).unwrap()["quality"], "high");
+        for quality in ["low", "medium", "high", "ultra"] {
+            for name in [quality.to_owned(), format!("highbitrate_{quality}")] {
+                let params = resolve(json!({"quality":name,"scale":1.5})).unwrap();
+                assert_eq!(params["quality"], name);
+                assert_eq!(params["scale"], 1.5);
+            }
+        }
+        for invalid in [
+            json!({"quality":"bicubic"}),
+            json!({"quality":"highbitrate_"}),
+            json!({"quality":3}),
+            json!({"scale":2.5}),
         ] {
             assert!(matches!(
                 resolve(invalid),

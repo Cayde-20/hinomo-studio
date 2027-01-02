@@ -20,6 +20,8 @@ engines/stt-whisperx/entrypoint.py
 engines/stt-whisperx/pyproject.toml
 engines/upscale-flashvsr-plus/entrypoint.py
 engines/upscale-flashvsr-plus/pyproject.toml
+engines/upscale-rtx-vsr/entrypoint.py
+engines/upscale-rtx-vsr/pyproject.toml
 engines/upscale-seedvr2-3b/entrypoint.py
 engines/upscale-seedvr2-3b/pyproject.toml
 engines/upscale-seedvr2-7b/entrypoint.py

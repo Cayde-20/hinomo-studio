@@ -6,7 +6,7 @@ import unittest
 import wave
 from functools import partial
 from pathlib import Path
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import ANY, MagicMock, Mock, patch
 
 import av
 import numpy as np
@@ -43,7 +43,7 @@ class UpscaleValidationTests(unittest.TestCase):
                 container.mux(packet)
 
     def check_request(self, source, width, height, expected="INVALID_INPUT", clip=None):
-        for engine in ("upscale-seedvr2-3b", "upscale-seedvr2-7b", "upscale-flashvsr-plus", "upscale-tspan"):
+        for engine in ("upscale-seedvr2-3b", "upscale-seedvr2-7b", "upscale-flashvsr-plus", "upscale-rtx-vsr", "upscale-tspan"):
             with self.subTest(engine=engine, size=(width, height), source=source.name):
                 ipc = Mock()
                 session = ipc.EngineSession.return_value
@@ -61,7 +61,7 @@ class UpscaleValidationTests(unittest.TestCase):
                     with patch.object(adapter, "resolve_weights", prepare):
                         self.assertEqual(adapter.main(), 1)
                 else:
-                    parse = (adapter.parse_request if engine == "upscale-flashvsr-plus"
+                    parse = (adapter.parse_request if engine in ("upscale-flashvsr-plus", "upscale-rtx-vsr")
                              else partial(runner.parse_request, defaults=adapter.DEFAULTS))
                     build = Mock()
                     self.assertEqual(runner.run_engine(ipc, engine, parse, prepare, build), 1)
@@ -171,6 +171,52 @@ class UpscaleValidationTests(unittest.TestCase):
         prepare.assert_called_once()
         session.error.assert_called_once_with("MODEL_MISSING", ANY)
         self.assertEqual(output.read_bytes(), original)
+
+    def test_rtx_vsr_renders_the_output_size_directly_and_maps_errors(self):
+        vsr = load_adapter("upscale-rtx-vsr", Mock())
+        spec = {
+            "source_media": str(self.video), "output_path": str(self.root / "out.mkv"),
+            "params": {"scale": 1.5, "quality": "highbitrate_ultra"}, "private_mode": False,
+        }
+        request = vsr.parse_request(spec)
+        for quality in ("bicubic", "HIGH", 3, None):
+            with self.subTest(quality=quality), self.assertRaises(runner.EngineFailure) as error:
+                vsr.parse_request({**spec, "params": {"quality": quality}})
+            self.assertEqual(error.exception.code, "INVALID_INPUT")
+
+        class NvVFXError(Exception):
+            pass
+
+        torch = MagicMock()
+        levels = MagicMock()
+        nvvfx = Mock(NvVFXError=NvVFXError, QualityLevel=levels)
+        effect = nvvfx.VideoSuperRes.return_value
+        session = Mock()
+        session.cancelled.is_set.return_value = False
+        frames = [np.zeros((98, 162, 3), dtype=np.uint8)] * 2
+        with patch.dict(sys.modules, torch=torch, nvvfx=nvvfx):
+            upscale = vsr.build_upscaler(request, None, None)
+            self.assertEqual(len(upscale(frames, session)), 2)
+            self.assertEqual(len(upscale(frames, session)), 2)
+            levels.__getitem__.assert_called_once_with("HIGHBITRATE_ULTRA")
+            self.assertEqual((effect.output_width, effect.output_height), (244, 148))
+            effect.load.assert_called_once_with()
+            self.assertEqual(effect.run.call_count, 4)
+            session.cancelled.is_set.return_value = True
+            self.assertIsNone(upscale(frames, session))
+            self.assertEqual(effect.run.call_count, 4)
+            session.cancelled.is_set.return_value = False
+            effect.load.side_effect = NvVFXError("unsupported GPU")
+            with self.assertRaises(runner.EngineFailure) as error:
+                vsr.build_upscaler(request, None, None)(frames, session)
+            self.assertEqual(error.exception.code, "UNSUPPORTED")
+            effect.load.side_effect = NvVFXError("Not enough memory")
+            with self.assertRaises(MemoryError):
+                vsr.build_upscaler(request, None, None)(frames, session)
+            torch.cuda.is_available.return_value = False
+            with self.assertRaises(runner.EngineFailure) as error:
+                vsr.build_upscaler(request, None, None)
+            self.assertEqual(error.exception.code, "UNSUPPORTED")
 
     def run_with_upscaler(self, engine, output, process, clip=None, before_open=None):
         spec = {

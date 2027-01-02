@@ -220,7 +220,7 @@ Hinomo Studio/
 | `crates/core/` | Pure rules for jobs, time ranges, stage order, hardware tiers, IPC messages and translation fallback. Independent of Tauri, databases and GPU drivers. |
 | `crates/media/` | FFprobe metadata, frame timing, checkpoint validation, video stream copying or NVENC encoding, and audio copying or AAC conversion. |
 | `crates/runtime/` | Queues and GPU admission, subprocess supervision, isolated installs, SQLite persistence, keyring access, private sessions and power actions. |
-| `engines/` | Each of the 11 adapters has an entrypoint.py and a pyproject.toml. LaMa also ships uv.lock. The installer builds a separate environment per engine. |
+| `engines/` | Each of the 12 adapters has an entrypoint.py and a pyproject.toml. LaMa also ships uv.lock. The installer builds a separate environment per engine. |
 | `engines/sdk/` | Shared Python message handling, watermark detection, SeedVR2 execution and the weight checksum manifest. |
 | `catalog/` | Engine IDs, minimum VRAM, licenses, entry points, package indexes and defaults. The runtime embeds the catalog. |
 | `contracts/` | Versioned JSON schema for communication between Rust and engine subprocesses. |
@@ -231,7 +231,7 @@ Hinomo Studio/
 
 ## Supported Engines & Hardware Presets
 
-The [catalog](catalog/engines.toml) covers 11 executable adapters, a user-provided NVIDIA RTX Video SDK (BYOB) and one planned engine. Engine Settings hides the planned entry by default.
+The [catalog](catalog/engines.toml) covers 12 executable adapters, a user-provided NVIDIA RTX Video SDK (BYOB) and one planned engine. Engine Settings hides the planned entry by default.
 
 | Task | Engine | Minimum VRAM (MiB) | Availability |
 |---|---|---:|---|
@@ -245,13 +245,14 @@ The [catalog](catalog/engines.toml) covers 11 executable adapters, a user-provid
 | Upscale | FlashVSR+ | 8,192 | Adapter |
 | Upscale | SeedVR2 3B FP8 | 8,192 | Adapter |
 | Upscale | SeedVR2 7B | 16,384 | Adapter |
+| Upscale | NVIDIA RTX VSR (nvidia-vfx) | 4,096 | Adapter, NVIDIA RTX GPU only |
 | Upscale | NVIDIA RTX Video SDK (BYOB) | 4,096 | BYOB, Windows only |
 | Speech | Kotoba-Whisper (faster-whisper) | 4,096 | Adapter |
 | Speech | WhisperX | 6,144 | Adapter |
 
 ### Upscaling output resolution
 
-Open **Pipeline → Upscaling → Output resolution** for TSPAN, FlashVSR+ or SeedVR2 (3B or 7B). For 1280×720 → 1920×1080 choose **1.5×**. The engine runs at 2×, then reduces the complete frame with Lanczos. **3×** uses a 4× pass the same way. Native 2× and 4× skip resampling. Plan for the memory cost of the AI pass.
+Open **Pipeline → Upscaling → Output resolution** for TSPAN, FlashVSR+ or SeedVR2 (3B or 7B). For 1280×720 → 1920×1080 choose **1.5×**. The engine runs at 2×, then reduces the complete frame with Lanczos. **3×** uses a 4× pass the same way. Native 2× and 4× skip resampling. Plan for the memory cost of the AI pass. NVIDIA RTX VSR enlarges directly to the output resolution at any factor.
 
 **Custom resolution** accepts positive even dimensions up to 4× each input dimension. The engine picks the smallest model scale that covers both. Load a video to link width and height or turn off **Keep source aspect ratio** to stretch the frame. In a batch, scale factors apply per file and round to the nearest even pixel. A custom size is fixed across the batch.
 
@@ -261,6 +262,7 @@ Open **Pipeline → Upscaling → Output resolution** for TSPAN, FlashVSR+ or Se
 - **ProPainterX** — After you accept the non-commercial terms (S-Lab License 1.0), setup installs the pinned source under `<data_dir>/sources/propainterx/<commit>/` and verifies the SHA-256 of each of the three weight files before saving them to `<data_dir>/models/watermark-propainterx/`.
 - **Installation paths** — For both engines, use the setup dialog or Engine Settings to change the suggested paths or link existing folders. The source overrides `HINOMO_SEEDVR2_DIR` and `HINOMO_PROPAINTERX_DIR` take precedence over saved UI paths.
 - **DiffuEraser (experimental)** — Supply a compatible Diffusers model folder with `model_index.json` and safetensors weights. Place it at `<data_dir>/models/watermark-diffueraser/` or select it in the GUI.
+- **NVIDIA RTX VSR**: The installer downloads `nvidia-vfx` directly from NVIDIA's package index. It uses a proprietary NVIDIA license and already contains the models. Linux needs driver 570.190, 580.82 or 590.44 or later; Windows needs 570.65 or later.
 - **NVIDIA RTX Video SDK (BYOB, advanced option)** — Register your SDK only if you want to re-encode files with it. Real-time upscaling in players such as MPC-BE requires no SDK setup here.
 - **Hinomo Studio updates** — In Engine Settings, check for releases manually or enable automatic checks. When no jobs, previews, installs or power actions are active, select **Update now** to verify the Ed25519 signature and the SHA-256 hashes of the ZIP and its files. The helper backs up managed files, replaces them and checks that the new app starts. If startup fails, it rolls back after confirming the new process has exited. Private mode disables automatic checks and in-app replacement. Manual check results stay in memory. Do not install a release that fails verification.
 - **Upstream update alerts** — Engine Settings checks for new commits in kukkiri, SeedVR2, ProPainterX and FlashVSR+. Open the changelog link or keep the current verified version. Private mode blocks automatic checks and allows manual checks only.
@@ -323,7 +325,7 @@ Run the [packaging script](scripts/package-portable-zip.ps1) from the repository
 powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 ```
 
-The script remaps build paths, scans for local paths and account names, checks the 36-file allowlist, extracts the archive and verifies SHA-256. Release maintainers can pass `-SigningKeyPath` to generate and verify `update-manifest.json` and `update-manifest.json.sig` alongside the ZIP and checksum. Keep the private key outside the repository and release directory.
+The script remaps build paths, scans for local paths and account names, checks the 38-file allowlist, extracts the archive and verifies SHA-256. Release maintainers can pass `-SigningKeyPath` to generate and verify `update-manifest.json` and `update-manifest.json.sig` alongside the ZIP and checksum. Keep the private key outside the repository and release directory.
 
 ## Verification Scope & Platform Support
 
