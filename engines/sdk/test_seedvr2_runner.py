@@ -23,6 +23,26 @@ def load_adapter(engine, ipc):
     return adapter
 
 
+class KotobaWhisperTests(unittest.TestCase):
+    def test_cublas_is_loaded_before_the_model_on_linux(self):
+        adapter = load_adapter("stt-kotoba-whisper", MagicMock())
+        package = Mock(submodule_search_locations=["/env/nvidia/cublas"])
+        for platform, found, expected in (
+            ("linux", package, ["libcublasLt.so.12", "libcublas.so.12"]),
+            ("linux", None, []),
+            ("win32", package, []),
+        ):
+            with self.subTest(platform=platform, found=found is not None), \
+                    patch.object(adapter.sys, "platform", platform), \
+                    patch.object(adapter.importlib.util, "find_spec", return_value=found), \
+                    patch.object(adapter.ctypes, "CDLL") as load:
+                adapter.load_cublas()
+                self.assertEqual([Path(call.args[0]).name for call in load.call_args_list], expected)
+        with patch.object(adapter.sys, "platform", "linux"), \
+                patch.object(adapter.importlib.util, "find_spec", side_effect=ModuleNotFoundError):
+            adapter.load_cublas()
+
+
 class UpscaleValidationTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
