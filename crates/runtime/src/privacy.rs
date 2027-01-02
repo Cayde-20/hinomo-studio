@@ -1,5 +1,7 @@
-use crate::supervisor::{is_link, SharedMediaTools};
-use fs2::FileExt;
+use crate::{
+    supervisor::{is_link, SharedMediaTools},
+    LockedFile,
+};
 use hinomo_core::domain::{ClipRange, Stage, SubtitleOutputOptions};
 use hinomo_media::{MediaError, MediaTools, NvencCodec};
 use std::{
@@ -80,7 +82,7 @@ fn remove_session_entry(parent: &Path, entry: &Path) -> io::Result<()> {
     fs::remove_file(entry)
 }
 
-fn cleanup_owned_session(path: &Path, lock: File) -> io::Result<()> {
+fn cleanup_owned_session(path: &Path, lock: LockedFile) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir()
         || is_link(&metadata)
@@ -158,13 +160,11 @@ impl PrivateWorkspaces {
         })
     }
 
-    fn guard(&self) -> io::Result<File> {
+    fn guard(&self) -> io::Result<LockedFile> {
         if is_link(&fs::symlink_metadata(&self.root)?) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let lock = lock_file(&self.root.join(".workspace-lock"))?;
-        FileExt::lock_exclusive(&lock)?;
-        Ok(lock)
+        LockedFile::exclusive(lock_file(&self.root.join(".workspace-lock"))?)
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -180,7 +180,7 @@ impl PrivateWorkspaces {
             .write(true)
             .create_new(true)
             .open(path.join(ACTIVE_LOCK))?;
-        FileExt::lock_exclusive(&lock)?;
+        let lock = LockedFile::exclusive(lock)?;
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -210,7 +210,7 @@ impl PrivateWorkspaces {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let lock = open_session_lock(&path)?.ok_or(io::ErrorKind::InvalidData)?;
-        FileExt::try_lock_exclusive(&lock)?;
+        let lock = LockedFile::try_exclusive(lock)?;
         Ok(Some(RecoverySession {
             manager: self.clone(),
             path,
@@ -269,7 +269,7 @@ const CLEANUP_PENDING: u64 = 1;
 pub struct RecoverySession {
     manager: PrivateWorkspaces,
     path: PathBuf,
-    lock: File,
+    lock: LockedFile,
 }
 
 #[derive(Default)]
@@ -739,7 +739,7 @@ impl RecoverySession {
 pub struct PrivateWorkspace {
     manager: PrivateWorkspaces,
     path: PathBuf,
-    lock: Option<File>,
+    lock: Option<LockedFile>,
 }
 
 impl PrivateWorkspace {
@@ -788,8 +788,7 @@ impl PrivateWorkspace {
                 let lock = open_session_lock(&self.path)?.ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "missing private workspace lock")
                 })?;
-                FileExt::try_lock_exclusive(&lock)?;
-                lock
+                LockedFile::try_exclusive(lock)?
             }
         };
         // A failed normal teardown must retry deletion on restart, even with media left.

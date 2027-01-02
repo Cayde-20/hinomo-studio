@@ -67,6 +67,20 @@ $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant
 2. Extract the entire ZIP to a writable directory. Keep `engines/` beside `hinomo-desktop.exe`. For portable storage, create an empty file named `portable.txt` beside the executable before starting it.
 3. Run `hinomo-desktop.exe`. If FFmpeg is missing, click **Install FFmpeg** in the banner. Then open Engine Settings, select an engine, review its terms and consent to installation. The installer uses `uv` from PATH or downloads and checks it automatically. Engine setup requires internet access and disk space.
 
+### Linux (preview)
+
+The Linux build targets x86_64 with an NVIDIA GPU and its proprietary driver. It needs glibc 2.35 or later (Ubuntu 22.04 or newer), GTK 3, WebKitGTK 4.1, and FFmpeg 5.1 or later with NVENC on `PATH`. Install these from your distribution: **Install FFmpeg** and **Update now** work on Windows only. See the [Linux guide](docs/LINUX-CUDA-COMPAT.md) for the engines tested so far and the known limits.
+
+```sh
+sha256sum --check HinomoStudio-v1.3.1-linux-x64.tar.gz.sha256
+tar -xzf HinomoStudio-v1.3.1-linux-x64.tar.gz
+cd HinomoStudio-v1.3.1-linux-x64
+./install-desktop-entry.sh  # optional: adds the app to your application menu
+./hinomo-desktop
+```
+
+Keep `engines/` beside `hinomo-desktop`. If you move the folder, run `install-desktop-entry.sh` again. `install-desktop-entry.sh --remove` deletes the menu entry.
+
 ### Data location
 
 The application uses the first matching rule at startup. Changing the location does not move existing data.
@@ -76,6 +90,7 @@ The application uses the first matching rule at startup. Changing the location d
 | 1 | Non-empty `HINOMO_DATA_DIR` | Specified path |
 | 2 | Regular file `portable.txt` next to the executable | `data/` next to the executable |
 | 3 | Windows default | `%LOCALAPPDATA%\HinomoStudio` |
+| 3 | Linux default | `$XDG_DATA_HOME/hinomo-studio`, or `~/.local/share/hinomo-studio` |
 
 This directory holds SQLite data, engine environments, working files and private sessions. For regular jobs, choose an output folder or the source directory. The app uses `<data_dir>/outputs` as a fallback when recovering a private session without a destination.
 
@@ -220,18 +235,18 @@ Hinomo Studio/
 | `crates/core/` | Pure rules for jobs, time ranges, stage order, hardware tiers, IPC messages and translation fallback. Independent of Tauri, databases and GPU drivers. |
 | `crates/media/` | FFprobe metadata, frame timing, checkpoint validation, video stream copying or NVENC encoding, and audio copying or AAC conversion. |
 | `crates/runtime/` | Queues and GPU admission, subprocess supervision, isolated installs, SQLite persistence, keyring access, private sessions and power actions. |
-| `engines/` | Each of the 11 adapters has an entrypoint.py and a pyproject.toml. LaMa also ships uv.lock. The installer builds a separate environment per engine. |
+| `engines/` | Each of the 12 adapters has an entrypoint.py and a pyproject.toml. LaMa also ships uv.lock. The installer builds a separate environment per engine. |
 | `engines/sdk/` | Shared Python message handling, watermark detection, SeedVR2 execution and the weight checksum manifest. |
 | `catalog/` | Engine IDs, minimum VRAM, licenses, entry points, package indexes and defaults. The runtime embeds the catalog. |
 | `contracts/` | Versioned JSON schema for communication between Rust and engine subprocesses. |
 | `docs/` | Architecture, IPC, platform notes, release checks and screenshots. |
 | `docs/adr/` | Architecture decision records explain design choices and their trade-offs. |
-| `scripts/` | Windows packaging, path and account checks, file allowlist and archive verification. |
+| `scripts/` | Windows and Linux packaging, path and account checks, file allowlist and archive verification. |
 | `tests/` | Shared synthetic fixtures and a mock engine. Crate-specific integration tests live beside their crates. |
 
 ## Supported Engines & Hardware Presets
 
-The [catalog](catalog/engines.toml) covers 11 executable adapters, a user-provided NVIDIA RTX Video SDK (BYOB) and one planned engine. Engine Settings hides the planned entry by default.
+The [catalog](catalog/engines.toml) covers 12 executable adapters, a user-provided NVIDIA RTX Video SDK (BYOB) and one planned engine. Engine Settings hides the planned entry by default.
 
 | Task | Engine | Minimum VRAM (MiB) | Availability |
 |---|---|---:|---|
@@ -245,13 +260,14 @@ The [catalog](catalog/engines.toml) covers 11 executable adapters, a user-provid
 | Upscale | FlashVSR+ | 8,192 | Adapter |
 | Upscale | SeedVR2 3B FP8 | 8,192 | Adapter |
 | Upscale | SeedVR2 7B | 16,384 | Adapter |
+| Upscale | NVIDIA RTX VSR (nvidia-vfx) | 4,096 | Adapter, NVIDIA RTX GPU only |
 | Upscale | NVIDIA RTX Video SDK (BYOB) | 4,096 | BYOB, Windows only |
 | Speech | Kotoba-Whisper (faster-whisper) | 4,096 | Adapter |
 | Speech | WhisperX | 6,144 | Adapter |
 
 ### Upscaling output resolution
 
-Open **Pipeline → Upscaling → Output resolution** for TSPAN, FlashVSR+ or SeedVR2 (3B or 7B). For 1280×720 → 1920×1080 choose **1.5×**. The engine runs at 2×, then reduces the complete frame with Lanczos. **3×** uses a 4× pass the same way. Native 2× and 4× skip resampling. Plan for the memory cost of the AI pass.
+Open **Pipeline → Upscaling → Output resolution** for TSPAN, FlashVSR+ or SeedVR2 (3B or 7B). For 1280×720 → 1920×1080 choose **1.5×**. The engine runs at 2×, then reduces the complete frame with Lanczos. **3×** uses a 4× pass the same way. Native 2× and 4× skip resampling. Plan for the memory cost of the AI pass. NVIDIA RTX VSR enlarges directly to the output resolution at any factor.
 
 **Custom resolution** accepts positive even dimensions up to 4× each input dimension. The engine picks the smallest model scale that covers both. Load a video to link width and height or turn off **Keep source aspect ratio** to stretch the frame. In a batch, scale factors apply per file and round to the nearest even pixel. A custom size is fixed across the batch.
 
@@ -261,6 +277,7 @@ Open **Pipeline → Upscaling → Output resolution** for TSPAN, FlashVSR+ or Se
 - **ProPainterX** — After you accept the non-commercial terms (S-Lab License 1.0), setup installs the pinned source under `<data_dir>/sources/propainterx/<commit>/` and verifies the SHA-256 of each of the three weight files before saving them to `<data_dir>/models/watermark-propainterx/`.
 - **Installation paths** — For both engines, use the setup dialog or Engine Settings to change the suggested paths or link existing folders. The source overrides `HINOMO_SEEDVR2_DIR` and `HINOMO_PROPAINTERX_DIR` take precedence over saved UI paths.
 - **DiffuEraser (experimental)** — Supply a compatible Diffusers model folder with `model_index.json` and safetensors weights. Place it at `<data_dir>/models/watermark-diffueraser/` or select it in the GUI.
+- **NVIDIA RTX VSR**: The installer downloads `nvidia-vfx` directly from NVIDIA's package index. It uses a proprietary NVIDIA license and already contains the models. Linux needs driver 570.190, 580.82 or 590.44 or later; Windows needs 570.65 or later.
 - **NVIDIA RTX Video SDK (BYOB, advanced option)** — Register your SDK only if you want to re-encode files with it. Real-time upscaling in players such as MPC-BE requires no SDK setup here.
 - **Hinomo Studio updates** — In Engine Settings, check for releases manually or enable automatic checks. When no jobs, previews, installs or power actions are active, select **Update now** to verify the Ed25519 signature and the SHA-256 hashes of the ZIP and its files. The helper backs up managed files, replaces them and checks that the new app starts. If startup fails, it rolls back after confirming the new process has exited. Private mode disables automatic checks and in-app replacement. Manual check results stay in memory. Do not install a release that fails verification.
 - **Upstream update alerts** — Engine Settings checks for new commits in kukkiri, SeedVR2, ProPainterX and FlashVSR+. Open the changelog link or keep the current verified version. Private mode blocks automatic checks and allows manual checks only.
@@ -323,13 +340,21 @@ Run the [packaging script](scripts/package-portable-zip.ps1) from the repository
 powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 ```
 
-The script remaps build paths, scans for local paths and account names, checks the 36-file allowlist, extracts the archive and verifies SHA-256. Release maintainers can pass `-SigningKeyPath` to generate and verify `update-manifest.json` and `update-manifest.json.sig` alongside the ZIP and checksum. Keep the private key outside the repository and release directory.
+The script remaps build paths, scans for local paths and account names, checks the 38-file allowlist, extracts the archive and verifies SHA-256. Release maintainers can pass `-SigningKeyPath` to generate and verify `update-manifest.json` and `update-manifest.json.sig` alongside the ZIP and checksum. Keep the private key outside the repository and release directory.
+
+On Linux, install the GTK 3, WebKitGTK 4.1 and D-Bus development packages (`libgtk-3-dev libwebkit2gtk-4.1-dev libdbus-1-dev` on Ubuntu) plus FFmpeg. The commands above also work there with `npm` and `npx` in place of `npm.cmd` and `npx.cmd`. Build and verify the archive with:
+
+```sh
+scripts/package-linux.sh
+```
+
+The archive requires at least the glibc version of the system that built it, so build releases on Ubuntu 22.04.
 
 ## Verification Scope & Platform Support
 
-The automated suite includes 60 Node tests (`npm test`), 43 Python SDK tests (`test_*.py`) and the Windows Rust workspace tests. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` runs without a GPU. The optional `verify-portable-zip` job checks the archive and `verify-real-gpu` runs 23 NVENC tests and one end-to-end LaMa CUDA test.
+The automated suite includes 60 Node tests (`npm test`), 45 Python SDK tests (`test_*.py`) and the Rust workspace tests. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` runs on Windows and `verify-linux` runs the same steps on Ubuntu, both without a GPU. The optional `verify-portable-zip` and `verify-linux-archive` jobs check the archives and `verify-real-gpu` runs 24 NVENC tests and one end-to-end LaMa CUDA test.
 
-The runtime notice check compares all 215 external Windows Rust crates with the license inventory. See the release notes for measured results and the limits of the verification.
+The runtime notice check compares the 215 external Windows crates and [234 Linux crates](THIRD-PARTY-NOTICES-Linux.md) with their license inventories. See the release notes for measured results and the limits of the verification.
 
 [Release notes](docs/RELEASE-NOTES-v1.3.1.md) · [Verification checklist](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA guide](docs/LINUX-CUDA-COMPAT.md)
 

@@ -1,5 +1,6 @@
 use super::*;
 use ed25519_dalek::{Signer, SigningKey};
+#[cfg(windows)]
 use std::process::Command;
 use zip::write::SimpleFileOptions;
 

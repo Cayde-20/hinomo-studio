@@ -1,11 +1,33 @@
 # Linux + NVIDIA CUDA 호환성 가이드
 
-v1의 공식 검증 대상은 Windows 11과 NVIDIA CUDA다. **Linux는 구조적 호환 / 미실측** 상태다. 아래 절차는 Linux에서 확인할 항목이며, 지원 범위는 [ADR 0009](adr/0009-v1-platform-scope-windows-cuda-first.md)를 따른다.
+v1의 공식 검증 대상은 Windows 11과 NVIDIA CUDA다. **Linux는 미리보기** 상태다. CI가 Ubuntu에서 빌드와 GPU 없는 테스트를 실행하고, 일부 엔진은 실제 GPU로 확인했다. 지원 범위는 [ADR 0009](adr/0009-v1-platform-scope-windows-cuda-first.md)를 따른다.
 
 | 환경 | 확인 범위 |
 |---|---|
 | Windows 11 · RTX 5070 Ti | [M0 실측](M0-RISK-MATRIX.md)에서 Python 3.12 격리 환경, `cu128` CUDA 연산, FFV1 및 HEVC·AV1 NVENC, 오디오 복사, SeedVR2 3B FP8 단독 추론을 확인했다. `cu130`은 Windows 휠 가용성을 확인했다. |
-| Linux · NVIDIA CUDA | 설치기와 프로세스 감독에 Linux 경로가 있고 엔진 환경 선언에 Linux x86_64가 포함된다. 빌드, 휠 설치, GPU 추론, 인코딩, 자격 증명 저장과 전원 동작은 미실측이다. |
+| Ubuntu 24.04, GPU 없음 | CI의 `verify-linux`가 포맷, Clippy, 프론트엔드, Python SDK, 고지 목록, GPU 없는 Rust 테스트와 릴리스 빌드를 확인한다. |
+| CachyOS, KDE Wayland, RTX 4080 SUPER, 드라이버 620.85.02, FFmpeg 9.1 | NVENC를 포함한 Rust 테스트, 앱 창 표시, 아래 엔진의 설치와 추론, 작업 취소 후 프로세스와 VRAM 정리를 확인했다. 자격 증명 저장과 전원 동작은 미실측이다. |
+
+### 엔진별 실측 결과
+
+앱의 설치기로 설치했다. 따로 적지 않은 항목은 1280×720 입력을 작업 대기열로 처리했다.
+
+| 엔진 | 확인한 내용 |
+|---|---|
+| LaMa | 마스크 영역 복원, HEVC 출력 |
+| TSPAN | 2배 확대, LaMa 다음 단계로 이어서 실행 |
+| kukkiri kiyo-ltx-v1.2 | 1920×1080 영상의 5초 샘플 복원. 최초 실행 시 모델 내려받기와 TensorRT 엔진 생성 |
+| kukkiri kiyo-v4 | 최초 실행 시 TensorRT 엔진 생성, 이후 재사용, 네트워크 없이 실행, 취소 |
+| Kotoba-Whisper | 영상의 음성을 자막으로 변환하고 복원과 확대 단계까지 이어서 실행 |
+| NVIDIA RTX VSR | 2배, 4배, 1920×1080 직접 지정, kiyo-v4 다음 단계로 이어서 실행, 취소 |
+
+ProPainterX, DiffuEraser, FlashVSR+, SeedVR2 3B와 7B, WhisperX는 Linux에서 실행해 보지 않았다.
+
+## 배포 파일
+
+[package-linux.sh](../scripts/package-linux.sh)는 `HinomoStudio-v<버전>-linux-x64.tar.gz`와 체크섬을 만든다. 실행 파일의 로컬 경로와 압축 파일 목록을 검사한다. [install-desktop-entry.sh](../scripts/install-desktop-entry.sh)는 압축을 푼 폴더를 현재 사용자의 앱 메뉴에 등록한다. CI의 `verify-linux-archive`는 Ubuntu 22.04에서 배포 파일을 만들고 가상 화면에서 앱이 시작되는지 확인한다.
+
+앱 안의 FFmpeg 자동 설치와 업데이트 설치는 Windows 전용이다. Linux에서는 배포판의 FFmpeg를 사용하고 새 배포 파일을 직접 받는다.
 
 ## 엔진별 Python 환경
 
@@ -15,13 +37,13 @@ v1의 공식 검증 대상은 Windows 11과 NVIDIA CUDA다. **Linux는 구조적
 
 | [카탈로그](../catalog/engines.toml)의 PyTorch 휠 인덱스 | 적용 대상 |
 |---|---|
-| `https://download.pytorch.org/whl/cu128` | LaMa, DiffuEraser, TSPAN, SeedVR2 3B·7B, WhisperX, [ProPainterX](../engines/watermark-propainterx/pyproject.toml), [FlashVSR+](../engines/upscale-flashvsr-plus/pyproject.toml). lada BasicVSR++는 인덱스만 지정돼 있다. |
+| `https://download.pytorch.org/whl/cu128` | LaMa, DiffuEraser, TSPAN, SeedVR2 3B·7B, WhisperX, [ProPainterX](../engines/watermark-propainterx/pyproject.toml), [FlashVSR+](../engines/upscale-flashvsr-plus/pyproject.toml), [RTX VSR](../engines/upscale-rtx-vsr/pyproject.toml). lada BasicVSR++는 인덱스만 지정돼 있다. |
 | `https://download.pytorch.org/whl/cu130` | kukkiri kiyo-v4 및 kiyo-ltx-v1.2. 두 프로젝트는 NVIDIA 추가 인덱스와 Torch-TensorRT 의존성도 선언한다. CUDA 런타임 DLL 복사는 Windows 전용이다. |
-| 빈 값 | Kotoba-Whisper는 faster-whisper 경로를 사용한다. NVIDIA RTX Video SDK는 Windows용 BYOB 항목으로 사용자가 확보한 SDK를 등록한다. Linux 검증 대상에서 제외한다. |
+| 빈 값 | Kotoba-Whisper는 faster-whisper 경로를 사용한다. Linux에서는 CTranslate2에 필요한 cuBLAS를 `nvidia-cublas-cu12`로 함께 설치한다. NVIDIA RTX Video SDK는 Windows용 BYOB 항목으로 사용자가 확보한 SDK를 등록한다. Linux 검증 대상에서 제외한다. |
 
 - [LaMa](../engines/watermark-lama/pyproject.toml)는 [uv.lock](../engines/watermark-lama/uv.lock)에 따라 `uv sync --frozen --no-install-project`로 설치한다. 잠금 파일이 없는 엔진은 `uv pip install`로 각 `pyproject.toml`의 의존성을 설치한다.
 - [SeedVR2](../engines/sdk/seedvr2_runner.py)는 NumZ의 `inference_cli` 모듈이 필요하다. `HINOMO_SEEDVR2_DIR`에 체크아웃 경로를 지정할 수 있다. [ProPainterX](../engines/watermark-propainterx/entrypoint.py)는 `HINOMO_PROPAINTERX_DIR`에 신뢰할 수 있는 체크아웃을 지정한다. [FlashVSR+](../engines/upscale-flashvsr-plus/entrypoint.py)는 `flashvsr_plus` 모듈과 CUDA를 사용한다.
-- 동의 후 설치한 PyTorch 엔진의 디렉터리에서 아래 명령으로 휠 버전과 CUDA 장치 접근을 확인한다. 실제 입력으로 추론을 별도 시험한다. 세 엔진 모두 Linux 실측은 보류 중이다.
+- 동의 후 설치한 PyTorch 엔진의 디렉터리에서 아래 명령으로 휠 버전과 CUDA 장치 접근을 확인한다. 실제 입력으로 추론을 별도 시험한다. SeedVR2, ProPainterX, FlashVSR+의 Linux 실측은 보류 중이다.
 
 ```sh
 nvidia-smi

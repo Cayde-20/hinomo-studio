@@ -129,6 +129,19 @@ entrypoint = "engines/upscale-seedvr2-7b/entrypoint.py"
 default_params = { precision = "fp8", scale = 2, color_correction = "lab", vae_encode_tile_size = 512, vae_decode_tile_size = 512, vae_overlap = 64, batch_size = 1, blocks_to_swap = 16, batch_constraint = "4n+1", attention = "sdpa", dry_run_upscale = false }
 
 [[engines]]
+id = "upscale-rtx-vsr"
+stage = "upscaling"
+display_name = "NVIDIA RTX VSR (nvidia-vfx)"
+license = "NVIDIA Software License Agreement (proprietary)"
+non_commercial = false
+byob = false
+resource_kind = "gpu"
+min_vram_mb = 4096
+pytorch_index = "https://download.pytorch.org/whl/cu128"
+entrypoint = "engines/upscale-rtx-vsr/entrypoint.py"
+default_params = { scale = 2, quality = "high", dry_run_upscale = false }
+
+[[engines]]
 id = "upscale-rtx-byob"
 stage = "upscaling"
 display_name = "NVIDIA RTX Video SDK (BYOB)"

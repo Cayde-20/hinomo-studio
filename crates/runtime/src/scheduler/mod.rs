@@ -77,7 +77,7 @@ struct SchedulerInner {
     recovery: RecoveryReport,
     catalog: EngineCatalog,
     active_jobs: Mutex<HashSet<String>>,
-    _lock: fs::File,
+    _lock: crate::LockedFile,
 }
 
 struct ActiveJobGuard {
@@ -131,7 +131,7 @@ impl Scheduler {
             .read(true)
             .write(true)
             .open(work_root.join(".scheduler-lock"))?;
-        fs2::FileExt::try_lock_exclusive(&lock)?;
+        let lock = crate::LockedFile::try_exclusive(lock)?;
         private.cleanup_orphans()?;
         let recovery = sqlite.reconcile_workspaces(&work_root)?;
         let catalog = EngineCatalog::builtin().map_err(|_| SchedulerError::InvalidJob)?;

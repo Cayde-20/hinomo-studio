@@ -63,8 +63,8 @@ export function PainterOptions({ value, onChange }: SettingsProps<typeof painter
 }
 
 export function UpscaleOutputOptions({
-  value, onChange, source,
-}: SettingsProps<UpscaleOutput> & { source: OutputSize | null }) {
+  value, onChange, source, direct = false,
+}: SettingsProps<UpscaleOutput> & { source: OutputSize | null; direct?: boolean }) {
   const t = useTranslation();
   const { size, error, nativeScale, usesLanczos, changesAspect } = resolveUpscaleOutput(value, source);
   const custom = typeof value === "number" ? null : value;
@@ -122,7 +122,9 @@ export function UpscaleOutputOptions({
       {error ? <Banner status="error" title={t(error)} /> : (
         <>
           {changesAspect && <Banner status="warning" title={t("aspectChange")} />}
-          {nativeScale && (
+          {direct ? size && (
+            <Text type="supporting" color="secondary">AI → {size.width} × {size.height}</Text>
+          ) : nativeScale && (
             <Text type="supporting" color="secondary">
               AI {nativeScale}×{usesLanczos && " → Lanczos"}{size && ` → ${size.width} × ${size.height}`}
             </Text>

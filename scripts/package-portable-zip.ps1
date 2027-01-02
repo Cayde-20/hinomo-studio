@@ -62,8 +62,8 @@ function Assert-Package([string]$folder) {
         $_.FullName.Substring($folder.Length + 1).Replace('\', '/')
     })
     Assert-FileList $paths (@($exeName) + $documents + $engineFiles)
-    if ($files.Count -ne 36) { throw 'Expected 36 files' }
-    Write-Host "Package: $($files.Count) files, 11 engines, 0 excluded"
+    if ($files.Count -ne 38) { throw 'Expected 38 files' }
+    Write-Host "Package: $($files.Count) files, 12 engines, 0 excluded"
     Assert-NoPaths (Join-Path $folder $exeName)
 }
 

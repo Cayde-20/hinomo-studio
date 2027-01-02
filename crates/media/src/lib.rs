@@ -504,9 +504,12 @@ impl MediaTools {
     }
 
     pub fn decode_scan_command(&self, path: &Path) -> MediaCommand {
+        // ffprobe decodes on one thread by default, too slow for large FFV1 frames.
         let mut args = strings([
             "-v",
             "error",
+            "-threads",
+            "0",
             "-err_detect",
             "explode",
             "-select_streams",
@@ -541,6 +544,9 @@ impl MediaTools {
             "0:v:0",
             "-fps_mode",
             "passthrough",
+            // FFmpeg 6 rounds to the frame rate by default and warns about valid files.
+            "-enc_time_base",
+            "1:1000000",
             "-progress",
             "pipe:1",
             "-nostats",

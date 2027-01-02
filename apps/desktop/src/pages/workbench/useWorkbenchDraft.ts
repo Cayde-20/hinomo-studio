@@ -14,7 +14,7 @@ import {
 } from "../../lib/tauriBridge";
 import type {
   EngineCatalogItem, HardwareTierInfo, LtxStagedMode, MediaInfo, MosaicEngineId, MosaicSensitivity,
-  NormalizedMaskRegion, NvencCodec, OperationSnapshot, PreviewSampleResponse, SeedVr2ColorCorrection,
+  NormalizedMaskRegion, NvencCodec, OperationSnapshot, PreviewSampleResponse, RtxVsrQuality, SeedVr2ColorCorrection,
   SeedVr2Precision, SttEngineId, SubtitleJobInput, SystemResourcesInfo, UpscaleEngineId,
   VideoStage, VideoStageInput, WatermarkEngineId,
 } from "../../lib/types";
@@ -44,6 +44,7 @@ export function useWorkbenchDraft({
   const [painterEdits, setPainterEdits] = useState<typeof painterDefaults | null>(null);
   const [painterCrop, setPainterCrop] = useState<number | null>(null);
   const [flash, setFlash] = useState(flashDefaults);
+  const [vsrQuality, setVsrQuality] = useState<RtxVsrQuality>("high");
   const [resources, setResources] = useState<SystemResourcesInfo | null>(null);
   const [batch, setBatch] = useState<string[]>([]);
   const [startText, setStartText] = useState("00:00");
@@ -791,6 +792,9 @@ export function useWorkbenchDraft({
           if (upscaleEngineId === "upscale-flashvsr-plus") {
             return { ...common, ...flash };
           }
+          if (upscaleEngineId === "upscale-rtx-vsr") {
+            return { ...common, quality: vsrQuality };
+          }
           if (
             upscaleEngineId === "upscale-seedvr2-3b" ||
             upscaleEngineId === "upscale-seedvr2-7b"
@@ -871,7 +875,7 @@ export function useWorkbenchDraft({
       dryRunRestore, setDryRunRestore,
     },
     upscale: {
-      flash, setFlash, upscaleEngineId, setUpscaleEngineId, upscaleOutput, setUpscaleOutput, mediaInfo, tspanTileSize,
+      flash, setFlash, vsrQuality, setVsrQuality, upscaleEngineId, setUpscaleEngineId, upscaleOutput, setUpscaleOutput, mediaInfo, tspanTileSize,
       setTspanTileSize, tspanTileOverlap, setTspanTileOverlap, tspanModelPath, setTspanModelPath,
       seedPrecision, setSeedPrecision, seedColorCorrection, setSeedColorCorrection, seedEncodeTile,
       setSeedEncodeTile, seedDecodeTile, setSeedDecodeTile, seedVaeOverlap, setSeedVaeOverlap,

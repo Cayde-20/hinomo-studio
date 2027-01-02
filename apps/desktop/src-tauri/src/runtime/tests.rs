@@ -1,9 +1,11 @@
 use super::dto::{resolve_data_dir_with, resolve_engines_dir_with};
 use super::power::{queue_blocks_power, PowerState};
+#[cfg(windows)]
+use super::JobProgressEvent;
 use super::{
-    AppRuntime, ClipRangeInput, DisabledTranslationTransport, JobProgressEvent, JobSummary,
-    PreviewSampleInput, SaveTermDictionaryInput, SaveTranslationProfileInput,
-    SchedulePowerActionInput, SubmitJobInput, SubtitleJobInput, VideoStageInput,
+    AppRuntime, ClipRangeInput, DisabledTranslationTransport, JobSummary, PreviewSampleInput,
+    SaveTermDictionaryInput, SaveTranslationProfileInput, SchedulePowerActionInput, SubmitJobInput,
+    SubtitleJobInput, VideoStageInput,
 };
 use crate::operations::OperationState;
 use async_trait::async_trait;
@@ -16,8 +18,9 @@ use hinomo_runtime::keyring::{MemorySecretStore, SecretStore};
 use hinomo_runtime::pipeline::{
     build_video_pipeline_job, VideoPipelineJobSpec, MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID,
     MOSAIC_KUKKIRI_LTX_ENGINE_ID, STT_KOTOBA_WHISPER_ENGINE_ID, UPSCALE_FLASHVSR_PLUS_ENGINE_ID,
-    UPSCALE_SEEDVR2_3B_ENGINE_ID, UPSCALE_SEEDVR2_7B_ENGINE_ID, UPSCALE_TSPAN_ENGINE_ID,
-    WATERMARK_DIFFUERASER_ENGINE_ID, WATERMARK_LAMA_ENGINE_ID, WATERMARK_PROPAINTERX_ENGINE_ID,
+    UPSCALE_RTX_VSR_ENGINE_ID, UPSCALE_SEEDVR2_3B_ENGINE_ID, UPSCALE_SEEDVR2_7B_ENGINE_ID,
+    UPSCALE_TSPAN_ENGINE_ID, WATERMARK_DIFFUERASER_ENGINE_ID, WATERMARK_LAMA_ENGINE_ID,
+    WATERMARK_PROPAINTERX_ENGINE_ID,
 };
 use hinomo_runtime::power::{PowerAction, PowerExecutor};
 use hinomo_runtime::supervisor::{EngineCommand, GpuMonitor};
@@ -117,7 +120,7 @@ fn test_engines_dir() -> PathBuf {
 }
 
 #[tokio::test]
-async fn lists_thirteen_engines_and_registers_byob_sdk() {
+async fn lists_fourteen_engines_and_registers_byob_sdk() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = AppRuntime::new(
         dir.path().join("data"),
@@ -130,7 +133,7 @@ async fn lists_thirteen_engines_and_registers_byob_sdk() {
     .unwrap();
 
     let engines = runtime.list_engines().unwrap();
-    assert_eq!(engines.len(), 13);
+    assert_eq!(engines.len(), 14);
     let lama = engines
         .iter()
         .find(|item| item.id == "watermark-lama")
@@ -2062,6 +2065,11 @@ async fn preview_and_job_use_the_same_requested_upscale_output() {
             json!({"output_size":{"width":384,"height":288}}),
             (384, 288),
         ),
+        (
+            UPSCALE_RTX_VSR_ENGINE_ID,
+            json!({"scale":1.5, "quality":"highbitrate_ultra"}),
+            (240, 180),
+        ),
     ] {
         runtime.engine_command_overrides.insert(
             id.into(),
@@ -2286,6 +2294,7 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
                         dry_run_restore: true,
                     },
                     VideoStageInput::Upscaling {
+                        quality: None,
                         mode: Default::default(),
                         sparse_ratio: Default::default(),
                         local_range: Default::default(),
@@ -2360,6 +2369,7 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
                 }),
                 stages: vec![
                     VideoStageInput::Upscaling {
+                        quality: None,
                         mode: Default::default(),
                         sparse_ratio: Default::default(),
                         local_range: Default::default(),
@@ -2572,6 +2582,7 @@ runpy.run_path({target:?}, run_name="__main__")
                         dry_run_restore: true,
                     },
                     VideoStageInput::Upscaling {
+                        quality: None,
                         mode: Default::default(),
                         sparse_ratio: Default::default(),
                         local_range: Default::default(),
@@ -2976,6 +2987,7 @@ raise SystemExit(mod.run(session, mod.parse_request(spec)))
                 output_directory: output_dir,
                 clip_range: None,
                 stages: vec![VideoStageInput::Upscaling {
+                    quality: None,
                     mode: Default::default(),
                     sparse_ratio: Default::default(),
                     local_range: Default::default(),
@@ -4383,6 +4395,7 @@ fn m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size() {
                 dry_run_restore: true,
             },
             VideoStageInput::Upscaling {
+                quality: None,
                 mode: Default::default(),
                 sparse_ratio: Default::default(),
                 local_range: Default::default(),
@@ -4422,6 +4435,7 @@ fn m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size() {
 
     let (_, specs_7b) = runtime
         .build_stage_specs(&base_input(vec![VideoStageInput::Upscaling {
+            quality: None,
             mode: Default::default(),
             sparse_ratio: Default::default(),
             local_range: Default::default(),
@@ -4452,6 +4466,7 @@ fn m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size() {
     for engine_id in [UPSCALE_SEEDVR2_3B_ENGINE_ID, UPSCALE_SEEDVR2_7B_ENGINE_ID] {
         let err = runtime
             .build_stage_specs(&base_input(vec![VideoStageInput::Upscaling {
+                quality: None,
                 mode: Default::default(),
                 sparse_ratio: Default::default(),
                 local_range: Default::default(),
@@ -4577,6 +4592,7 @@ async fn m4_submit_job_dry_run_e2e_diffueraser_ltx_seedvr2() {
                         dry_run_restore: true,
                     },
                     VideoStageInput::Upscaling {
+                        quality: None,
                         mode: Default::default(),
                         sparse_ratio: Default::default(),
                         local_range: Default::default(),

@@ -1,3 +1,4 @@
+use crate::LockedFile;
 use ed25519_dalek::{Signature, VerifyingKey};
 use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
@@ -318,7 +319,7 @@ fn locations(exe: &Path) -> Result<(PathBuf, PathBuf)> {
     inspect(&home)?;
     Ok((root.into(), home))
 }
-fn lock(home: &Path, name: &str, shared: bool) -> Result<fs::File> {
+fn lock(home: &Path, name: &str, shared: bool) -> Result<LockedFile> {
     directory(home)?;
     let path = home.join(name);
     inspect(&path)?;
@@ -329,12 +330,11 @@ fn lock(home: &Path, name: &str, shared: bool) -> Result<fs::File> {
         .write(true)
         .open(path)?;
     if shared {
-        fs2::FileExt::try_lock_shared(&file)
+        LockedFile::try_shared(file)
     } else {
-        fs2::FileExt::try_lock_exclusive(&file)
+        LockedFile::try_exclusive(file)
     }
-    .map_err(|_| Busy)?;
-    Ok(file)
+    .map_err(|_| Busy)
 }
 fn production(packaged: bool) -> Result<PathBuf> {
     if !packaged
@@ -361,7 +361,7 @@ fn health_id() -> Result<Option<String>> {
     Ok(Some(id))
 }
 
-pub fn startup() -> Result<Option<fs::File>> {
+pub fn startup() -> Result<Option<LockedFile>> {
     let exe = std::env::current_exe()?;
     let parent = exe.parent().ok_or(Recovery)?;
     if exe.file_name().is_none_or(|n| n != EXE)
@@ -398,7 +398,7 @@ fn ordinary_start(
     root: &Path,
     home: &Path,
     trusted: &BTreeMap<String, String>,
-) -> Result<fs::File> {
+) -> Result<LockedFile> {
     let lease = lock(home, "running.lock", true)?;
     let Some(tx) = Transaction::load_for_start(root, home)? else {
         return Ok(lease);
@@ -493,7 +493,7 @@ fn confirm_target(root: &Path, home: &Path, id: &str, current: &str) -> Result<(
                     return Err(Recovery);
                 }
                 state.clear_completed_marker()?;
-                static LEASE: std::sync::OnceLock<fs::File> = std::sync::OnceLock::new();
+                static LEASE: std::sync::OnceLock<LockedFile> = std::sync::OnceLock::new();
                 let _ = LEASE.set(lease);
                 retire_helper(&tx);
                 return Ok(());

@@ -12,9 +12,9 @@ pub(crate) mod sources;
 use crate::{
     catalog::{CatalogEntry, EngineCatalog},
     supervisor::{is_link, EngineCommand},
+    LockedFile,
 };
 use async_trait::async_trait;
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 pub use sources::{EnginePaths, PathView};
 use std::{
@@ -683,7 +683,7 @@ impl EngineInstaller {
         }
     }
 
-    fn lock_engine(&self, engine_id: &str) -> Result<File, InstallerError> {
+    fn lock_engine(&self, engine_id: &str) -> Result<LockedFile, InstallerError> {
         sources::no_links(&self.data_root)?;
         if let Ok(metadata) = fs::symlink_metadata(&self.data_root) {
             if is_link(&metadata) || !metadata.is_dir() {
@@ -718,12 +718,13 @@ impl EngineInstaller {
             .create(true)
             .truncate(false)
             .open(&lock_path)?;
-        lock.try_lock_exclusive()
-            .map_err(|_| InstallerError::Busy)?;
-        Ok(lock)
+        LockedFile::try_exclusive(lock).map_err(|_| InstallerError::Busy)
     }
 
-    fn lock_installation(&self, engine_id: &str) -> Result<(File, Option<File>), InstallerError> {
+    fn lock_installation(
+        &self,
+        engine_id: &str,
+    ) -> Result<(LockedFile, Option<LockedFile>), InstallerError> {
         let lock = self.lock_engine(engine_id)?;
         let shared = if engine_id.starts_with("upscale-seedvr2-") {
             Some(self.lock_engine("seedvr2")?)

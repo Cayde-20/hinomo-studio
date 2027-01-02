@@ -168,7 +168,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_catalog_contains_all_thirteen_v1_engines() {
+    fn builtin_catalog_contains_all_fourteen_v1_engines() {
         let catalog = EngineCatalog::builtin().unwrap();
         let expected = [
             "watermark-lama",
@@ -181,6 +181,7 @@ mod tests {
             "upscale-flashvsr-plus",
             "upscale-seedvr2-3b",
             "upscale-seedvr2-7b",
+            "upscale-rtx-vsr",
             "upscale-rtx-byob",
             "stt-kotoba-whisper",
             "stt-whisperx",
@@ -333,6 +334,14 @@ mod tests {
             tspan.default_params["dry_run_upscale"].as_bool(),
             Some(false)
         );
+
+        let vsr = catalog.get("upscale-rtx-vsr").unwrap();
+        assert_eq!(
+            vsr.entrypoint.as_deref(),
+            Some("engines/upscale-rtx-vsr/entrypoint.py")
+        );
+        assert_eq!(vsr.default_params["scale"].as_integer(), Some(2));
+        assert_eq!(vsr.default_params["quality"].as_str(), Some("high"));
 
         let kotoba = catalog.get("stt-kotoba-whisper").unwrap();
         assert_eq!(
