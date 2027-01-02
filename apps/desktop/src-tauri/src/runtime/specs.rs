@@ -284,6 +284,7 @@ impl AppRuntime {
                     staged_passes,
                     min_free_vram_mb,
                     skip_check,
+                    keep_fps,
                     dry_run_restore,
                 } => match engine_id.as_str() {
                     MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID => {
@@ -371,6 +372,7 @@ impl AppRuntime {
                             staged_passes: effective_staged_passes,
                             min_free_vram_mb: effective_min_free_vram_mb,
                             skip_check,
+                            keep_fps,
                             dry_run_restore,
                         }
                         .validate()
@@ -393,6 +395,7 @@ impl AppRuntime {
                             params.insert("min_free_vram_mb".into(), serde_json::json!(min_vram));
                         }
                         params.insert("skip_check".into(), serde_json::json!(skip_check));
+                        params.insert("keep_fps".into(), serde_json::json!(keep_fps));
                         params.insert("dry_run_restore".into(), serde_json::json!(dry_run_restore));
                         let spec = VideoStageSpec::custom(
                             Stage::MosaicRestoration,

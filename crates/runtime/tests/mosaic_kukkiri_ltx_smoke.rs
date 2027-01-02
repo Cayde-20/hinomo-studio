@@ -193,6 +193,8 @@ async fn invalid_payloads_are_rejected_with_invalid_input() {
         ),
         ("out.mkv", file_source.clone(), json!({"skip_check": "yes"})),
         ("out.mkv", file_source.clone(), json!({"skip_check": 1})),
+        ("out.mkv", file_source.clone(), json!({"keep_fps": "yes"})),
+        ("out.mkv", file_source.clone(), json!({"keep_fps": 1})),
         ("out.avi", file_source.clone(), dry_run_params("staged")),
         (
             "out.mkv",
@@ -436,6 +438,7 @@ spec.loader.exec_module(mod)
 base = {"source_media": src_path, "output_path": out_path, "params": {}}
 assert mod.parse_request(base)["skip_check"] is False
 assert mod.parse_request({**base, "params": {"skip_check": True}})["skip_check"] is True
+assert mod.parse_request(base)["keep_fps"] is False
 
 captured = []
 class FakeProc:
@@ -461,14 +464,14 @@ orig_popen = mod.subprocess.Popen
 mod.importlib.util.find_spec = lambda name: object() if name == "kukkiri" else orig_find(name)
 mod.subprocess.Popen = FakeProc
 try:
-    req = mod.parse_request({**base, "params": {"skip_check": True}})
+    req = mod.parse_request({**base, "params": {"skip_check": True, "keep_fps": True}})
     try:
         mod.run_kukkiri_ltx_cli(DummySession(), req, (av, None, None))
         raise AssertionError("expected EngineFailure")
     except mod.EngineFailure as exc:
         assert exc.code == "INVALID_INPUT", exc.code
         assert "skip pre-check" in str(exc).lower(), str(exc)
-    assert "--skip-check" in captured[0], captured[0]
+    assert "--skip-check" in captured[0] and "--keep-fps" in captured[0], captured[0]
 
     req_default = mod.parse_request(base)
     try:
@@ -476,7 +479,7 @@ try:
         raise AssertionError("expected EngineFailure")
     except mod.EngineFailure as exc:
         assert exc.code == "INVALID_INPUT", exc.code
-    assert "--skip-check" not in captured[1], captured[1]
+    assert "--skip-check" not in captured[1] and "--keep-fps" not in captured[1], captured[1]
     from pathlib import Path
     assert Path(captured[1][captured[1].index("-o")+1]) == Path(out_path).parent / ".kukkiri-ltx-job/restored.mp4"
     for bad in [None, False, "", "relative", src_path]:

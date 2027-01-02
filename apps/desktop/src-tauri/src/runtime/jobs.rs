@@ -302,6 +302,7 @@ impl AppRuntime {
                 staged_passes: None,
                 min_free_vram_mb: None,
                 skip_check: true,
+                keep_fps: checkpoint.keep_fps,
                 dry_run_restore: false,
             }],
             private_mode: true,

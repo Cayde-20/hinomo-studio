@@ -134,6 +134,7 @@ export function useWorkbenchDraft({
     useState<MosaicSensitivity>("high");
   const [ltxStagedMode, setLtxStagedMode] = useState<LtxStagedMode>("auto");
   const [ltxStagedPasses, setLtxStagedPasses] = useState(3);
+  const [ltxKeepFps, setLtxKeepFps] = useState(false);
   const [mosaicSkipCheck, setMosaicSkipCheck] = useState(false);
   const [dryRunRestore, setDryRunRestore] = useState(false);
 
@@ -775,6 +776,7 @@ export function useWorkbenchDraft({
               staged_passes: ltxStagedPasses,
               min_free_vram_mb: 7680,
               skip_check: mosaicSkipCheck,
+              keep_fps: ltxKeepFps,
               dry_run_restore: dryRunRestore,
             };
           }
@@ -867,7 +869,7 @@ export function useWorkbenchDraft({
     mosaic: {
       sensitivityOptions, mosaicEngineId, setMosaicEngineId, mosaicSensitivity,
       setMosaicSensitivity, ltxStagedMode,
-      setLtxStagedMode, ltxStagedPasses, setLtxStagedPasses, mosaicSkipCheck, setMosaicSkipCheck,
+      setLtxStagedMode, ltxStagedPasses, setLtxStagedPasses, ltxKeepFps, setLtxKeepFps, mosaicSkipCheck, setMosaicSkipCheck,
       dryRunRestore, setDryRunRestore,
     },
     upscale: {

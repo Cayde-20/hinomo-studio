@@ -53,7 +53,7 @@ export function PipelineSettings({
   const {
     sensitivityOptions, mosaicEngineId, setMosaicEngineId, mosaicSensitivity,
     setMosaicSensitivity, ltxStagedMode,
-    setLtxStagedMode, ltxStagedPasses, setLtxStagedPasses, mosaicSkipCheck, setMosaicSkipCheck,
+    setLtxStagedMode, ltxStagedPasses, setLtxStagedPasses, ltxKeepFps, setLtxKeepFps, mosaicSkipCheck, setMosaicSkipCheck,
     dryRunRestore, setDryRunRestore,
   } = mosaic;
   const {
@@ -396,6 +396,15 @@ export function PipelineSettings({
                           step={1}
                           size="sm"
                           isIntegerOnly
+                        />
+                        <Switch
+                          label={t("keepFps")}
+                          description={t("keepFpsNote")}
+                          value={ltxKeepFps}
+                          onChange={manualChange(setLtxKeepFps)}
+                          labelPosition="start"
+                          labelSpacing="spread"
+                          size="sm"
                         />
                       </VStack>
                     )}
