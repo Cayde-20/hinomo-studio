@@ -504,9 +504,12 @@ impl MediaTools {
     }
 
     pub fn decode_scan_command(&self, path: &Path) -> MediaCommand {
+        // ffprobe decodes on one thread by default, too slow for large FFV1 frames.
         let mut args = strings([
             "-v",
             "error",
+            "-threads",
+            "0",
             "-err_detect",
             "explode",
             "-select_streams",
