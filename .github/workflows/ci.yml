@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       run_portable_zip:
-        description: Build and verify the Windows portable ZIP
+        description: Build and verify the Windows portable ZIP and the Linux archive
         type: boolean
         default: false
       run_gpu_e2e:
@@ -28,13 +28,34 @@ env:
 
 jobs:
   verify-core:
-    runs-on: windows-latest
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: verify-core
+            os: windows-latest
+          - name: verify-linux
+            os: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: pwsh
     env:
       HINOMO_STRICT_TESTS: '1'
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Install Linux build and media packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libdbus-1-dev ffmpeg desktop-file-utils
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ffmpeg -version
+          ffprobe -version
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -56,9 +77,11 @@ jobs:
           python -c "import av, cv2, numpy, PIL, importlib.util; assert importlib.util.find_spec('kukkiri') is None"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (Test-Path Env:HINOMO_PROPAINTERX_DIR) { throw 'Unexpected ProPainterX source override' }
-          $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+          $name = $IsWindows ? 'python.exe' : 'python'
+          $python = (Get-Command $name -CommandType Application | Select-Object -First 1).Source
           "HINOMO_PYTHON=$python" >> $env:GITHUB_ENV
       - name: Ensure FFmpeg and FFprobe are on PATH
+        if: runner.os == 'Windows'
         run: |
           $tools = 'ffmpeg.exe', 'ffprobe.exe'
           $chocoBin = Join-Path $env:ChocolateyInstall 'bin'
@@ -211,6 +234,49 @@ jobs:
           path: |
             dist/release/HinomoStudio-v*-windows-x64-portable.zip
             dist/release/HinomoStudio-v*-windows-x64-portable.zip.sha256
+
+  verify-linux-archive:
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_portable_zip)
+    # The oldest supported image keeps the required glibc version low.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build and desktop packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libdbus-1-dev desktop-file-utils xvfb xauth
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+      - name: Build and verify the archive
+        run: scripts/package-linux.sh
+      - name: Start the packaged app and add its menu entry
+        run: |
+          mkdir "$RUNNER_TEMP/app"
+          tar -xzf dist/release/HinomoStudio-v*-linux-x64.tar.gz -C "$RUNNER_TEMP/app" --strip-components=1
+          export XDG_DATA_HOME="$RUNNER_TEMP/data"
+          "$RUNNER_TEMP/app/install-desktop-entry.sh"
+          desktop-file-validate "$XDG_DATA_HOME/applications/hinomo-desktop.desktop"
+          status=0
+          timeout 15 xvfb-run -a "$RUNNER_TEMP/app/hinomo-desktop" || status=$?
+          test "$status" -eq 124
+          test -f "$XDG_DATA_HOME/hinomo-studio/hinomo.sqlite"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hinomo-linux-x64
+          if-no-files-found: error
+          path: |
+            dist/release/HinomoStudio-v*-linux-x64.tar.gz
+            dist/release/HinomoStudio-v*-linux-x64.tar.gz.sha256
 
   verify-real-gpu:
     if: github.event_name == 'workflow_dispatch' && inputs.run_gpu_e2e
