@@ -12,8 +12,10 @@ from fractions import Fraction
 from pathlib import Path
 
 from upscale_output import EngineFailure, finish_frame, invalid as _invalid, parse_target, resolve_target
+from video_color import source_color
 
 CODECS = {".mkv": "ffv1", ".mp4": "libx264"}
+NVENC = "h264_nvenc"
 PRECISIONS = ("fp8", "bf16", "fp16")
 ATTENTIONS = ("sdpa", "flash_attn")
 COLOR_CORRECTIONS = ("lab", "none")
@@ -366,6 +368,32 @@ def _remove_partial(output, created):
         pass
 
 
+def configure_encoder(context, codec, size, time_base, color):
+    context.width, context.height = size
+    context.time_base = time_base
+    if codec == "ffv1":
+        context.pix_fmt = "bgr0"
+        context.options = {"level": "3", "slicecrc": "1"}
+    elif codec == NVENC:
+        context.pix_fmt = "nv12"
+        context.options = {"preset": "p4", "tune": "hq", "rc": "constqp", "qp": "14"}
+    else:
+        context.pix_fmt = "yuv420p"
+        context.options = {"crf": "14", "preset": "fast"}
+    color.describe(context)
+
+
+def nvenc_opens(av, size, time_base, color):
+    """NVENC limits the H.264 frame size, and the GPU may have no free encoder session."""
+    try:
+        context = av.CodecContext.create(NVENC, "w")
+        configure_encoder(context, NVENC, size, time_base, color)
+        context.open()
+    except (av.error.FFmpegError, ValueError):
+        return False
+    return True
+
+
 def encode_frames(session, engine_id, request, prepare, build):
     modules = load_modules()
     av, cv2, numpy = modules
@@ -391,6 +419,7 @@ def encode_frames(session, engine_id, request, prepare, build):
         if not in_width or not in_height:
             _invalid("source video dimensions are unknown")
         scale, output_size = resolve_target(request["target"], in_width, in_height)
+        color = source_color(stream.codec_context)
         rate = stream.average_rate or stream.guessed_rate
         if not rate:
             _invalid("source frame rate is unknown")
@@ -424,7 +453,7 @@ def encode_frames(session, engine_id, request, prepare, build):
             f"loading {engine_id} (batch={batch_size})",
         )
 
-        request = {**request, "scale": scale}
+        request = {**request, "scale": scale, "color": color}
         if request["dry_run"]:
             upscale_batch = build_dry_run_batch_upscaler(request, cv2, numpy)
         else:
@@ -440,18 +469,13 @@ def encode_frames(session, engine_id, request, prepare, build):
         except FileExistsError:
             _invalid("output path already exists")
         cleanup.callback(_remove_partial, output, os.fstat(destination.fileno()))
+        time_base = Fraction(rate.denominator, rate.numerator)
+        if codec == "libx264" and request.get("gpu_frames") and nvenc_opens(av, output_size, time_base, color):
+            codec = NVENC
         with destination, av.open(destination, "w") as sink:
             video = sink.add_stream(codec, rate=rate)
             context = video.codec_context
-            context.width, context.height = output_size
-            if codec == "ffv1":
-                context.pix_fmt = "bgr0"
-                context.options = {"level": "3", "slicecrc": "1"}
-            else:
-                context.pix_fmt = "yuv420p"
-                context.options = {"crf": "14", "preset": "fast"}
-            time_base = Fraction(rate.denominator, rate.numerator)
-            context.time_base = time_base
+            configure_encoder(context, codec, output_size, time_base, color)
 
             done = 0
             batch_idx = 0
@@ -471,8 +495,10 @@ def encode_frames(session, engine_id, request, prepare, build):
                 for upscaled in results:
                     if session.cancelled.is_set():
                         return False
-                    rgb = finish_frame(upscaled, output_size, cv2)
-                    frame = av.VideoFrame.from_ndarray(rgb, format="rgb24").reformat(format=context.pix_fmt)
+                    if upscaled.ndim == 2:  # NV12, already converted on the GPU
+                        frame = av.VideoFrame.from_ndarray(upscaled, format="nv12").reformat(format=context.pix_fmt)
+                    else:
+                        frame = color.from_rgb(av, finish_frame(upscaled, output_size, cv2), context)
                     frame.pts, frame.time_base = done, time_base
                     for packet in video.encode(frame):
                         sink.mux(packet)
@@ -487,7 +513,7 @@ def encode_frames(session, engine_id, request, prepare, build):
             for decoded in frames():
                 if session.cancelled.is_set():
                     return False
-                buffer.append(decoded.to_ndarray(format="rgb24")[:in_height, :in_width].copy())
+                buffer.append(color.to_rgb(decoded)[:in_height, :in_width].copy())
                 if len(buffer) >= batch_size:
                     if not flush_batch():
                         return False

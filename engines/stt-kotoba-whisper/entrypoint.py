@@ -6,6 +6,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk"))
 import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every native library)
 
+import ctypes  # noqa: E402
+import importlib.util  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
 import tempfile  # noqa: E402
@@ -227,6 +229,21 @@ def run_dry(session, request, av):
     return True
 
 
+def load_cublas():
+    """CTranslate2 opens cuBLAS by name on Linux, where the loader does not search Python packages."""
+    if sys.platform != "linux":
+        return
+    try:
+        spec = importlib.util.find_spec("nvidia.cublas")
+    except ModuleNotFoundError:
+        spec = None
+    if spec is None:
+        return  # A system-wide CUDA installation can still provide it.
+    for directory in spec.submodule_search_locations:
+        for name in ("libcublasLt.so.12", "libcublas.so.12"):
+            ctypes.CDLL(str(Path(directory) / "lib" / name), mode=ctypes.RTLD_GLOBAL)
+
+
 def run_faster_whisper(session, request, av, numpy):
     try:
         from faster_whisper import WhisperModel
@@ -236,6 +253,8 @@ def run_faster_whisper(session, request, av, numpy):
     duration_ms = probe_duration_ms(av, request["source"], request["clip_range"])
     session.progress(0, max(1, duration_ms), "loading model")
     try:
+        if request["device"] != "cpu":
+            load_cublas()
         model = WhisperModel(
             request["model_id"],
             device=request["device"],

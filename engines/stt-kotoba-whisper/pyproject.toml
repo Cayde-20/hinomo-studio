@@ -6,6 +6,7 @@ dependencies = [
     "faster-whisper>=1.1",
     "av>=14.0",
     "numpy>=2.0",
+    "nvidia-cublas-cu12>=12.4,<13; sys_platform == 'linux'",
 ]
 
 [tool.uv]

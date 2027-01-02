@@ -33,6 +33,7 @@ async fn background_children_have_no_console_window() {
 
 pub mod catalog;
 pub mod ffmpeg;
+mod file_lock;
 pub mod installer;
 pub mod keyring;
 pub mod persistence;
@@ -44,3 +45,5 @@ pub mod scheduler;
 pub mod supervisor;
 pub mod translate;
 pub mod updates;
+
+pub use file_lock::LockedFile;

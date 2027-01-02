@@ -43,8 +43,13 @@ export type MosaicEngineId =
 export type UpscaleEngineId =
   | "upscale-tspan"
   | "upscale-flashvsr-plus"
+  | "upscale-rtx-vsr"
   | "upscale-seedvr2-3b"
   | "upscale-seedvr2-7b";
+
+export type RtxVsrQuality =
+  | "low" | "medium" | "high" | "ultra"
+  | "highbitrate_low" | "highbitrate_medium" | "highbitrate_high" | "highbitrate_ultra";
 
 export type LtxStagedMode = "auto" | "single" | "staged";
 
@@ -103,6 +108,7 @@ export type VideoStageInput =
       sparse_ratio?: number;
       local_range?: number;
       color_fix?: boolean;
+      quality?: RtxVsrQuality;
       scale?: UpscaleFactor;
       output_size?: OutputSize;
       tile_size?: number;

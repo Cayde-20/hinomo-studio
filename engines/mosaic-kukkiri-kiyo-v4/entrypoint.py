@@ -18,6 +18,7 @@ import tempfile  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 from fractions import Fraction  # noqa: E402
+from video_color import source_color  # noqa: E402
 
 CODECS = {".mkv": "ffv1", ".mp4": "libx264"}
 NVDEC_SAFE_CODECS = frozenset({"h264", "hevc", "av1", "vp9"})
@@ -132,7 +133,7 @@ def estimate_total(container, stream, rate, clip_range):
     return 1
 
 
-def configure_video_stream(sink, codec, width, height, rate):
+def configure_video_stream(sink, codec, width, height, rate, color):
     video = sink.add_stream(codec, rate=rate)
     context = video.codec_context
     context.width, context.height = width, height
@@ -142,6 +143,7 @@ def configure_video_stream(sink, codec, width, height, rate):
     else:
         context.pix_fmt = "yuv420p"
         context.options = {"crf": "14", "preset": "fast"}
+    color.describe(context)
     time_base = Fraction(rate.denominator, rate.numerator)
     context.time_base = time_base
     return video, context, time_base
@@ -166,6 +168,7 @@ def run_dry_restore(session, request, modules):
             _invalid("source media has no video stream")
         stream = source.streams.video[0]
         stream.codec_context.thread_type = "AUTO"
+        color = source_color(stream.codec_context)
         rate = stream.average_rate or stream.guessed_rate
         if not rate:
             _invalid("source frame rate is unknown")
@@ -180,7 +183,7 @@ def run_dry_restore(session, request, modules):
 
         output.parent.mkdir(parents=True, exist_ok=True)
         with av.open(str(output), "w") as sink:
-            video, context, time_base = configure_video_stream(sink, codec, width, height, rate)
+            video, context, time_base = configure_video_stream(sink, codec, width, height, rate, color)
             done, last_report = 0, 0.0
             for decoded in source.decode(stream):
                 moment = decoded.time if decoded.time is not None else start_seconds
@@ -190,11 +193,11 @@ def run_dry_restore(session, request, modules):
                     break
                 if session.cancelled.is_set():
                     return False
-                pixels = decoded.to_ndarray(format="rgb24")[:height, :width]
+                pixels = color.to_rgb(decoded)[:height, :width]
                 restored = cv2.bilateralFilter(
                     numpy.ascontiguousarray(pixels), diameter, sigma_color, sigma_space
                 )
-                frame = av.VideoFrame.from_ndarray(restored, format="rgb24").reformat(format=context.pix_fmt)
+                frame = color.from_rgb(av, restored, context)
                 frame.pts, frame.time_base = done, time_base
                 for packet in video.encode(frame):
                     sink.mux(packet)
@@ -241,6 +244,7 @@ def _prepare_nvdec_input(session, source_path, destination, clip_range, av):
             _invalid("source media has no video stream")
         stream = source.streams.video[0]
         stream.codec_context.thread_type = "AUTO"
+        color = source_color(stream.codec_context)
         rate = stream.average_rate or stream.guessed_rate
         if not rate:
             _invalid("source frame rate is unknown")
@@ -255,6 +259,7 @@ def _prepare_nvdec_input(session, source_path, destination, clip_range, av):
             context.width, context.height = width, height
             context.pix_fmt = "yuv420p"
             context.options = {"crf": "12", "preset": "fast"}
+            color.describe(context)
             time_base = Fraction(rate.denominator, rate.numerator)
             context.time_base = time_base
 
@@ -267,8 +272,8 @@ def _prepare_nvdec_input(session, source_path, destination, clip_range, av):
                     break
                 if session.cancelled.is_set():
                     return False
-                pixels = decoded.to_ndarray(format="rgb24")[:height, :width]
-                frame = av.VideoFrame.from_ndarray(pixels, format="rgb24").reformat(format="yuv420p")
+                pixels = color.to_rgb(decoded)[:height, :width]
+                frame = color.from_rgb(av, pixels, context)
                 frame.pts, frame.time_base = done, time_base
                 for packet in video.encode(frame):
                     sink.mux(packet)
@@ -310,6 +315,7 @@ def _transcode_result(session, restored_path, output_path, av):
             raise EngineFailure("ENGINE_CRASH", "kukkiri output has no video stream")
         stream = source.streams.video[0]
         stream.codec_context.thread_type = "AUTO"
+        color = source_color(stream.codec_context)
         rate = stream.average_rate or stream.guessed_rate or Fraction(24, 1)
         total = estimate_total(source, stream, rate, None)
         width, height = stream.codec_context.width, stream.codec_context.height
@@ -318,13 +324,13 @@ def _transcode_result(session, restored_path, output_path, av):
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         with av.open(str(output_path), "w") as sink:
-            video, context, time_base = configure_video_stream(sink, codec, width, height, rate)
+            video, context, time_base = configure_video_stream(sink, codec, width, height, rate, color)
             done, last_report = 0, 0.0
             for decoded in source.decode(stream):
                 if session.cancelled.is_set():
                     return False
-                pixels = decoded.to_ndarray(format="rgb24")[:height, :width]
-                frame = av.VideoFrame.from_ndarray(pixels, format="rgb24").reformat(format=context.pix_fmt)
+                pixels = color.to_rgb(decoded)[:height, :width]
+                frame = color.from_rgb(av, pixels, context)
                 frame.pts, frame.time_base = done, time_base
                 for packet in video.encode(frame):
                     sink.mux(packet)

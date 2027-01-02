@@ -60,6 +60,12 @@ pub struct MediaInfo {
     pub video_duration_ms: Option<u64>,
     pub video_codec: String,
     pub pix_fmt: Option<String>,
+    #[serde(default)]
+    pub color_space: Option<String>,
+    #[serde(default)]
+    pub color_primaries: Option<String>,
+    #[serde(default)]
+    pub color_transfer: Option<String>,
     pub format_name: Option<String>,
     pub major_brand: Option<String>,
     pub audio_codecs: Vec<String>,
@@ -74,7 +80,91 @@ pub fn is_mp4_copy_compatible_audio_codec(codec: &str) -> bool {
     )
 }
 
+/// Color names that the FFmpeg filters below accept. Anything else counts as undeclared.
+const COLOR_SPACES: [&str; 7] = [
+    "bt709",
+    "fcc",
+    "bt470bg",
+    "smpte170m",
+    "smpte240m",
+    "bt2020nc",
+    "bt2020c",
+];
+const COLOR_PRIMARIES: [&str; 8] = [
+    "bt709",
+    "bt470m",
+    "bt470bg",
+    "smpte170m",
+    "smpte240m",
+    "bt2020",
+    "smpte431",
+    "smpte432",
+];
+const COLOR_TRANSFERS: [&str; 12] = [
+    "bt709",
+    "bt470m",
+    "bt470bg",
+    "smpte170m",
+    "smpte240m",
+    "linear",
+    "iec61966-2-1",
+    "iec61966-2-4",
+    "bt2020-10",
+    "bt2020-12",
+    "smpte2084",
+    "arib-std-b67",
+];
+
+fn known<'a>(name: &'a Option<String>, names: &[&str]) -> Option<&'a str> {
+    name.as_deref().filter(|name| names.contains(name))
+}
+
 impl MediaInfo {
+    pub fn is_rgb(&self) -> bool {
+        self.pix_fmt.as_deref().is_some_and(|format| {
+            ["rgb", "bgr", "gbr", "argb", "abgr", "0rgb", "0bgr"]
+                .iter()
+                .any(|prefix| format.starts_with(prefix))
+        })
+    }
+
+    /// The YUV matrix to read this video with, when FFmpeg would choose another one than players.
+    pub fn undeclared_matrix(&self) -> Option<&'static str> {
+        (!self.is_rgb() && known(&self.color_space, &COLOR_SPACES).is_none() && self.is_hd())
+            .then_some("bt709")
+    }
+
+    fn is_hd(&self) -> bool {
+        self.width >= 1280 || self.height > 576
+    }
+
+    /// The FFmpeg filter that writes RGB frames made from this source as YUV with its colors.
+    /// An undeclared color space is the one that players use for the frame size;
+    /// `source_color` in engines/sdk/video_color.py follows the same rule.
+    pub fn rgb_to_yuv_filter(&self) -> String {
+        let color_space = match known(&self.color_space, &COLOR_SPACES) {
+            Some(name) => name,
+            None if self.is_rgb() || self.is_hd() => "bt709",
+            None => "smpte170m",
+        };
+        let matrix = match color_space {
+            "bt470bg" | "smpte170m" => "bt601",
+            "bt2020nc" | "bt2020c" => "bt2020",
+            name => name,
+        };
+        let mut filter = format!(
+            "scale=out_color_matrix={matrix}:out_range=tv,format=yuv420p,\
+             setparams=range=tv:colorspace={color_space}"
+        );
+        if let Some(name) = known(&self.color_primaries, &COLOR_PRIMARIES) {
+            filter.push_str(&format!(":color_primaries={name}"));
+        }
+        if let Some(name) = known(&self.color_transfer, &COLOR_TRANSFERS) {
+            filter.push_str(&format!(":color_trc={name}"));
+        }
+        filter
+    }
+
     pub fn audio_mp4_copy_compatible(&self) -> bool {
         self.audio_codecs
             .iter()
@@ -206,6 +296,9 @@ struct ProbeStream {
     codec_type: String,
     codec_name: Option<String>,
     pix_fmt: Option<String>,
+    color_space: Option<String>,
+    color_primaries: Option<String>,
+    color_transfer: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     avg_frame_rate: Option<String>,
@@ -309,6 +402,9 @@ pub fn parse_ffprobe(json: &[u8]) -> Result<MediaInfo, MediaError> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     let pix_fmt = video.pix_fmt.clone();
+    let color_space = video.color_space.clone();
+    let color_primaries = video.color_primaries.clone();
+    let color_transfer = video.color_transfer.clone();
     let video_duration_ms = video_seconds.map(|s| (s * 1000.0).round() as u64);
     let subtitle_codecs = response
         .streams
@@ -324,6 +420,9 @@ pub fn parse_ffprobe(json: &[u8]) -> Result<MediaInfo, MediaError> {
         video_duration_ms,
         video_codec,
         pix_fmt,
+        color_space,
+        color_primaries,
+        color_transfer,
         major_brand: response
             .format
             .as_ref()
@@ -504,9 +603,12 @@ impl MediaTools {
     }
 
     pub fn decode_scan_command(&self, path: &Path) -> MediaCommand {
+        // ffprobe decodes on one thread by default, too slow for large FFV1 frames.
         let mut args = strings([
             "-v",
             "error",
+            "-threads",
+            "0",
             "-err_detect",
             "explode",
             "-select_streams",
@@ -541,6 +643,9 @@ impl MediaTools {
             "0:v:0",
             "-fps_mode",
             "passthrough",
+            // FFmpeg 6 rounds to the frame rate by default and warns about valid files.
+            "-enc_time_base",
+            "1:1000000",
             "-progress",
             "pipe:1",
             "-nostats",
@@ -620,6 +725,7 @@ impl MediaTools {
         &self,
         source: &Path,
         seek_ms: u64,
+        matrix: Option<&str>,
     ) -> Result<MediaCommand, MediaError> {
         if source.as_os_str().is_empty() {
             return Err(MediaError::InvalidDestination);
@@ -630,6 +736,9 @@ impl MediaTools {
         }
         args.push("-i".into());
         args.push(source.as_os_str().into());
+        if let Some(matrix) = matrix {
+            args.extend(strings(["-vf", &format!("scale=in_color_matrix={matrix}")]));
+        }
         args.extend(strings([
             "-frames:v",
             "1",
@@ -650,8 +759,13 @@ impl MediaTools {
         source: &Path,
         timestamp_ms: u64,
     ) -> Result<Vec<u8>, MediaError> {
+        let matrix = self
+            .probe(source)
+            .ok()
+            .and_then(|info| info.undeclared_matrix());
         let run = |seek_ms| -> Result<Vec<u8>, MediaError> {
-            Ok(self.frame_png_command(source, seek_ms)?.output()?.stdout)
+            let command = self.frame_png_command(source, seek_ms, matrix)?;
+            Ok(command.output()?.stdout)
         };
         let bytes = run(timestamp_ms)?;
         let bytes = if bytes.is_empty() && timestamp_ms > 0 {
@@ -793,6 +907,7 @@ impl MediaTools {
             subtitle_language,
             destination,
             Some(codec),
+            None,
             true,
         )
     }
@@ -814,10 +929,12 @@ impl MediaTools {
             subtitle_language,
             destination,
             None,
+            None,
             true,
         )
     }
 
+    /// `video_filter` only applies when `codec` is set, because copied video is not decoded.
     #[allow(clippy::too_many_arguments)]
     pub fn final_mux_with_audio_mode(
         &self,
@@ -828,6 +945,7 @@ impl MediaTools {
         subtitle_language: Option<&str>,
         destination: &Path,
         codec: Option<NvencCodec>,
+        video_filter: Option<&str>,
         audio_copy: bool,
     ) -> Result<MediaCommand, MediaError> {
         if video_source == destination
@@ -870,6 +988,9 @@ impl MediaTools {
         }
         args.extend(strings(["-map", "0:v:0", "-map", "1:a?"]));
         if let Some(codec) = codec {
+            if let Some(filter) = video_filter {
+                args.extend(strings(["-vf", filter]));
+            }
             args.extend(codec.encoding_args());
             args.extend(strings(["-pix_fmt", "yuv420p"]));
         } else {
@@ -1431,6 +1552,7 @@ mod tests {
                         Some("ko"),
                         Path::new(dest),
                         codec,
+                        None,
                         copy,
                     )
                     .unwrap();

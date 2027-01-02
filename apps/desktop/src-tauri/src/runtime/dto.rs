@@ -173,6 +173,8 @@ pub enum VideoStageInput {
         local_range: Option<u32>,
         #[serde(default)]
         color_fix: Option<bool>,
+        #[serde(default)]
+        quality: Option<String>,
         #[serde(default = "default_tspan_engine_id")]
         engine_id: String,
         #[serde(default)]

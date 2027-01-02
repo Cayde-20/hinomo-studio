@@ -339,6 +339,7 @@ fn existing_weights(engine_id: &str, root: &Path, view: Option<&PathView>) -> We
                 return status;
             }
         }
+        "upscale-rtx-vsr" => return unknown_weights("Included in the nvidia-vfx package"),
         _ => {
             return unknown_weights("Engine-managed weights or external SDK; readiness unverified")
         }

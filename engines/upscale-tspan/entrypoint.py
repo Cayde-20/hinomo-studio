@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk"))
 import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every native library)
 from upscale_output import EngineFailure, finish_frame, invalid as _invalid, parse_target, resolve_target
+from video_color import source_color
 
 import hashlib  # noqa: E402
 import json  # noqa: E402
@@ -356,6 +357,7 @@ def encode_frames(session, request, modules, upscaler_factory):
         if not in_width or not in_height:
             _invalid("source video dimensions are unknown")
         scale, output_size = resolve_target(request["target"], in_width, in_height)
+        color = source_color(stream.codec_context)
         rate = stream.average_rate or stream.guessed_rate
         if not rate:
             _invalid("source frame rate is unknown")
@@ -404,6 +406,7 @@ def encode_frames(session, request, modules, upscaler_factory):
             else:
                 context.pix_fmt = "yuv420p"
                 context.options = {"crf": "14", "preset": "fast"}
+            color.describe(context)
             time_base = Fraction(rate.denominator, rate.numerator)
             context.time_base = time_base
 
@@ -411,12 +414,12 @@ def encode_frames(session, request, modules, upscaler_factory):
             for decoded in chain((first,), remaining):
                 if session.cancelled.is_set():
                     return False
-                pixels = decoded.to_ndarray(format="rgb24")[:in_height, :in_width]
+                pixels = color.to_rgb(decoded)[:in_height, :in_width]
                 upscaled = upscale(pixels, session)
                 if upscaled is None or session.cancelled.is_set():
                     return False
                 upscaled = finish_frame(upscaled, output_size, cv2)
-                frame = av.VideoFrame.from_ndarray(upscaled, format="rgb24").reformat(format=context.pix_fmt)
+                frame = color.from_rgb(av, upscaled, context)
                 frame.pts, frame.time_base = done, time_base
                 for packet in video.encode(frame):
                     sink.mux(packet)

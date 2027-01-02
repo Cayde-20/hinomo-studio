@@ -5,9 +5,9 @@ use hinomo_runtime::pipeline::{
     validate_mask_regions, MosaicKukkiriLtxParams, MosaicKukkiriParams, UpscaleSeedVr2Params,
     UpscaleTspanParams, VideoStageSpec, WatermarkDiffuEraserParams,
     MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, MOSAIC_KUKKIRI_LTX_ENGINE_ID,
-    UPSCALE_FLASHVSR_PLUS_ENGINE_ID, UPSCALE_SEEDVR2_3B_ENGINE_ID, UPSCALE_SEEDVR2_7B_ENGINE_ID,
-    UPSCALE_TSPAN_ENGINE_ID, WATERMARK_DIFFUERASER_ENGINE_ID, WATERMARK_LAMA_ENGINE_ID,
-    WATERMARK_PROPAINTERX_ENGINE_ID,
+    UPSCALE_FLASHVSR_PLUS_ENGINE_ID, UPSCALE_RTX_VSR_ENGINE_ID, UPSCALE_SEEDVR2_3B_ENGINE_ID,
+    UPSCALE_SEEDVR2_7B_ENGINE_ID, UPSCALE_TSPAN_ENGINE_ID, WATERMARK_DIFFUERASER_ENGINE_ID,
+    WATERMARK_LAMA_ENGINE_ID, WATERMARK_PROPAINTERX_ENGINE_ID,
 };
 use std::path::PathBuf;
 
@@ -410,6 +410,7 @@ impl AppRuntime {
                     sparse_ratio,
                     local_range,
                     color_fix,
+                    quality,
                     engine_id,
                     scale,
                     output_size,
@@ -439,6 +440,22 @@ impl AppRuntime {
                             "local_range": local_range,
                             "color_fix": color_fix,
                             "model_path": model_path,
+                            "dry_run_upscale": dry_run_upscale,
+                        }));
+                        order.push(Stage::Upscaling);
+                        specs.push(VideoStageSpec::custom(
+                            Stage::Upscaling,
+                            engine_id,
+                            command,
+                            params,
+                        ));
+                    }
+                    UPSCALE_RTX_VSR_ENGINE_ID => {
+                        let command = self.resolve_engine_command(&engine_id)?;
+                        let params = non_null_params(serde_json::json!({
+                            "scale": scale,
+                            "output_size": output_size,
+                            "quality": quality,
                             "dry_run_upscale": dry_run_upscale,
                         }));
                         order.push(Stage::Upscaling);

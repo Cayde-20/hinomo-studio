@@ -145,6 +145,103 @@ fn ffv1_checkpoint_and_nvenc_output_preserve_the_audio_packets() {
 }
 
 #[test]
+fn rgb_checkpoints_return_to_the_colors_of_the_source() {
+    if !roundtrip_available() {
+        return;
+    }
+    let dir = TestDirectory::new();
+    let tools = MediaTools::default();
+    let ffmpeg = |before: &[&str], input: &Path, after: &[&str]| {
+        let output = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-n"])
+            .args(before)
+            .arg("-i")
+            .arg(input)
+            .args(after)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        output.stdout
+    };
+    let raw = |path: &Path, format: &str, filter: &str| {
+        let output = ["-vf", filter, "-pix_fmt", format, "-f", "rawvideo", "-"];
+        ffmpeg(&[], path, &output)
+    };
+    let close = |left: &[u8], right: &[u8]| {
+        assert_eq!(left.len(), right.len());
+        let difference = left.iter().zip(right).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(difference.unwrap() <= 3, "{difference:?}");
+    };
+    // Size, matrix of the values, declared color space and the expected declaration of the result.
+    for (size, matrix, declared, expected) in [
+        ("320x240", "bt709", "bt709", "bt709"),
+        ("320x240", "bt2020", "bt2020nc", "bt2020nc"),
+        ("320x240", "bt601", "unknown", "smpte170m"),
+        ("1280x720", "bt601", "smpte170m", "smpte170m"),
+        ("1280x720", "bt709", "unknown", "bt709"),
+    ] {
+        let path = |kind: &str| dir.0.join(format!("{size}-{matrix}-{declared}-{kind}.mkv"));
+        let (source, checkpoint, result) = (path("source"), path("rgb"), path("result"));
+        // A muted orange: its value is different in every matrix and stays inside all of them.
+        let color = format!("color=c=0xC89678:s={size}:r=5:d=0.4,format=gbrp");
+        let filter = format!(
+            "scale=out_color_matrix={matrix}:out_range=tv,format=yuv420p,\
+             setparams=range=tv:colorspace={declared}:color_primaries=bt709:color_trc=smpte170m"
+        );
+        let lavfi = ["-f", "lavfi"];
+        let source_name = source.to_str().unwrap();
+        ffmpeg(
+            &lavfi,
+            Path::new(&color),
+            &["-vf", &filter, "-c:v", "ffv1", source_name],
+        );
+        let info = tools.probe(&source).unwrap();
+        assert_eq!(
+            info.undeclared_matrix().is_some(),
+            expected == "bt709" && declared == "unknown"
+        );
+
+        let read = format!("scale=in_color_matrix={matrix}");
+        let checkpoint_name = checkpoint.to_str().unwrap();
+        let rgb = [
+            "-vf",
+            &read,
+            "-pix_fmt",
+            "bgr0",
+            "-c:v",
+            "ffv1",
+            checkpoint_name,
+        ];
+        ffmpeg(&[], &source, &rgb);
+        assert!(tools.probe(&checkpoint).unwrap().is_rgb());
+
+        let write = info.rgb_to_yuv_filter();
+        let result_name = result.to_str().unwrap();
+        ffmpeg(
+            &[],
+            &checkpoint,
+            &["-vf", &write, "-c:v", "ffv1", result_name],
+        );
+        let written = tools.probe(&result).unwrap();
+        assert_eq!(written.color_space.as_deref(), Some(expected));
+        assert_eq!(written.color_primaries.as_deref(), Some("bt709"));
+        assert_eq!(written.color_transfer.as_deref(), Some("smpte170m"));
+        close(
+            &raw(&source, "yuv420p", "null"),
+            &raw(&result, "yuv420p", "null"),
+        );
+
+        // The preview image shows the same colors for the source and for the checkpoint.
+        let image = dir.0.join(format!("{size}-{matrix}-{declared}.png"));
+        fs::write(&image, tools.extract_frame_png(&source, 0).unwrap()).unwrap();
+        let first = "select=eq(n\\,0)";
+        let shown = raw(&image, "rgb24", "null");
+        close(&shown, &raw(&checkpoint, "rgb24", first)[..shown.len()]);
+    }
+}
+
+#[test]
 fn probe_frame_extraction_and_clip_range_audio_mux_work_end_to_end() {
     if !roundtrip_available() {
         return;

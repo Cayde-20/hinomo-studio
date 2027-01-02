@@ -21,6 +21,7 @@ from itertools import islice
 
 import seedvr2_runner as sdk
 import watermark_detect as wm
+from video_color import source_color
 from watermark_detect import EngineFailure, require
 
 WEIGHTS = sdk.WEIGHT_SETS["watermark-propainterx"]
@@ -183,7 +184,7 @@ def inpaint(session, batch, p, model, directory):
             np.copyto(rgb[roi], result[:height, :width, ::-1], where=mask[roi][..., None] != 0)
 
 
-def masked_frames(session, source, stream, clip, p, detector):
+def masked_frames(session, source, stream, color, clip, p, detector):
     cfg = p["cfg"]
     interval = cfg["sample_interval_frames"] if cfg["enabled"] else 1
     pending = []
@@ -206,7 +207,7 @@ def masked_frames(session, source, stream, clip, p, detector):
                 continue
             if ms >= clip["end_ms"]:
                 break
-        rgb = frame.to_ndarray(format="rgb24").copy()
+        rgb = color.to_rgb(frame).copy()
         if index % interval == 0:
             current = wm.select(detector(index, rgb), cfg, p["zones"])
             yield from flush(current)
@@ -233,6 +234,7 @@ def encode(session, path, output, clip, p, model, detector):
     with source:
         require(source.streams.video, "video stream")
         stream = source.streams.video[0]
+        color = source_color(stream.codec_context)
         rate = stream.average_rate or stream.guessed_rate
         require(rate and rate > 0, "frame rate")
         duration = (clip["end_ms"]-clip["start_ms"])/1000 if clip else (source.duration or 0)/1e6
@@ -253,14 +255,15 @@ def encode(session, path, output, clip, p, model, detector):
                 context.pix_fmt = "yuv420p"
                 context.options = {"crf": "14", "preset": "fast"}
             context.width, context.height = width, height
+            color.describe(context)
             video.time_base = Fraction(1, rate)
-            frames = masked_frames(session, source, stream, clip, p, detector)
+            frames = masked_frames(session, source, stream, color, clip, p, detector)
             done = 0
             while batch := list(islice(frames, p["subvideo_length"])):
                 inpaint(session, batch, p, model, output.parent)
                 for rgb, _ in batch:
                     check_cancel(session)
-                    frame = av.VideoFrame.from_ndarray(rgb[:height, :width], format="rgb24")
+                    frame = color.from_rgb(av, rgb[:height, :width], context)
                     frame.pts, frame.time_base = done, Fraction(1, rate)
                     for packet in video.encode(frame):
                         sink.mux(packet)

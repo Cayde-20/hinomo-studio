@@ -54,7 +54,7 @@ The Figtree Project Authors hold the copyright to the Figtree fonts included in 
 
 ## Optional Engines and Models
 
-Hinomo Studio provides its own execution adapters for 11 of the 13 catalog entries. After the user selects an engine and accepts its terms, the installer sets up the engine’s dependencies in an isolated Python environment. Hinomo Studio downloads model weights as needed when the user installs or runs the selected feature. The terms below apply to external code and models. The ZIP excludes model weights and the NVIDIA RTX Video SDK.
+Hinomo Studio provides its own execution adapters for 12 of the 14 catalog entries. After the user selects an engine and accepts its terms, the installer sets up the engine’s dependencies in an isolated Python environment. Hinomo Studio downloads model weights as needed when the user installs or runs the selected feature. The terms below apply to external code and models. The ZIP excludes model weights, `nvidia-vfx` and the NVIDIA RTX Video SDK.
 
 | Engine | Upstream projects and terms of use |
 |---|---|
@@ -67,8 +67,9 @@ Hinomo Studio provides its own execution adapters for 11 of the 13 catalog entri
 | TSPAN | [spandrel](https://github.com/chaiNNer-org/spandrel) uses MIT. The default 2× and 4× weights are listed under Apache-2.0. |
 | FlashVSR+ | [OpenImagingLab/FlashVSR_Plus](https://github.com/OpenImagingLab/FlashVSR_Plus) uses Apache-2.0. The [weights](https://huggingface.co/ruchangyao/FlashVSR_plus) come from a separate model repository. |
 | SeedVR2 3B FP8, 7B | The [NumZ runner](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler) uses Apache-2.0. The [NumZ](https://huggingface.co/numz/SeedVR2_comfyUI) weights and the [AInVFX](https://huggingface.co/AInVFX/SeedVR2_comfyUI) weights for 7B FP8 are subject to their respective model terms. |
+| NVIDIA RTX VSR | [nvidia-vfx](https://pypi.org/project/nvidia-vfx/) 0.2.1.0 is NVIDIA proprietary software. The installer downloads it from NVIDIA's package index after the user accepts the NVIDIA Software License Agreement; the package includes the license files. |
 | NVIDIA RTX Video SDK | Windows BYOB. Users obtain NVIDIA's proprietary SDK separately and register its local installation path. |
-| Kotoba-Whisper | [faster-whisper](https://github.com/SYSTRAN/faster-whisper) uses MIT. Separate terms apply to the [Kotoba-Whisper v2.0](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0-faster) model. |
+| Kotoba-Whisper | [faster-whisper](https://github.com/SYSTRAN/faster-whisper) uses MIT. Separate terms apply to the [Kotoba-Whisper v2.0](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0-faster) model. On Linux the installer also downloads [nvidia-cublas-cu12](https://pypi.org/project/nvidia-cublas-cu12/), which is NVIDIA proprietary software. |
 | WhisperX | [WhisperX](https://github.com/m-bain/whisperX) uses BSD-2-Clause. The default `large-v3` model and the voice activity detection model each have their own terms. |
 
 ProPainterX supports automatic detection with [Florence-2-base](https://huggingface.co/microsoft/Florence-2-base) and optical character recognition (OCR). The project's M5 notice lists Florence-2 under MIT. The code and detection weights for RapidOCR ONNX Runtime and optional EasyOCR are subject to each project's terms. FFmpeg, NVIDIA drivers, CUDA components, and `uv` are part of the external runtime environment or are installed on demand.
