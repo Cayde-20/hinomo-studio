@@ -273,8 +273,7 @@ impl ValidatedArtifact {
         cancel: &CancellationToken,
     ) -> io::Result<std::process::Output> {
         let budget = video_check_budget(info);
-        let mut child = crate::background_command(command.program);
-        child.args(command.args).kill_on_drop(true);
+        let mut child = check_command(command);
         tokio::select! {
             _ = cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
             output = time::timeout(budget, child.output()) => output
@@ -296,15 +295,9 @@ impl ValidatedArtifact {
         timeout: Duration,
     ) -> io::Result<hinomo_media::MediaInfo> {
         let probe = tools.probe_command(path);
-        let output = time::timeout(
-            timeout,
-            crate::background_command(probe.program)
-                .args(probe.args)
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "artifact probe timed out"))??;
+        let output = time::timeout(timeout, check_command(probe).output())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "artifact probe timed out"))??;
         if !output.status.success() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -902,6 +895,29 @@ impl ProcessTree {
     }
 }
 
+/// `kill_on_drop` does not run when the app exits, so Linux ends the check with the app.
+/// The signal follows the thread that starts the check: call this from async tasks, whose
+/// worker threads live as long as the app, and not from `spawn_blocking`.
+fn check_command(command: hinomo_media::MediaCommand) -> tokio::process::Command {
+    let mut child = crate::background_command(command.program);
+    child.args(command.args).kill_on_drop(true);
+    #[cfg(target_os = "linux")]
+    {
+        let app = std::process::id();
+        unsafe {
+            child.pre_exec(move || {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                // The app may have ended before the signal was set.
+                if libc::getppid() as u32 != app {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(())
+            });
+        }
+    }
+    child
+}
+
 pub(crate) async fn preview_output(
     command: hinomo_media::MediaCommand,
     cancel: &CancellationToken,
@@ -1236,6 +1252,66 @@ mod tests {
         // A 20-core processor needs about 412 seconds for this one.
         assert!(budget(3840, 2160, 60, 182.0) > 4000);
         assert_eq!(budget(u32::MAX, u32::MAX, u32::MAX, 1e9), 86400);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn video_checks_end_when_the_app_is_killed() {
+        use std::time::{Duration, Instant};
+        const CHILD: &str = "HINOMO_CHECK_TEST_PID_FILE";
+        if let Some(pid_file) = std::env::var_os(CHILD) {
+            let command = hinomo_media::MediaCommand {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r#"echo $$ > "$0.new" && mv "$0.new" "$0" && exec sleep 60"#.into(),
+                    pid_file,
+                ],
+            };
+            let info = hinomo_media::parse_ffprobe(
+                br#"{"streams":[{"codec_type":"video","codec_name":"h264","width":640,"height":360,"avg_frame_rate":"30/1"}],"format":{"duration":"60"}}"#,
+            )
+            .unwrap();
+            let _ = tokio::runtime::Runtime::new().unwrap().block_on(
+                super::ValidatedArtifact::run_video_check(command, &info, &Default::default()),
+            );
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = root.path().join("pid");
+        let mut app = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "supervisor::tests::video_checks_end_when_the_app_is_killed",
+            ])
+            .env(CHILD, &pid_file)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let wait = |done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            done()
+        };
+        let started = wait(&|| pid_file.exists());
+        app.kill().unwrap();
+        app.wait().unwrap();
+        assert!(started, "the check did not start");
+        let check: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let ended = wait(&|| {
+            std::fs::read_to_string(format!("/proc/{check}/stat"))
+                .map_or(true, |stat| stat.contains(") Z "))
+        });
+        if !ended {
+            unsafe { libc::kill(check, libc::SIGKILL) };
+        }
+        assert!(ended, "the check kept running without the app");
     }
 
     #[test]
