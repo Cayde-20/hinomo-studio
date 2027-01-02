@@ -1128,13 +1128,18 @@ fn edit_list_discard_packets_are_valid_but_missing_fragments_are_not() {
         .unwrap()
         .success());
     let tools = MediaTools::default();
-    let counts: serde_json::Value =
-        serde_json::from_slice(&tools.decode_scan_command(&edited).output().unwrap().stdout)
-            .unwrap();
-    let video = &counts["streams"][0];
-    assert_eq!(video["nb_frames"], "240");
-    assert_eq!(video["nb_read_packets"], "240");
-    assert_eq!(video["nb_read_frames"], "228");
+    let probed = tools.probe(&edited).unwrap();
+    assert_eq!(probed.video_frames, Some(240));
+    let decoded = tools.strict_decode_command(&edited).output().unwrap();
+    assert!(String::from_utf8_lossy(&decoded.stdout).contains("frame=228\n"));
+    assert!(!probed.has_all_frames(&decoded).unwrap());
+    let packets = tools.packet_count_command(&edited).output().unwrap();
+    probed.validate_packets(&packets).unwrap();
+    let longer = hinomo_media::MediaInfo {
+        video_frames: Some(241),
+        ..probed
+    };
+    assert!(longer.validate_packets(&packets).is_err());
     let info = tools
         .verify_artifact(
             &edited,

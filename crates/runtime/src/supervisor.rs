@@ -258,9 +258,11 @@ impl ValidatedArtifact {
             expectation.validate(&info).map_err(io::Error::other)?;
         }
         let run = |command| Self::run_video_check(command, &info, cancel);
-        let output = run(tools.decode_scan_command(&self.path)).await?;
-        info.validate_decode(&output).map_err(io::Error::other)?;
         let decoded = run(tools.strict_decode_command(&self.path)).await?;
+        if !info.has_all_frames(&decoded).map_err(io::Error::other)? {
+            let packets = run(tools.packet_count_command(&self.path)).await?;
+            info.validate_packets(&packets).map_err(io::Error::other)?;
+        }
         expectation
             .validate_presentation(&info, &decoded)
             .map_err(io::Error::other)?;
@@ -1222,6 +1224,7 @@ mod tests {
                 },
                 duration_seconds,
                 video_duration_ms: None,
+                video_frames: None,
                 video_codec: "ffv1".into(),
                 pix_fmt: None,
                 format_name: None,
