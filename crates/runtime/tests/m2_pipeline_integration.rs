@@ -188,9 +188,14 @@ async fn lama_ffv1_to_nvenc_with_clip_range_audio_and_private_mode() {
     assert_eq!(count_subdirs(&private_root), 0);
 
     let mut phases = Vec::new();
+    let mut encoding_moved = false;
     while let Ok(update) = progress_rx.try_recv() {
+        encoding_moved |= update.phase == "final_encode"
+            && update.completed > 0
+            && update.completed < update.total;
         phases.push(update.phase);
     }
+    assert!(encoding_moved);
     assert!(phases.contains(&"stage".to_string()));
     assert!(phases.contains(&"final_encode".to_string()));
 

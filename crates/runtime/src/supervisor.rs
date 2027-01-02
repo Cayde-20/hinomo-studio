@@ -193,6 +193,19 @@ impl Default for SupervisorConfig {
     }
 }
 
+/// Longest time a full decode may take. Decoding time follows the number of pixels,
+/// so the duration alone is too short for 4K video with a high frame rate.
+fn video_check_budget(info: &hinomo_media::MediaInfo) -> Duration {
+    // One slow processor core decodes lossless FFV1 at about this rate.
+    const PIXELS_PER_SECOND: f64 = 20_000_000.0;
+    let frame_rate =
+        f64::from(info.frame_rate.numerator) / f64::from(info.frame_rate.denominator.max(1));
+    let pixels =
+        info.duration_seconds * frame_rate * f64::from(info.width) * f64::from(info.height);
+    let seconds = (info.duration_seconds * 2.0).max(pixels / PIXELS_PER_SECOND);
+    Duration::from_secs_f64(seconds.clamp(30.0, 86400.0))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedArtifact {
     path: PathBuf,
@@ -244,7 +257,7 @@ impl ValidatedArtifact {
         if !info.needs_video_duration_scan() {
             expectation.validate(&info).map_err(io::Error::other)?;
         }
-        let run = |command| Self::run_video_check(command, info.duration_seconds, cancel);
+        let run = |command| Self::run_video_check(command, &info, cancel);
         let output = run(tools.decode_scan_command(&self.path)).await?;
         info.validate_decode(&output).map_err(io::Error::other)?;
         let decoded = run(tools.strict_decode_command(&self.path)).await?;
@@ -256,12 +269,11 @@ impl ValidatedArtifact {
 
     pub(crate) async fn run_video_check(
         command: hinomo_media::MediaCommand,
-        duration_seconds: f64,
+        info: &hinomo_media::MediaInfo,
         cancel: &CancellationToken,
     ) -> io::Result<std::process::Output> {
-        let budget = Duration::from_secs_f64((duration_seconds * 2.0).clamp(30.0, 86400.0));
-        let mut child = crate::background_command(command.program);
-        child.args(command.args).kill_on_drop(true);
+        let budget = video_check_budget(info);
+        let mut child = check_command(command);
         tokio::select! {
             _ = cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
             output = time::timeout(budget, child.output()) => output
@@ -283,15 +295,9 @@ impl ValidatedArtifact {
         timeout: Duration,
     ) -> io::Result<hinomo_media::MediaInfo> {
         let probe = tools.probe_command(path);
-        let output = time::timeout(
-            timeout,
-            crate::background_command(probe.program)
-                .args(probe.args)
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "artifact probe timed out"))??;
+        let output = time::timeout(timeout, check_command(probe).output())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "artifact probe timed out"))??;
         if !output.status.success() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -889,6 +895,29 @@ impl ProcessTree {
     }
 }
 
+/// `kill_on_drop` does not run when the app exits, so Linux ends the check with the app.
+/// The signal follows the thread that starts the check: call this from async tasks, whose
+/// worker threads live as long as the app, and not from `spawn_blocking`.
+fn check_command(command: hinomo_media::MediaCommand) -> tokio::process::Command {
+    let mut child = crate::background_command(command.program);
+    child.args(command.args).kill_on_drop(true);
+    #[cfg(target_os = "linux")]
+    {
+        let app = std::process::id();
+        unsafe {
+            child.pre_exec(move || {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                // The app may have ended before the signal was set.
+                if libc::getppid() as u32 != app {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(())
+            });
+        }
+    }
+    child
+}
+
 pub(crate) async fn preview_output(
     command: hinomo_media::MediaCommand,
     cancel: &CancellationToken,
@@ -1195,7 +1224,96 @@ impl Drop for ProcessTree {
 
 #[cfg(test)]
 mod tests {
-    use super::private_progress_label;
+    use super::{private_progress_label, video_check_budget};
+
+    #[test]
+    fn video_check_budget_follows_the_number_of_pixels() {
+        let budget = |width, height, frames_per_second, duration_seconds| {
+            video_check_budget(&hinomo_media::MediaInfo {
+                width,
+                height,
+                frame_rate: hinomo_media::FrameRate {
+                    numerator: frames_per_second,
+                    denominator: 1,
+                },
+                duration_seconds,
+                video_duration_ms: None,
+                video_codec: "ffv1".into(),
+                pix_fmt: None,
+                format_name: None,
+                major_brand: None,
+                audio_codecs: Vec::new(),
+                subtitle_codecs: Vec::new(),
+            })
+            .as_secs()
+        };
+        assert_eq!(budget(320, 240, 24, 3.0), 30);
+        assert_eq!(budget(640, 360, 30, 600.0), 1200);
+        // A 20-core processor needs about 412 seconds for this one.
+        assert!(budget(3840, 2160, 60, 182.0) > 4000);
+        assert_eq!(budget(u32::MAX, u32::MAX, u32::MAX, 1e9), 86400);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn video_checks_end_when_the_app_is_killed() {
+        use std::time::{Duration, Instant};
+        const CHILD: &str = "HINOMO_CHECK_TEST_PID_FILE";
+        if let Some(pid_file) = std::env::var_os(CHILD) {
+            let command = hinomo_media::MediaCommand {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r#"echo $$ > "$0.new" && mv "$0.new" "$0" && exec sleep 60"#.into(),
+                    pid_file,
+                ],
+            };
+            let info = hinomo_media::parse_ffprobe(
+                br#"{"streams":[{"codec_type":"video","codec_name":"h264","width":640,"height":360,"avg_frame_rate":"30/1"}],"format":{"duration":"60"}}"#,
+            )
+            .unwrap();
+            let _ = tokio::runtime::Runtime::new().unwrap().block_on(
+                super::ValidatedArtifact::run_video_check(command, &info, &Default::default()),
+            );
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = root.path().join("pid");
+        let mut app = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "supervisor::tests::video_checks_end_when_the_app_is_killed",
+            ])
+            .env(CHILD, &pid_file)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let wait = |done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            done()
+        };
+        let started = wait(&|| pid_file.exists());
+        app.kill().unwrap();
+        app.wait().unwrap();
+        assert!(started, "the check did not start");
+        let check: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let ended = wait(&|| {
+            std::fs::read_to_string(format!("/proc/{check}/stat"))
+                .map_or(true, |stat| stat.contains(") Z "))
+        });
+        if !ended {
+            unsafe { libc::kill(check, libc::SIGKILL) };
+        }
+        assert!(ended, "the check kept running without the app");
+    }
+
     #[test]
     fn private_progress_only_exposes_known_stage_labels() {
         for (input, label) in [

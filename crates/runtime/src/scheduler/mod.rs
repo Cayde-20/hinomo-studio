@@ -4,7 +4,7 @@ mod publish;
 mod subtitle;
 mod types;
 
-use gpu::GpuGate;
+use gpu::{GpuGate, Registration, Turn};
 use publish::{
     effective_subtitle_lang, publish_outputs, subtitle_output_stem, write_configured_subtitles,
     write_srt_file_new,
@@ -40,7 +40,7 @@ use hinomo_core::{
     job::{JobBranch, JobState, JobStateMachine},
     translation::{parse_stt_track_json, ResponseClassification, TranslationDecision},
 };
-use hinomo_media::{ArtifactExpectation, MediaTools};
+use hinomo_media::{ArtifactExpectation, MediaTools, NvencCodec};
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -55,6 +55,7 @@ use std::{
     },
 };
 use tokio::{
+    io::AsyncBufReadExt,
     sync::{broadcast, mpsc},
     task::{JoinHandle, JoinSet},
 };
@@ -242,12 +243,14 @@ impl Scheduler {
         let inner = self.inner.clone();
         let cancel = CancellationToken::new();
         let token = cancel.clone();
+        let reserved = inner.gpu.reserve(inner.gpu.job_turn(0));
+        let report = EncodeProgress::new(options.progress, &job_id, encode.codec, true);
         let worker = tokio::spawn(async move {
             let _guard = guard;
             let result = async {
                 let lease = inner
                     .gpu
-                    .acquire_encoder(&inner.supervisor, 0, &token)
+                    .acquire_encoder(&inner.supervisor, reserved, &token)
                     .await?;
                 let streams =
                     source_streams(&encode.media_tools, &source, checkpoint.clip_range, &token)
@@ -283,6 +286,7 @@ impl Scheduler {
                     subtitles.original_track.as_ref(),
                     subtitles.track.as_ref(),
                     contract.subtitle_options.as_ref(),
+                    &report,
                     &token,
                 )
                 .await
@@ -340,10 +344,11 @@ impl Scheduler {
         let cancel = CancellationToken::new();
         let inner = self.inner.clone();
         let token = cancel.clone();
+        let turn = inner.gpu.job_turn(request.priority);
         let worker = tokio::spawn(async move {
             let _active_guard = guard;
             let result = inner
-                .run(request, options, token, recovery.as_ref())
+                .run(request, options, turn, token, recovery.as_ref())
                 .await?;
             if matches!(result.state, JobState::Completed | JobState::Cancelled) {
                 if let Some(session) = recovery {
@@ -489,18 +494,16 @@ impl Scheduler {
             })?;
         let mut after_path = source_path.clone();
         let range = request.sample.range();
-        let mut lease =
-            self.inner
-                .gpu
-                .acquire(false, 0, &cancel)
-                .await
-                .map_err(|error| match error {
-                    SchedulerError::Cancelled => PipelineError::Cancelled,
-                    SchedulerError::GpuUnavailable => PipelineError::GpuUnavailable,
-                    _ => PipelineError::Supervisor(
-                        crate::supervisor::SupervisorError::InvalidRequest,
-                    ),
-                })?;
+        let mut lease = self
+            .inner
+            .gpu
+            .acquire(false, Turn::PREVIEW, &cancel)
+            .await
+            .map_err(|error| match error {
+                SchedulerError::Cancelled => PipelineError::Cancelled,
+                SchedulerError::GpuUnavailable => PipelineError::GpuUnavailable,
+                _ => PipelineError::Supervisor(crate::supervisor::SupervisorError::InvalidRequest),
+            })?;
 
         let mut workspace = self.inner.private.create()?;
         let preview_id = format!("preview-{}", Uuid::new_v4());
@@ -685,6 +688,8 @@ struct VideoResult {
     engine_id: Option<String>,
     attempts: Vec<AttemptReport>,
     failure: Option<SchedulerError>,
+    /// Keeps the job's place in the GPU queue for the final encoding.
+    encoder_turn: Option<Registration>,
 }
 
 struct SourceStreams {
@@ -702,12 +707,9 @@ async fn source_streams(
     let mut info =
         ValidatedArtifact::probe_path(path, tools, std::time::Duration::from_secs(10)).await?;
     if info.needs_video_duration_scan() {
-        let decoded = ValidatedArtifact::run_video_check(
-            tools.strict_decode_command(path),
-            info.duration_seconds,
-            cancel,
-        )
-        .await;
+        let decoded =
+            ValidatedArtifact::run_video_check(tools.strict_decode_command(path), &info, cancel)
+                .await;
         if cancel.is_cancelled() {
             return Err(SchedulerError::Cancelled);
         }
@@ -769,6 +771,7 @@ struct SubtitleResult {
 type Machine = Arc<Mutex<JobStateMachine>>;
 
 struct LocalBranch<'a> {
+    turn: Turn,
     machine: &'a Machine,
     cancel: &'a CancellationToken,
     video_finished: &'a Arc<AtomicBool>,
@@ -813,6 +816,7 @@ impl SchedulerInner {
         self: Arc<Self>,
         mut request: JobRequest,
         options: SubmitOptions,
+        turn: Turn,
         user_cancel: CancellationToken,
         recovery: Option<&RecoverySession>,
     ) -> Result<JobResult, SchedulerError> {
@@ -1041,6 +1045,7 @@ impl SchedulerInner {
             match self
                 .run_stt(
                     &request,
+                    turn,
                     stt_spec,
                     &workspace,
                     &source_path,
@@ -1075,6 +1080,7 @@ impl SchedulerInner {
                     engine_id: None,
                     attempts: Vec::new(),
                     failure: None,
+                    encoder_turn: None,
                 },
                 Ok(SubtitleResult {
                     original_track: None,
@@ -1087,6 +1093,9 @@ impl SchedulerInner {
                 let result = self
                     .run_video(
                         &request,
+                        turn,
+                        // A translation can still need minutes, and the GPU must not stay idle.
+                        options.final_encode.is_some() && active_translation.is_none(),
                         &workspace,
                         &source_path,
                         &machine,
@@ -1104,6 +1113,7 @@ impl SchedulerInner {
                 let result = self
                     .run_subtitles(
                         &request,
+                        turn,
                         active_translation.as_ref(),
                         stt_preloaded_track.as_ref(),
                         &machine,
@@ -1187,25 +1197,19 @@ impl SchedulerInner {
             let subtitle_stem = subtitle_output_stem(&source_path, job.private_mode.0);
             let published = match (options.final_encode.as_ref(), video.artifact.as_ref()) {
                 (Some(final_encode), Some(video_artifact)) => {
-                    if let Some(tx) = &options.progress {
-                        let _ = tx.send(JobProgressUpdate {
-                            job_id: job.id.clone(),
-                            stage_id: "final-encode".into(),
-                            phase: "final_encode".into(),
-                            completed: 0,
-                            total: 1,
-                            message: if job.private_mode.0 {
-                                None
-                            } else {
-                                Some(format!("finalizing {}", final_encode.codec.codec_name()))
-                            },
-                        });
-                    }
+                    let report = EncodeProgress::new(
+                        options.progress.clone(),
+                        &job.id,
+                        final_encode.codec,
+                        job.private_mode.0,
+                    );
+                    report.encoding(0, 1);
+                    let reserved = video.encoder_turn.unwrap_or_else(|| self.gpu.reserve(turn));
                     let encoded = async {
                         let directory = self.prepare_output_directory(&output_directory)?;
                         let lease = self
                             .gpu
-                            .acquire_encoder(&self.supervisor, request.priority, &user_cancel)
+                            .acquire_encoder(&self.supervisor, reserved, &user_cancel)
                             .await?;
                         publish_encoded_outputs(
                             &lease,
@@ -1223,22 +1227,14 @@ impl SchedulerInner {
                             subtitles.original_track.as_ref(),
                             subtitles.track.as_ref(),
                             request.subtitle_output.as_ref(),
+                            &report,
                             &user_cancel,
                         )
                         .await
                     }
                     .await;
                     if encoded.is_ok() {
-                        if let Some(tx) = &options.progress {
-                            let _ = tx.send(JobProgressUpdate {
-                                job_id: job.id.clone(),
-                                stage_id: "final-encode".into(),
-                                phase: "final_encode".into(),
-                                completed: 1,
-                                total: 1,
-                                message: None,
-                            });
-                        }
+                        report.send(1, 1, None);
                     }
                     encoded
                 }
@@ -1311,9 +1307,11 @@ impl SchedulerInner {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_stt(
         &self,
         request: &JobRequest,
+        turn: Turn,
         stt: &SttStageSpec,
         workspace: &Path,
         source_path: &Path,
@@ -1324,7 +1322,7 @@ impl SchedulerInner {
             .map_err(|_| (SchedulerError::InvalidJob, None))?;
         let mut lease = self
             .gpu
-            .acquire(false, request.priority, cancel)
+            .acquire(false, turn, cancel)
             .await
             .map_err(|e| (e, None))?;
         let spec = RunSpec {
@@ -1444,6 +1442,8 @@ impl SchedulerInner {
     async fn run_video(
         &self,
         request: &JobRequest,
+        turn: Turn,
+        reserve_encoder: bool,
         workspace: &Path,
         source_path: &Path,
         machine: &Machine,
@@ -1452,6 +1452,7 @@ impl SchedulerInner {
         progress: Option<&mpsc::UnboundedSender<JobProgressUpdate>>,
     ) -> VideoResult {
         let mut artifact: Option<ValidatedArtifact> = None;
+        let mut next_turn = None;
         let mut streams = None;
         let mut attempts = Vec::new();
         let result: Result<(), SchedulerError> = async {
@@ -1551,7 +1552,11 @@ impl SchedulerInner {
                 } else {
                     request.job.clip_range
                 };
-                let mut lease = self.gpu.acquire(false, request.priority, cancel).await?;
+                let mut lease = next_turn
+                    .take()
+                    .unwrap_or_else(|| self.gpu.reserve(turn))
+                    .wait(cancel)
+                    .await?;
 
                 let mut attempt = 1;
                 let mut backoff_delta = None;
@@ -1619,6 +1624,9 @@ impl SchedulerInner {
                                 &verified,
                             )?;
                             artifact = Some(verified);
+                            if index + 1 < request.stages.len() || reserve_encoder {
+                                next_turn = Some(self.gpu.reserve(turn));
+                            }
                             break;
                         }
                         AttemptDisposition::Failed {
@@ -1711,6 +1719,7 @@ impl SchedulerInner {
                 .map(|stage| stage.engine_id.clone()),
             artifact,
             attempts,
+            encoder_turn: next_turn.filter(|_| result.is_ok()),
             failure: result.err(),
         }
     }
@@ -1730,9 +1739,11 @@ impl SchedulerInner {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_subtitles(
         &self,
         request: &JobRequest,
+        turn: Turn,
         plan: Option<&TranslationPlan>,
         preloaded_track: Option<&SubtitleTrack>,
         machine: &Machine,
@@ -1768,6 +1779,7 @@ impl SchedulerInner {
         let mut local = JoinSet::new();
         let plan = Arc::new(plan.clone());
         let branch = LocalBranch {
+            turn,
             machine,
             cancel,
             video_finished,
@@ -1890,9 +1902,9 @@ impl SchedulerInner {
         let video_finished = branch.video_finished.clone();
         let id = request.job.id.clone();
         let private = request.job.private_mode;
-        let priority = request.priority;
+        let turn = branch.turn;
         local.spawn(async move {
-            let mut lease = match gpu.acquire_after_video(priority, &cancel, video_finished).await {
+            let mut lease = match gpu.acquire_after_video(turn, &cancel, video_finished).await {
                 Ok(lease) => lease,
                 Err(SchedulerError::GpuUnavailable) => {
                     return Ok((chunk, Err(crate::translate::TranslateError::Transport)))
@@ -2023,6 +2035,80 @@ fn ffmpeg_error_summary(bytes: &[u8]) -> String {
     format!("{cause} | {last}")
 }
 
+/// Reports the final encoding to the job's progress bar.
+#[derive(Clone)]
+struct EncodeProgress {
+    updates: Option<mpsc::UnboundedSender<JobProgressUpdate>>,
+    job_id: String,
+    codec: NvencCodec,
+    private_mode: bool,
+}
+
+impl EncodeProgress {
+    fn new(
+        updates: Option<mpsc::UnboundedSender<JobProgressUpdate>>,
+        job_id: &str,
+        codec: NvencCodec,
+        private_mode: bool,
+    ) -> Self {
+        Self {
+            updates,
+            job_id: job_id.into(),
+            codec,
+            private_mode,
+        }
+    }
+
+    fn send(&self, completed: u64, total: u64, message: Option<String>) {
+        if let Some(updates) = &self.updates {
+            let _ = updates.send(JobProgressUpdate {
+                job_id: self.job_id.clone(),
+                stage_id: "final-encode".into(),
+                phase: "final_encode".into(),
+                completed,
+                total,
+                message: message.filter(|_| !self.private_mode),
+            });
+        }
+    }
+
+    fn encoding(&self, completed: u64, total: u64) {
+        let message = format!("finalizing {}", self.codec.codec_name());
+        self.send(completed, total, Some(message));
+    }
+
+    /// The last percent belongs to the check that follows the encoding.
+    fn encoded_limit(total: u64) -> u64 {
+        total - total.div_ceil(100)
+    }
+
+    fn checking(&self, total_ms: u64) {
+        let total = total_ms.max(1);
+        let message = "checking the finished video".into();
+        self.send(Self::encoded_limit(total), total, Some(message));
+    }
+
+    /// Reads FFmpeg's `-progress` output until the process closes it.
+    async fn follow(self, output: impl tokio::io::AsyncRead + Unpin, total_ms: u64) {
+        let total = total_ms.max(1);
+        let mut last = 0;
+        let mut lines = tokio::io::BufReader::new(output).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Some(microseconds) = line
+                .strip_prefix("out_time_us=")
+                .and_then(|value| value.trim().parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let completed = (microseconds / 1000).min(Self::encoded_limit(total));
+            if completed > last {
+                last = completed;
+                self.encoding(completed, total);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn publish_encoded_outputs(
     lease: &gpu::GpuLease,
@@ -2040,6 +2126,7 @@ async fn publish_encoded_outputs(
     original_subtitles: Option<&SubtitleTrack>,
     subtitles: Option<&SubtitleTrack>,
     subtitle_options: Option<&SubtitleOutputOptions>,
+    report: &EncodeProgress,
     cancel: &CancellationToken,
 ) -> Result<Vec<OutputArtifact>, SchedulerError> {
     if cancel.is_cancelled() {
@@ -2133,9 +2220,10 @@ async fn publish_encoded_outputs(
         }
     };
     let mut child = match crate::background_command(&command.program)
+        .args(["-progress", "pipe:1", "-stats_period", "0.5"])
         .args(&command.args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -2151,12 +2239,21 @@ async fn publish_encoded_outputs(
             return Err(error.into());
         }
     };
+    let stdout = child.stdout.take().expect("piped FFmpeg progress");
+    let mut progress = tokio::spawn(report.clone().follow(stdout, streams.duration_ms.1));
     let stderr = child.stderr.take().expect("piped FFmpeg stderr");
     let mut reader = tokio::spawn(crate::supervisor::drain_stderr(
         stderr,
         if private_mode { 0 } else { 16 * 1024 },
     ));
     let status = lease.wait_encoder(&mut child, workspace, cancel).await;
+    // No encoding update may arrive after the final state.
+    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut progress)
+        .await
+        .is_err()
+    {
+        progress.abort();
+    }
     let stderr = match tokio::time::timeout(std::time::Duration::from_secs(2), &mut reader).await {
         Ok(Ok((tail, _))) => tail,
         _ => {
@@ -2201,6 +2298,7 @@ async fn publish_encoded_outputs(
         audio_codecs: Some(streams.output_audio_codecs),
         ..Default::default()
     };
+    report.checking(streams.duration_ms.1);
     let verified = async {
         let output = ValidatedArtifact::from_existing(directory, &destination)?;
         output

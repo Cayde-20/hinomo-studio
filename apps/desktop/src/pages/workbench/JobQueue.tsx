@@ -28,7 +28,7 @@ export function JobQueue({
   bottomPanel: ResizableRegion;
 }) {
   const {
-    resumingJobId, activeDrawerTab, setActiveDrawerTab, hasRunningJob, completedOutputs,
+    resumingJobIds, activeDrawerTab, setActiveDrawerTab, completedOutputs,
     handleResumeJob, handleCancelJob,
   } = queue;
   if (bottomPanel.isCollapsed) return null;
@@ -137,13 +137,9 @@ export function JobQueue({
                                 size="xsm"
                               />
                             }
-                            isLoading={
-                              resumingJobId === job.id
-                            }
-                            isDisabled={
-                              hasRunningJob ||
-                              resumingJobId !== null
-                            }
+                            isLoading={resumingJobIds.includes(
+                              job.id
+                            )}
                             onClick={() =>
                               handleResumeJob(job.id)
                             }
