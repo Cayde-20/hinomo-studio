@@ -19,7 +19,21 @@ struct GateState {
     paused: bool,
     blocked: GpuBlock,
     next: u64,
+    orders: u64,
     waiting: Vec<Waiter>,
+}
+/// Decides who gets the GPU next: the higher priority, then the job submitted first.
+#[derive(Clone, Copy)]
+pub(super) struct Turn {
+    priority: i32,
+    order: u64,
+}
+impl Turn {
+    /// Previews are short and the user is waiting for them, so they go before queued jobs.
+    pub(super) const PREVIEW: Self = Self {
+        priority: 0,
+        order: 0,
+    };
 }
 #[derive(Default)]
 enum GpuBlock {
@@ -33,10 +47,11 @@ enum GpuBlock {
 struct Waiter {
     id: u64,
     local: bool,
-    priority: i32,
+    turn: Turn,
     video_finished: Option<Arc<AtomicBool>>,
 }
-struct Registration {
+/// A place in the GPU queue. Dropping it gives the place up.
+pub(super) struct Registration {
     gate: Arc<GpuGate>,
     id: u64,
 }
@@ -183,22 +198,38 @@ impl GpuGate {
             tokio::select! { _ = cancel.cancelled() => return Err(SchedulerError::Cancelled), _ = &mut notification => {} }
         }
     }
+    /// Gives a newly submitted job its place behind all earlier jobs.
+    pub(super) fn job_turn(&self, priority: i32) -> Turn {
+        let mut state = self.state.lock().unwrap();
+        state.orders += 1;
+        Turn {
+            priority,
+            order: state.orders,
+        }
+    }
+
     pub(super) async fn acquire(
         self: &Arc<Self>,
         local: bool,
-        priority: i32,
+        turn: Turn,
         cancel: &CancellationToken,
     ) -> Result<GpuLease, SchedulerError> {
-        self.acquire_when(local, priority, cancel, None).await
+        self.register(local, turn, None).wait(cancel).await
+    }
+
+    /// Joins the queue before the current lease ends, so a later job cannot start in between.
+    /// The caller must soon wait on the result or drop it, because later jobs stay blocked.
+    pub(super) fn reserve(self: &Arc<Self>, turn: Turn) -> Registration {
+        self.register(false, turn, None)
     }
 
     pub(super) async fn acquire_encoder(
         self: &Arc<Self>,
         supervisor: &Supervisor,
-        priority: i32,
+        reserved: Registration,
         cancel: &CancellationToken,
     ) -> Result<GpuLease, SchedulerError> {
-        let mut lease = self.acquire(false, priority, cancel).await?;
+        let mut lease = reserved.wait(cancel).await?;
         if lease.recovering {
             tokio::select! {
                 biased;
@@ -216,21 +247,21 @@ impl GpuGate {
 
     pub(super) async fn acquire_after_video(
         self: &Arc<Self>,
-        priority: i32,
+        turn: Turn,
         cancel: &CancellationToken,
         video_finished: Arc<AtomicBool>,
     ) -> Result<GpuLease, SchedulerError> {
-        self.acquire_when(true, priority, cancel, Some(video_finished))
+        self.register(true, turn, Some(video_finished))
+            .wait(cancel)
             .await
     }
 
-    async fn acquire_when(
+    fn register(
         self: &Arc<Self>,
         local: bool,
-        priority: i32,
-        cancel: &CancellationToken,
+        turn: Turn,
         video_finished: Option<Arc<AtomicBool>>,
-    ) -> Result<GpuLease, SchedulerError> {
+    ) -> Registration {
         let id = {
             let mut state = self.state.lock().unwrap();
             let id = state.next;
@@ -238,25 +269,31 @@ impl GpuGate {
             state.waiting.push(Waiter {
                 id,
                 local,
-                priority,
+                turn,
                 video_finished,
             });
             id
         };
-        let registration = Registration {
+        self.notify.notify_waiters();
+        Registration {
             gate: self.clone(),
             id,
-        };
-        self.notify.notify_waiters();
+        }
+    }
+}
+
+impl Registration {
+    pub(super) async fn wait(self, cancel: &CancellationToken) -> Result<GpuLease, SchedulerError> {
+        let gate = self.gate.clone();
         loop {
-            let notification = self.notify.notified();
+            let notification = gate.notify.notified();
             tokio::pin!(notification);
             notification.as_mut().enable();
             if cancel.is_cancelled() {
                 return Err(SchedulerError::Cancelled);
             }
             let granted = {
-                let mut state = self.state.lock().unwrap();
+                let mut state = gate.state.lock().unwrap();
                 if matches!(
                     state.blocked,
                     GpuBlock::TreeUnconfirmed(_)
@@ -278,12 +315,16 @@ impl GpuGate {
                     .max_by_key(|waiter| {
                         (
                             waiter.local,
-                            if waiter.local { 0 } else { waiter.priority },
-                            std::cmp::Reverse(waiter.id),
+                            if waiter.local {
+                                0
+                            } else {
+                                waiter.turn.priority
+                            },
+                            std::cmp::Reverse((waiter.turn.order, waiter.id)),
                         )
                     })
                     .map(|waiter| waiter.id);
-                if !state.active && !state.paused && next == Some(id) {
+                if !state.active && !state.paused && next == Some(self.id) {
                     state.active = true;
                     Some(matches!(
                         state.blocked,
@@ -296,9 +337,8 @@ impl GpuGate {
                 }
             };
             if let Some(recovering) = granted {
-                drop(registration);
                 return Ok(GpuLease {
-                    gate: self.clone(),
+                    gate: gate.clone(),
                     recovering,
                 });
             }

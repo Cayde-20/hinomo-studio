@@ -1,5 +1,5 @@
 import { trackQueue, isTerminalJobState } from "../../lib/jobState";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { cancelJob, resumeJob } from "../../lib/tauriBridge";
 import type { JobSummary } from "../../lib/types";
 import type { WorkbenchPageProps } from "./types";
@@ -21,7 +21,8 @@ export function useWorkbenchJobs({
   const [pendingQueue, setPendingQueue] = useState<{ ids: string[]; failed: boolean } | null>(null);
   const [powerError, setPowerError] = useState(false);
   const [isSubmittingJob, setIsSubmittingJob] = useState(false);
-  const [resumingJobId, setResumingJobId] = useState<string | null>(null);
+  const [resumingJobIds, setResumingJobIds] = useState<string[]>([]);
+  const resumeRequests = useRef(Promise.resolve());
   const [activeDrawerTab, setActiveDrawerTab] = useState("queue");
 
   const hasRunningJob = useMemo(
@@ -42,7 +43,7 @@ export function useWorkbenchJobs({
   );
 
   useEffect(() => {
-    if (!pendingQueue || isSubmittingJob || resumingJobId !== null) return;
+    if (!pendingQueue || isSubmittingJob || resumingJobIds.length) return;
     const active = jobs.filter(job => !isTerminalJobState(job.state));
     if (active.length) {
       const added = active.filter(job => !pendingQueue.ids.includes(job.id));
@@ -64,7 +65,7 @@ export function useWorkbenchJobs({
     })
       .then(scheduled => setPowerError(!scheduled))
       .catch(() => setPowerError(true));
-  }, [jobs, pendingQueue, isSubmittingJob, resumingJobId, powerAction, onlyIfAllSucceeded, powerEventsReady, onSchedulePower]);
+  }, [jobs, pendingQueue, isSubmittingJob, resumingJobIds, powerAction, onlyIfAllSucceeded, powerEventsReady, onSchedulePower]);
 
   const trackSubmittedJobs = (ids: string[], failed: boolean) => {
     setPendingQueue(prev => trackQueue(prev, [...jobs.filter(job => !isTerminalJobState(job.state)).map(job => job.id), ...ids], failed));
@@ -76,9 +77,7 @@ export function useWorkbenchJobs({
     setActiveDrawerTab("queue");
   };
 
-  const handleResumeJob = async (jobId: string) => {
-    if (resumingJobId !== null) return;
-    setResumingJobId(jobId);
+  const requestResume = async (jobId: string) => {
     try {
       const resumed = await resumeJob(jobId);
       registerResumedJob(resumed);
@@ -93,8 +92,15 @@ export function useWorkbenchJobs({
         uniqueID: `job-resume-err-${jobId}`,
       });
     } finally {
-      setResumingJobId(null);
+      setResumingJobIds(prev => prev.filter(id => id !== jobId));
     }
+  };
+
+  const handleResumeJob = (jobId: string) => {
+    if (resumingJobIds.includes(jobId)) return;
+    setResumingJobIds(prev => [...prev, jobId]);
+    // One request at a time, so the jobs join the queue in the order of the clicks.
+    resumeRequests.current = resumeRequests.current.then(() => requestResume(jobId));
   };
 
   const handleCancelJob = async (jobId: string) => {
@@ -116,7 +122,7 @@ export function useWorkbenchJobs({
     hasRunningJob,
     registerResumedJob,
     drawer: {
-      resumingJobId, activeDrawerTab, setActiveDrawerTab, hasRunningJob, completedOutputs,
+      resumingJobIds, activeDrawerTab, setActiveDrawerTab, completedOutputs,
       handleResumeJob, handleCancelJob,
     },
     submission: {
