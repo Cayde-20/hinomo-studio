@@ -544,6 +544,9 @@ impl MediaTools {
             "0:v:0",
             "-fps_mode",
             "passthrough",
+            // FFmpeg 6 rounds to the frame rate by default and warns about valid files.
+            "-enc_time_base",
+            "1:1000000",
             "-progress",
             "pipe:1",
             "-nostats",
